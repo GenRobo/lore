@@ -1346,6 +1346,9 @@ unsafe extern "system" fn get_file_data(
         get_file_data_async(
             instance_context,
             relative_path,
+            // Safety: ProjFS passes the version info of the placeholder being hydrated, or
+            // null; it is valid for the duration of the callback.
+            unsafe { (*cbdata).VersionInfo.as_ref() }.map(|version| version.ContentID),
             unsafe { (*cbdata).DataStreamId },
             byte_offset as usize,
             length as usize,
@@ -1359,20 +1362,33 @@ unsafe extern "system" fn get_file_data(
 async fn get_file_data_async(
     instance_context: &InstanceContext,
     path: RelativePath,
+    content_id: Option<[u8; 128]>,
     data_stream_id: windows_sys::core::GUID,
     byte_offset: usize,
     length: usize,
 ) -> Result<(), i32> {
     lore_debug!("Get file data: {path}");
 
-    if instance_context.is_hidden(path.as_str()) {
-        return Err(ERROR_FILE_NOT_FOUND);
-    }
-
+    // ProjFS asks for the data of a placeholder that exists on disk, and names it by the
+    // path it was created under: after a rename that is the old name, which is hidden from
+    // the projection as a deletion. Hidden paths get no new placeholder; the ones that
+    // exist are still owed their content.
     let layers = instance_context.current_layers();
     let Some(resolved) = core::resolve(&layers, path.as_str()).await else {
         return Err(ERROR_FILE_NOT_FOUND);
     };
+    // The placeholder records the content it stands for. If the path now resolves to
+    // something else (the revision moved and this placeholder was not refreshed), its size
+    // is that of the old content: fail the read rather than fill it with other bytes.
+    if let Some(content_id) = content_id
+        && content_id[..std::mem::size_of::<Hash>()] != *resolved.node.address.hash.data()
+    {
+        lore_error!(
+            "The placeholder created for {path} stands for other content than the current \
+             revision has there; refusing to hydrate it"
+        );
+        return Err(ERROR_FILE_NOT_FOUND);
+    }
 
     if let Some(log) = instance_context.file_log.as_ref() {
         let mut log = log.lock();

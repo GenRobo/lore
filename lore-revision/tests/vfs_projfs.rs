@@ -893,6 +893,59 @@ mod tests {
         serve_thread.join().expect("serve thread");
     }
 
+    // A file renamed before anything read it is still a placeholder, and ProjFS asks for its
+    // content under the name it was created with. That name is hidden from the projection
+    // from then on, as a deletion; the placeholder is owed its bytes all the same.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_renamed_placeholder_reads_its_content() {
+        if !projfs_available() {
+            eprintln!("skipping ProjFS rename test: ProjectedFSLib.dll is not available");
+            return;
+        }
+        let _guard = SERVE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+
+        let fixture = build_repository(&[("old.bin", b"old name"), ("other.bin", b"other")]);
+        let mountpoint = generate_tempdir();
+        let serve_thread = spawn_serve(
+            mountpoint.path(),
+            fixture.repository.clone(),
+            fixture.state.clone(),
+            fixture.execution.clone(),
+        );
+        assert!(
+            wait_for(Duration::from_secs(10), || mountpoint
+                .path()
+                .join("other.bin")
+                .exists()),
+            "mount never became ready"
+        );
+
+        let root = plain_path(mountpoint.path());
+        mutate_from_child(&format!(
+            "Move-Item -LiteralPath '{root}\\old.bin' -Destination '{root}\\renamed.bin'"
+        ));
+        assert!(
+            wait_for(Duration::from_secs(10), || !mountpoint
+                .path()
+                .join("old.bin")
+                .exists()),
+            "the old name must be gone"
+        );
+        // First from another process, as an editor or a commit hook would read it.
+        mutate_from_child(&format!(
+            "if ((Get-Content -Raw -LiteralPath '{root}\\renamed.bin') -ne 'old name') {{ exit 1 }}"
+        ));
+        assert_eq!(
+            std::fs::read(mountpoint.path().join("renamed.bin")).expect("read the renamed file"),
+            b"old name"
+        );
+        assert!(!mountpoint.path().join("old.bin").exists());
+
+        lore_revision::projfs::serve::unmount(mountpoint.path()).expect("unmount");
+        serve_thread.join().expect("serve thread");
+    }
+
     // The `clone --virtually` workflow end to end: the repository directory itself is the
     // virtualization root, an external process edits through it, and the edits are staged and
     // committed from the materialized files — the write-tracking and content paths must agree.
