@@ -1476,8 +1476,37 @@ pub fn handle_sync_event(event: &LoreEvent, progress_bar: &ProgressBar, debug: b
                 print!("[Debug] {}", progress_info_display(data));
             }
         }
-        LoreEvent::RevisionSyncRevision(data) if debug => {
-            println!("[Debug] {}", revision_info_display(data));
+        // A branch that diverged from its remote is merged with it; a merge that leaves
+        // files in conflict is staged and says which, as `lore branch merge` does. Its
+        // first parent is the remote revision, which is what `mine` then names.
+        LoreEvent::BranchMergeStartEnd(data) if data.has_conflicts == 1 => {
+            println!(
+                "{}Files in conflict:{}",
+                CommonStyles::HEADERS,
+                anstyle::Reset
+            );
+        }
+        LoreEvent::BranchMergeConflictFile(data) => {
+            println!("{}{}{}", BranchStyles::CONFLICT, data.path, anstyle::Reset);
+        }
+        LoreEvent::RevisionCommitRevision(data) => {
+            println!(
+                "Committed merged repository state {} -> {}",
+                data.revision_number, data.revision
+            );
+        }
+        LoreEvent::RevisionSyncRevision(data) => {
+            if debug {
+                println!("[Debug] {}", revision_info_display(data));
+            }
+            if data.flag_conflict != 0 {
+                println!(
+                    "The merge with the remote branch is staged, not committed. For each file \
+                     in conflict, `lore branch merge resolve mine <path>` takes the remote \
+                     revision's and `lore branch merge resolve theirs <path>` the local \
+                     one's; then `lore commit`."
+                );
+            }
         }
         LoreEvent::BranchMultipleInstance(data) => {
             println!(

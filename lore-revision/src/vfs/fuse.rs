@@ -240,8 +240,13 @@ struct FuseWorkspace {
 }
 
 struct Projection {
+    /// The first layer holds the state the mount projects: the revision the workspace is
+    /// at or, while a merge is staged, the staged tree of the merge.
     layers: Arc<Vec<VirtualLayer>>,
     revision_ms: u64,
+    /// The revision anchor the projection was last brought up to date with; none before
+    /// the first time.
+    anchors: Option<Hash>,
     staged_revision: Option<Hash>,
     whiteouts: HashSet<String>,
 }
@@ -282,6 +287,7 @@ impl LoreFuse {
                 projection: Mutex::new(Projection {
                     layers: Arc::new(layers),
                     revision_ms: 0,
+                    anchors: None,
                     staged_revision: None,
                     whiteouts: HashSet::new(),
                 }),
@@ -645,13 +651,16 @@ impl FuseWorkspace {
     /// Load only the anchors and the staged tree's changed branches. Never stat the mount
     /// or hydrate a projected file. Replace (don't extend) the masks: a staged deletion may
     /// have been committed or superseded since the previous command.
+    ///
+    /// While a merge is staged, its tree is what the mount projects: the revision the
+    /// workspace is at, with the incoming side's node at every path only that side changed.
+    /// The merge wrote none of those files, and the anchor moves only when it is committed.
     async fn refresh(&self) -> Result<(), String> {
-        let (layers, previous_staged, initialized) = {
+        let (layers, previous) = {
             let projection = self.projection.lock();
             (
                 projection.layers.clone(),
-                projection.staged_revision,
-                projection.revision_ms != 0,
+                projection.anchors.map(|revision| (revision, projection.staged_revision)),
             )
         };
         let repository = &layers[0].module;
@@ -662,38 +671,61 @@ impl FuseWorkspace {
             .await
             .map_err(|err| err.to_string())?
             .filter(|hash| *hash != revision);
-        // A null anchor means "not persisted"; never replace the supplied layer with empty.
-        let advance = !revision.is_zero() && revision != layers[0].state.revision();
-        if initialized && !advance && staged == previous_staged {
+        if previous == Some((revision, staged)) {
             return Ok(());
         }
-        let new_layers = if advance {
-            let state = State::deserialize(repository.clone(), revision)
-                .await
-                .map_err(|err| err.to_string())?;
+        let staged_state = match staged {
+            Some(hash) => Some(
+                State::deserialize(repository.clone(), hash)
+                    .await
+                    .map_err(|err| err.to_string())?,
+            ),
+            None => None,
+        };
+        let merged = staged_state.as_ref().filter(|state| state.is_merge());
+        // A null anchor means "not persisted"; never replace the supplied layer with empty.
+        let projected = match (merged, staged) {
+            (Some(_), Some(hash)) => hash,
+            _ if revision.is_zero() => layers[0].state.revision(),
+            _ => revision,
+        };
+        let new_layers = if projected == layers[0].state.revision() {
+            layers.clone()
+        } else {
+            let state = match merged {
+                Some(state) => state.clone(),
+                None => State::deserialize(repository.clone(), projected)
+                    .await
+                    .map_err(|err| err.to_string())?,
+            };
             let mut updated = (*layers).clone();
             updated[0].state = state;
             Arc::new(updated)
-        } else {
-            layers.clone()
         };
         let timestamp = core::revision_timestamp_ms(&new_layers[0]).await;
-        let whiteouts = match staged {
-            Some(hash) => {
-                let state = State::deserialize(repository.clone(), hash)
-                    .await
-                    .map_err(|err| err.to_string())?;
-                deleted_paths(repository, &state)
-                    .await
-                    .map_err(|err| err.to_string())?
+        let mut whiteouts = HashSet::new();
+        if let Some(state) = &staged_state {
+            let mine = match merged {
+                Some(_) => Some(
+                    State::deserialize(repository.clone(), revision)
+                        .await
+                        .map_err(|err| err.to_string())?,
+                ),
+                None => None,
+            };
+            whiteouts = hidden_paths(repository, state, mine.as_ref())
+                .await
+                .map_err(|err| err.to_string())?;
+            if merged.is_some() && repository.serves_sparse_overlay() {
+                whiteouts.extend(carried_deletions(repository).await?);
             }
-            None => HashSet::new(),
-        };
+        }
         // Wait for the callbacks that are answering from what is being replaced.
         let _epoch = self.epoch.write();
         *self.projection.lock() = Projection {
             layers: new_layers,
             revision_ms: timestamp,
+            anchors: Some(revision),
             staged_revision: staged,
             whiteouts,
         };
@@ -806,11 +838,16 @@ impl FuseWorkspace {
     }
 }
 
-async fn deleted_paths(
+/// The paths a staged state hides from the projection: those it marks deleted and, in the
+/// state of a merge, those in conflict that `mine`, the revision the workspace is at, has
+/// no entry for. A path in conflict reads as that revision has it until it is resolved, and
+/// the merged tree holds the incoming side's node where this side deleted the file.
+async fn hidden_paths(
     repository: &Arc<RepositoryContext>,
     state: &State,
+    mine: Option<&Arc<State>>,
 ) -> Result<HashSet<String>, StateError> {
-    let mut deleted = HashSet::new();
+    let mut hidden = HashSet::new();
     let mut directories = vec![(ROOT_NODE, String::new())];
     while let Some((directory, parent)) = directories.pop() {
         for id in state.node_children(repository.clone(), directory).await? {
@@ -821,13 +858,54 @@ async fn deleted_paths(
             let name = state.node_name_clone(repository.clone(), id).await?;
             let path = join_path(&parent, &name);
             if node.is_dirty_delete() || node.is_staged_delete() {
-                deleted.insert(path.clone());
+                hidden.insert(path.clone());
+            } else if let Some(mine) = mine
+                && node.is_staged_merge_unresolved()
+            {
+                match mine.find_node_link(repository.clone(), &path).await {
+                    Ok(link) if link.is_valid() => {}
+                    Ok(_) => {
+                        hidden.insert(path.clone());
+                    }
+                    Err(err) if err.is_node_not_found() => {
+                        hidden.insert(path.clone());
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             // Also below a deleted directory: when the directory is created again, the
             // files deleted from it must not come back with it.
             if node.is_directory() {
                 directories.push((id, path));
             }
+        }
+    }
+    Ok(hidden)
+}
+
+/// The deletions a staged merge carries to its commit: the merged state has no mark for
+/// them, and a path that is not deleted has an entry in the overlay.
+async fn carried_deletions(repository: &Arc<RepositoryContext>) -> Result<Vec<String>, String> {
+    let Some(carry) = crate::merge_carry::load(repository.clone())
+        .await
+        .map_err(|err| err.to_string())?
+    else {
+        return Ok(Vec::new());
+    };
+    let root = repository.require_path().map_err(|err| err.to_string())?;
+    let mut deleted = Vec::new();
+    for path in carry.paths {
+        match std::fs::symlink_metadata(path.to_absolute_path(root)) {
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                deleted.push(path.as_str().to_owned());
+            }
+            Err(err) => return Err(format!("Cannot inspect the overlay entry {path}: {err}")),
         }
     }
     Ok(deleted)
@@ -1815,6 +1893,7 @@ mod tests {
             projection: Mutex::new(Projection {
                 layers: Arc::new(Vec::new()),
                 revision_ms: 0,
+                anchors: None,
                 staged_revision: None,
                 whiteouts: HashSet::new(),
             }),

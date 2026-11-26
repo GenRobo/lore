@@ -19,6 +19,12 @@ use crate::branch::LoreBranchCreateArgs;
 use crate::branch::LoreBranchListArgs;
 use crate::branch::LoreBranchMetadataGetArgs;
 use crate::branch::LoreBranchMetadataSetArgs;
+use crate::branch::LoreBranchMergeAbortArgs;
+use crate::branch::LoreBranchMergeResolveArgs;
+use crate::branch::LoreBranchMergeResolveMineArgs;
+use crate::branch::LoreBranchMergeResolveTheirsArgs;
+use crate::branch::LoreBranchMergeStartArgs;
+use crate::branch::LoreBranchMergeUnresolveArgs;
 use crate::branch::LoreBranchPushArgs;
 use crate::branch::LoreBranchSwitchArgs;
 use crate::file::LoreFileStageArgs;
@@ -46,6 +52,12 @@ pub(super) fn routable<T: 'static>() -> bool {
         || id == TypeId::of::<LoreBranchCreateArgs>()
         || id == TypeId::of::<LoreBranchSwitchArgs>()
         || id == TypeId::of::<LoreRevisionSyncArgs>()
+        || id == TypeId::of::<LoreBranchMergeStartArgs>()
+        || id == TypeId::of::<LoreBranchMergeAbortArgs>()
+        || id == TypeId::of::<LoreBranchMergeResolveArgs>()
+        || id == TypeId::of::<LoreBranchMergeResolveMineArgs>()
+        || id == TypeId::of::<LoreBranchMergeResolveTheirsArgs>()
+        || id == TypeId::of::<LoreBranchMergeUnresolveArgs>()
 }
 
 /// The same serde representation as [`MessageToServer`], restricted to the admitted
@@ -72,6 +84,12 @@ enum Command {
     BranchCreate(LoreBranchCreateArgs),
     BranchSwitch(LoreBranchSwitchArgs),
     RevisionSync(LoreRevisionSyncArgs),
+    BranchMergeStart(LoreBranchMergeStartArgs),
+    BranchMergeAbort(LoreBranchMergeAbortArgs),
+    BranchMergeResolve(LoreBranchMergeResolveArgs),
+    BranchMergeResolveMine(LoreBranchMergeResolveMineArgs),
+    BranchMergeResolveTheirs(LoreBranchMergeResolveTheirsArgs),
+    BranchMergeUnresolve(LoreBranchMergeUnresolveArgs),
 }
 
 /// How a command has to be ordered with the changes made through the mount: `None` when it
@@ -89,10 +107,17 @@ pub(super) fn fence(command: &LoreCommand) -> Option<Fence> {
         | LoreCommand::BranchMetadataSet(_) => None,
         // These move the workspace's anchors and hash no file a writer could still change;
         // the ones that change what the mount serves ask the provider which files are open
-        // once they know where they are going.
+        // once they know where they are going. A merge changes what the mount serves
+        // without moving the anchors: the mount projects the staged tree of the merge
+        // until it is committed or aborted, and a path in conflict changes again when it
+        // is resolved to one side.
         LoreCommand::BranchCreate(_)
         | LoreCommand::BranchSwitch(_)
-        | LoreCommand::RevisionSync(_) => Some(Fence::Moved),
+        | LoreCommand::RevisionSync(_)
+        | LoreCommand::BranchMergeStart(_)
+        | LoreCommand::BranchMergeAbort(_)
+        | LoreCommand::BranchMergeResolveMine(_)
+        | LoreCommand::BranchMergeResolveTheirs(_) => Some(Fence::Moved),
         _ => Some(Fence::Recorded),
     }
 }
@@ -155,10 +180,22 @@ pub(super) fn check(globals: &LoreGlobalArgs, command: &LoreCommand) -> io::Resu
         // path is one in the owner's working tree.
         LoreCommand::RepositoryVerifyState(args) => (args.heal != 0 || !args.path.is_empty())
             .then_some("repository verify --heal or --path"),
+        // A merge is made on the tree and served by projection, which a linked repository
+        // cannot be: its files are realized at its mount path.
+        LoreCommand::BranchMergeStart(args) => {
+            (!args.link.is_empty()).then_some("merging a linked repository")
+        }
+        LoreCommand::BranchMergeAbort(args) => {
+            (!args.link.is_empty()).then_some("aborting the merge of a linked repository")
+        }
         LoreCommand::BranchList(_)
         | LoreCommand::RevisionHistory(_)
         | LoreCommand::BranchMetadataGet(_)
-        | LoreCommand::BranchCreate(_) => None,
+        | LoreCommand::BranchCreate(_)
+        | LoreCommand::BranchMergeResolve(_)
+        | LoreCommand::BranchMergeResolveMine(_)
+        | LoreCommand::BranchMergeResolveTheirs(_)
+        | LoreCommand::BranchMergeUnresolve(_) => None,
         _ => Some("this command"),
     };
     match unsupported {
@@ -183,6 +220,13 @@ pub(super) fn permit(command: &LoreCommand, read_only: bool, transitions: bool) 
         LoreCommand::BranchMetadataSet(_) => ("branch metadata set", false),
         LoreCommand::BranchSwitch(_) => ("branch switch", true),
         LoreCommand::RevisionSync(_) => ("sync", true),
+        LoreCommand::BranchMergeStart(_) => ("branch merge", true),
+        LoreCommand::BranchMergeAbort(_) => ("branch merge abort", true),
+        LoreCommand::BranchMergeResolveMine(_) | LoreCommand::BranchMergeResolveTheirs(_) => {
+            ("branch merge resolve", true)
+        }
+        LoreCommand::BranchMergeResolve(_) => ("branch merge resolve", false),
+        LoreCommand::BranchMergeUnresolve(_) => ("branch merge unresolve", false),
         _ => return Ok(()),
     };
     if read_only {
@@ -374,6 +418,14 @@ impl Request {
             Command::BranchCreate(args) => LoreCommand::BranchCreate(args),
             Command::BranchSwitch(args) => LoreCommand::BranchSwitch(args),
             Command::RevisionSync(args) => LoreCommand::RevisionSync(args),
+            Command::BranchMergeStart(args) => LoreCommand::BranchMergeStart(args),
+            Command::BranchMergeAbort(args) => LoreCommand::BranchMergeAbort(args),
+            Command::BranchMergeResolve(args) => LoreCommand::BranchMergeResolve(args),
+            Command::BranchMergeResolveMine(args) => LoreCommand::BranchMergeResolveMine(args),
+            Command::BranchMergeResolveTheirs(args) => {
+                LoreCommand::BranchMergeResolveTheirs(args)
+            }
+            Command::BranchMergeUnresolve(args) => LoreCommand::BranchMergeUnresolve(args),
         };
         check(&globals, &command)?;
         let cwd = normalized(Path::new(globals.working_directory().unwrap_or("")))?;
@@ -392,6 +444,18 @@ impl Request {
                 bind_targets(&mut args.paths, &roots, &cwd, false)?;
             }
             LoreCommand::FileStage(args) => bind_targets(&mut args.paths, &roots, &cwd, true)?,
+            LoreCommand::BranchMergeResolve(args) => {
+                bind_targets(&mut args.paths, &roots, &cwd, false)?;
+            }
+            LoreCommand::BranchMergeResolveMine(args) => {
+                bind_targets(&mut args.paths, &roots, &cwd, false)?;
+            }
+            LoreCommand::BranchMergeResolveTheirs(args) => {
+                bind_targets(&mut args.paths, &roots, &cwd, false)?;
+            }
+            LoreCommand::BranchMergeUnresolve(args) => {
+                bind_targets(&mut args.paths, &roots, &cwd, false)?;
+            }
             _ => (),
         }
         // Every target is bound. Whatever else the command resolves is relative to the
@@ -514,6 +578,39 @@ mod tests {
             ),
             ..Default::default()
         })
+    }
+
+    fn paths(paths: &[&str]) -> LoreArray<LoreString> {
+        LoreArray::from_vec(paths.iter().map(|path| LoreString::from(*path)).collect())
+    }
+
+    fn merge_start(link: &str) -> LoreCommand {
+        LoreCommand::BranchMergeStart(LoreBranchMergeStartArgs {
+            branch: LoreString::from("feature"),
+            message: LoreString::default(),
+            no_commit: 0,
+            link: LoreString::from(link),
+            ignore_links: 0,
+        })
+    }
+
+    fn merge_abort(link: &str) -> LoreCommand {
+        LoreCommand::BranchMergeAbort(LoreBranchMergeAbortArgs {
+            link: LoreString::from(link),
+            ignore_links: 0,
+        })
+    }
+
+    fn resolve_to(theirs: bool, targets: &[&str]) -> LoreCommand {
+        if theirs {
+            LoreCommand::BranchMergeResolveTheirs(LoreBranchMergeResolveTheirsArgs {
+                paths: paths(targets),
+            })
+        } else {
+            LoreCommand::BranchMergeResolveMine(LoreBranchMergeResolveMineArgs {
+                paths: paths(targets),
+            })
+        }
     }
 
     fn bound(command: io::Result<LoreCommand>) -> Vec<PathBuf> {
@@ -644,6 +741,86 @@ mod tests {
         }
         // Everything that leaves the served revision alone is unaffected.
         assert!(permit(&stage(&["edit.bin"]), false, false).is_ok());
+    }
+
+    // A merge, its abort and a resolution to one side change what the mount serves, as a
+    // move to another revision does; marking a file resolved or unresolved only records.
+    #[test]
+    fn a_merge_is_admitted_as_a_move_and_its_paths_are_bound() {
+        let fixture = fixture();
+        let cwd = &fixture.metadata;
+        let moves = [
+            (merge_start(""), "branch merge"),
+            (merge_abort(""), "branch merge abort"),
+            (resolve_to(true, &["edit.bin"]), "branch merge resolve"),
+            (resolve_to(false, &["edit.bin"]), "branch merge resolve"),
+        ];
+        for (command, name) in moves {
+            assert_eq!(fence(&command), Some(Fence::Moved), "{name}");
+            assert!(permit(&command, false, true).is_ok(), "{name}");
+            for (read_only, transitions, reason) in [
+                (true, true, "mounted read-only"),
+                (false, false, "unmount it first"),
+            ] {
+                let refusal = permit(&command, read_only, transitions)
+                    .expect_err(reason)
+                    .to_string();
+                assert!(refusal.contains(name), "{refusal}");
+                assert!(refusal.contains(reason), "{refusal}");
+            }
+            assert!(request(&fixture, cwd, command).is_ok(), "{name}");
+        }
+        let marks = [
+            LoreCommand::BranchMergeResolve(LoreBranchMergeResolveArgs {
+                paths: paths(&["edit.bin"]),
+            }),
+            LoreCommand::BranchMergeUnresolve(LoreBranchMergeUnresolveArgs {
+                paths: paths(&["edit.bin"]),
+            }),
+        ];
+        for command in marks {
+            assert_eq!(fence(&command), Some(Fence::Recorded));
+            assert!(permit(&command, false, false).is_ok());
+            assert!(
+                permit(&command, true, true)
+                    .expect_err("read-only")
+                    .to_string()
+                    .contains("mounted read-only")
+            );
+            assert!(request(&fixture, cwd, command).is_ok());
+        }
+
+        // A path is the caller's, and means the file in the owner's working tree.
+        let sub = fixture.mountpoint.join("sub");
+        std::fs::create_dir_all(&sub).expect("create directory");
+        for theirs in [true, false] {
+            let bound = request(&fixture, &sub, resolve_to(theirs, &["new.bin", "../edit.bin"]));
+            let bound = match bound.expect("request accepted") {
+                LoreCommand::BranchMergeResolveTheirs(args) => args.paths,
+                LoreCommand::BranchMergeResolveMine(args) => args.paths,
+                _ => panic!("unexpected command"),
+            };
+            assert_eq!(
+                bound
+                    .as_slice()
+                    .iter()
+                    .map(|path| PathBuf::from(path.as_str()))
+                    .collect::<Vec<_>>(),
+                [fixture.owned("sub/new.bin"), fixture.owned("edit.bin")]
+            );
+        }
+        assert!(
+            refusal(request(
+                &fixture,
+                &fixture.elsewhere,
+                resolve_to(true, &["edit.bin"])
+            ))
+            .contains("outside the mounted workspace")
+        );
+
+        // A linked repository is merged by realizing its files, which a mount does not do.
+        assert!(refusal(request(&fixture, cwd, merge_start("linked"))).contains("linked"));
+        assert!(refusal(request(&fixture, cwd, merge_abort("linked"))).contains("linked"));
     }
 
     #[test]
