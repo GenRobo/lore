@@ -51,6 +51,10 @@ use super::response_reader::ResponseReader;
 use crate::connection::RECONNECT_MAX_DELAY;
 use crate::connection::RECONNECT_START_DELAY;
 use crate::connection::reconnect_max_attempts;
+use crate::deadline::GaveUp;
+use crate::deadline::is_away;
+use crate::deadline::next_attempt;
+use crate::deadline::set_away;
 use crate::error::ProtocolError;
 use crate::tls::load_certs;
 use crate::tls::load_private_key;
@@ -86,28 +90,6 @@ const SILENT_PEER_SECS: u64 = 5;
 fn handshake_timeout() -> Duration {
     let limit = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
     crate::deadline::remaining().map_or(limit, |left| left.min(limit))
-}
-
-/// Remotes that a caller with a deadline (see [`crate::deadline`]) gave up waiting for, and
-/// that nothing has connected to since. The first such caller makes reconnect attempts until
-/// its deadline. While the remote stays away each later one makes a single attempt, so that
-/// a long outage fails every request quickly and one attempt finds the remote when it is back.
-static AWAY: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
-
-fn is_away(remote_url: &str) -> bool {
-    AWAY.lock().iter().any(|away| away == remote_url)
-}
-
-fn set_away(remote_url: &str, away: bool) {
-    let mut remotes = AWAY.lock();
-    let listed = remotes.iter().position(|listed| listed == remote_url);
-    match (away, listed) {
-        (true, None) => remotes.push(remote_url.to_string()),
-        (false, Some(listed)) => {
-            remotes.swap_remove(listed);
-        }
-        _ => {}
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -1095,39 +1077,6 @@ where
     lore_info!("Reconnected to {}", remote_url);
 
     Ok(())
-}
-
-/// Why a caller stops trying to reconnect.
-enum GaveUp {
-    /// The reconnect attempts are spent: the connection is given up for good.
-    Exhausted,
-    /// The caller's deadline does not allow another attempt: the connection is left as it
-    /// is, for the next caller to reconnect.
-    Deadline,
-}
-
-/// Before another reconnect attempt: wait out the backoff, or say why there is no other
-/// attempt. A caller with a deadline stops at its deadline or with the last attempt,
-/// whichever comes first, and after one attempt when the remote was `away` already.
-async fn next_attempt(
-    retry: &mut crate::util::Retry,
-    deadline: Option<Instant>,
-    away: bool,
-) -> Result<(), GaveUp> {
-    let Some(deadline) = deadline else {
-        return if retry.wait().await {
-            Ok(())
-        } else {
-            Err(GaveUp::Exhausted)
-        };
-    };
-    if away {
-        return Err(GaveUp::Deadline);
-    }
-    match tokio::time::timeout_at(deadline.into(), retry.wait()).await {
-        Ok(true) if Instant::now() < deadline => Ok(()),
-        _ => Err(GaveUp::Deadline),
-    }
 }
 
 async fn give_up(connection: &QuicConnection, remote_url: &str, gave_up: GaveUp) -> ReconnectError {

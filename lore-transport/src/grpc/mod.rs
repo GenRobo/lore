@@ -59,6 +59,10 @@ use crate::connection::Connection;
 use crate::connection::RECONNECT_MAX_DELAY;
 use crate::connection::RECONNECT_START_DELAY;
 use crate::connection::reconnect_max_attempts;
+use crate::deadline::GaveUp;
+use crate::deadline::is_away;
+use crate::deadline::next_attempt;
+use crate::deadline::set_away;
 use crate::error::ProtocolError;
 use crate::traits::*;
 use crate::types::*;
@@ -456,6 +460,9 @@ pub struct GRPCConnection {
     auth: DashMap<(AuthUrl, UserIdentity, ResourceId), GRPCAuthRef>,
     reconnect: AtomicU32,
     reconnector: Semaphore,
+    /// How many times a caller with a deadline gave up reconnecting. A caller that waited
+    /// for those attempts shares their failure instead of making the same attempts again.
+    abandoned: AtomicU32,
 }
 
 /// The retry state of one call. A call that the server or the connection answers as unavailable
@@ -498,20 +505,51 @@ impl GRPCConnection {
         }
     }
 
-    /// Before retrying `call`: wait out its backoff, or fail once its retries are spent; then
-    /// reconnect, unless another call has reconnected since `call` last did.
+    /// Before retrying `call`: wait out its backoff, or fail once its retries are spent or the
+    /// caller's deadline has passed (see [`crate::deadline`]); then reconnect, unless another
+    /// call has reconnected since `call` last did.
     pub async fn retry(&self, call: &mut CallRetry) -> Result<Channel, ProtocolError> {
-        if !call.backoff.wait().await {
-            lore_debug!(
-                "Giving up on a call to {} after {} retries",
-                self.remote_url,
-                call.backoff.counter()
-            );
-            return Err(ProtocolError::from(lore_base::error::Disconnected));
+        match crate::deadline::wait(call.backoff.wait()).await {
+            Some(true) if !crate::deadline::expired() => {}
+            Some(false) => {
+                lore_debug!(
+                    "Giving up on a call to {} after {} retries",
+                    self.remote_url,
+                    call.backoff.counter()
+                );
+                return Err(ProtocolError::from(lore_base::error::Disconnected));
+            }
+            _ => {
+                lore_debug!(
+                    "Giving up on a call to {} at its caller's deadline",
+                    self.remote_url
+                );
+                return Err(ProtocolError::from(lore_base::error::Disconnected));
+            }
         }
         let channel = self.reconnect(call.reconnect_id).await?;
         call.reconnect_id = self.reconnect.load(Ordering::Relaxed);
         Ok(channel)
+    }
+
+    /// Wait for the answer to a call that only asks, and changes nothing on the server, until
+    /// the caller's deadline if it has one (see [`crate::deadline`]): the call is then dropped,
+    /// which withdraws it from the channel and leaves the channel to the other calls, and
+    /// fails as disconnected.
+    ///
+    /// A channel that lost its server connects again by itself once the server is back, with
+    /// no reconnect made here: whatever the server answers shows that it is no longer away.
+    async fn answer<T>(
+        &self,
+        call: impl Future<Output = Result<T, ProtocolError>>,
+    ) -> Result<T, ProtocolError> {
+        let answer = crate::deadline::wait(call)
+            .await
+            .unwrap_or_else(|| Err(ProtocolError::from(lore_base::error::Disconnected)));
+        if !matches!(answer, Err(ProtocolError::Disconnected(_))) {
+            set_away(self.remote_url.as_str(), false);
+        }
+        answer
     }
 
     pub async fn repository_authz(
@@ -574,8 +612,19 @@ impl GRPCConnection {
         auth
     }
 
+    /// Replace a channel that is lost with a new one, unless another call already has.
+    ///
+    /// A caller without a deadline makes every reconnect attempt, minutes of them, and gives
+    /// the channel up for good when they are spent. A caller with a deadline (see
+    /// [`crate::deadline`]) waits for a reconnect in progress, and makes attempts of its own,
+    /// only until then, and makes a single attempt while the remote is known to be away. It
+    /// gives up without giving the channel up: the next call tries again.
     pub async fn reconnect(&self, reconnect_id: u32) -> Result<Channel, ProtocolError> {
-        let _permit = self.reconnector.acquire().await;
+        let deadline = crate::deadline::current();
+        let abandoned = self.abandoned.load(Ordering::Relaxed);
+        let Some(_permit) = crate::deadline::wait(self.reconnector.acquire()).await else {
+            return Err(ProtocolError::from(lore_base::error::Disconnected));
+        };
 
         let current_reconnect_id = self.reconnect.load(Ordering::Relaxed);
         if current_reconnect_id == 0 {
@@ -586,23 +635,42 @@ impl GRPCConnection {
             // Something else completed the reconnection already
             return Ok(self.channel());
         }
+        if deadline.is_some_and(|deadline| {
+            Instant::now() >= deadline || self.abandoned.load(Ordering::Relaxed) != abandoned
+        }) {
+            // Out of time, or the attempts this caller waited behind were given up: it shares
+            // their failure, and the channel is left for the next call to reconnect.
+            return Err(ProtocolError::from(lore_base::error::Disconnected));
+        }
 
         let mut retry_count = 1;
         let max_attempts = reconnect_max_attempts();
         let mut retry =
             crate::util::retry(RECONNECT_START_DELAY, RECONNECT_MAX_DELAY, max_attempts);
+        let away = deadline.is_some() && is_away(self.remote_url.as_str());
 
         loop {
-            lore_info!(
-                "Reconnecting to {} attempt {} / {}",
-                self.remote_url,
-                retry_count,
-                max_attempts
-            );
+            if deadline.is_some() {
+                lore_info!(
+                    "Reconnecting to {} attempt {retry_count}, for a request with a deadline",
+                    self.remote_url
+                );
+            } else {
+                lore_info!(
+                    "Reconnecting to {} attempt {} / {}",
+                    self.remote_url,
+                    retry_count,
+                    max_attempts
+                );
+            }
 
             let start = Instant::now();
 
-            match connect_to_endpoint(self.remote_url.as_str()).await {
+            // A connection attempt that is given up at the caller's deadline has failed.
+            let attempt = crate::deadline::wait(connect_to_endpoint(self.remote_url.as_str()))
+                .await
+                .unwrap_or_else(|| Err(ProtocolError::from(lore_base::error::Disconnected)));
+            match attempt {
                 Ok(channel) => {
                     let new_reconnect_id = 1 + self.reconnect.fetch_add(1, Ordering::Relaxed);
 
@@ -616,6 +684,7 @@ impl GRPCConnection {
                         let mut lock = self.channel.write();
                         *lock = channel.clone();
                     }
+                    set_away(self.remote_url.as_str(), false);
 
                     lore_info!("Reconnected to {}", self.remote_url);
 
@@ -623,16 +692,28 @@ impl GRPCConnection {
                 }
                 Err(err) => {
                     lore_debug!("Reconnect attempt failed: {err}");
-                    if !retry.wait().await {
-                        lore_debug!("Reconnect attempts exhausted, giving up");
-                        // Indicate that any pending commands entering this flow should give up
-                        self.reconnect.store(0, Ordering::Relaxed);
-                        for connection in self.connections.lock().iter() {
-                            if let Some(connection) = connection.upgrade() {
-                                connection.stale.store(true, Ordering::Relaxed);
+                    match next_attempt(&mut retry, deadline, away).await {
+                        Ok(()) => {}
+                        Err(GaveUp::Exhausted) => {
+                            lore_debug!("Reconnect attempts exhausted, giving up");
+                            // Indicate that any pending commands entering this flow should give up
+                            self.reconnect.store(0, Ordering::Relaxed);
+                            for connection in self.connections.lock().iter() {
+                                if let Some(connection) = connection.upgrade() {
+                                    connection.stale.store(true, Ordering::Relaxed);
+                                }
                             }
+                            return Err(err);
                         }
-                        return Err(err);
+                        Err(GaveUp::Deadline) => {
+                            lore_info!(
+                                "{} did not answer in the time a request had: the next request tries again",
+                                self.remote_url
+                            );
+                            set_away(self.remote_url.as_str(), true);
+                            self.abandoned.fetch_add(1, Ordering::Relaxed);
+                            return Err(ProtocolError::from(lore_base::error::Disconnected));
+                        }
                     }
                 }
             }
@@ -845,7 +926,9 @@ pub async fn connect(
         auth: DashMap::new(),
         reconnect: AtomicU32::new(1),
         reconnector: Semaphore::new(1),
+        abandoned: AtomicU32::new(0),
     });
+    set_away(connection.remote_url.as_str(), false);
     connection.used_by(user);
 
     if let Some(mut lock) = connection_lock {
@@ -1389,7 +1472,10 @@ impl Revision for GRPCRevision {
     ) -> Result<BranchQueryResponse, ProtocolError> {
         let mut call = self.connection.call_retry();
         loop {
-            let result = self.client.read().await.branch_query(branch, name).await;
+            let result = self
+                .connection
+                .answer(async { self.client.read().await.branch_query(branch, name).await })
+                .await;
             match result {
                 Err(ProtocolError::Disconnected(_)) => {
                     self.reconnect(&mut call).await?;
@@ -1426,7 +1512,10 @@ impl Revision for GRPCRevision {
     async fn branch_list(&self) -> Result<BranchListResponse, ProtocolError> {
         let mut call = self.connection.call_retry();
         loop {
-            let result = self.client.read().await.branch_list().await;
+            let result = self
+                .connection
+                .answer(async { self.client.read().await.branch_list().await })
+                .await;
             match result {
                 Err(ProtocolError::Disconnected(_)) => {
                     self.reconnect(&mut call).await?;
@@ -1800,7 +1889,10 @@ mod build_handshake_tests {
     fn a_user_agent_without_a_build_token_cannot_prove_a_match() {
         // Pre-handshake clients, and anything using the LORE_USER_AGENT escape
         // hatch, advertise no build: the server must treat this as unmatchable.
-        assert_eq!(build_sha_from_user_agent("lore-transport/0.8.6-nightly+0"), None);
+        assert_eq!(
+            build_sha_from_user_agent("lore-transport/0.8.6-nightly+0"),
+            None
+        );
         assert_eq!(build_sha_from_user_agent("grpc-go/1.2"), None);
         assert_eq!(build_sha_from_user_agent(""), None);
         // An empty build token is not a build.
