@@ -1309,7 +1309,8 @@ async fn clone_materialize(
                 state.clone(),
                 layers,
                 options.prefetch.as_deref(),
-            );
+            )
+            .map_err(CloneError::internal)?;
             return Ok(());
         }
         #[cfg(all(target_os = "linux", feature = "vfs"))]
@@ -1349,7 +1350,8 @@ async fn clone_materialize(
                 options.prefetch.as_deref(),
                 Some(overlay),
                 crate::vfs::fuse::VfsMountOptions::default(),
-            );
+            )
+            .map_err(CloneError::internal)?;
             return Ok(());
         }
         #[cfg(not(feature = "vfs"))]

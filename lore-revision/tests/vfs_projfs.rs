@@ -41,8 +41,7 @@ mod tests {
 
     include!("helper.rs");
 
-    /// Serializes the ProjFS tests: `serve` sets the process working directory, so two mounts
-    /// in one test binary must not overlap.
+    /// The fixtures use process-wide configuration; avoid running two mounts concurrently.
     static SERVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn projfs_available() -> bool {
@@ -103,7 +102,8 @@ mod tests {
         let mountpoint = mountpoint.to_path_buf();
         std::thread::spawn(move || {
             runtime().block_on(LORE_CONTEXT.scope(execution, async move {
-                lore_revision::projfs::serve::serve(&mountpoint, repository, state, None, None);
+                lore_revision::projfs::serve::serve(&mountpoint, repository, state, None, None)
+                    .expect("serve ProjectedFS workspace");
             }));
         })
     }

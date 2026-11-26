@@ -32,6 +32,10 @@ default = []
 oodle = ["lore/oodle"]
 vfs = ["lore/vfs"]
 
+[dev-dependencies]
+blake3 = { workspace = true }
+tempfile = "3"
+
 [build-dependencies]
 vergen = { workspace = true }
 anyhow = { workspace = true }

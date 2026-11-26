@@ -1,0 +1,572 @@
+// SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-License-Identifier: MIT
+//! What a mount owner accepts from another process: a closed set of commands, each with the
+//! options whose meaning the owner can keep, and targets that stay inside the workspace.
+use std::any::TypeId;
+use std::io;
+use std::path::Component;
+use std::path::Path;
+use std::path::PathBuf;
+
+use lore_revision::interface::LoreArray;
+use lore_revision::interface::LoreGlobalArgs;
+use lore_revision::interface::LoreString;
+use serde::Deserialize;
+
+use crate::branch::LoreBranchListArgs;
+use crate::file::LoreFileStageArgs;
+use crate::remote::command::LoreCommand;
+use crate::remote::message::MessageToServer;
+use crate::repository::LoreRepositoryStatusArgs;
+use crate::revision::LoreRevisionCommitArgs;
+
+/// Whether a command of this argument type is ever sent to a mount owner. Everything else
+/// opens the repository itself, and so fails on the owner's lock while the mount lives.
+pub(super) fn routable<T: 'static>() -> bool {
+    let id = TypeId::of::<T>();
+    id == TypeId::of::<LoreRepositoryStatusArgs>()
+        || id == TypeId::of::<LoreFileStageArgs>()
+        || id == TypeId::of::<LoreRevisionCommitArgs>()
+        || id == TypeId::of::<LoreBranchListArgs>()
+}
+
+/// The same serde representation as [`MessageToServer`], restricted to the admitted
+/// commands: a general service command (raw storage, login, sync, service control) does not
+/// deserialize at all.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Request {
+    globals: LoreGlobalArgs,
+    command: Command,
+}
+
+#[derive(Deserialize)]
+enum Command {
+    RepositoryStatus(LoreRepositoryStatusArgs),
+    FileStage(LoreFileStageArgs),
+    RevisionCommit(LoreRevisionCommitArgs),
+    BranchList(LoreBranchListArgs),
+}
+
+/// Refuse the options the owner cannot honour. Run by the client before it sends anything
+/// and again by the owner on what it received.
+pub(super) fn check(globals: &LoreGlobalArgs, command: &LoreCommand) -> io::Result<()> {
+    if !globals.identity.is_empty()
+        || globals.force != 0
+        || globals.in_memory != 0
+        || globals.remote != 0
+        || globals.store_keep_alive != 0
+        || globals.store_keep_alive_seconds != 0
+    {
+        return Err(io::Error::other(
+            "identity overrides, --force, --remote and store overrides are not supported \
+             through a mounted workspace",
+        ));
+    }
+    let unsupported = match command {
+        LoreCommand::RepositoryStatus(args) => (args.reset != 0).then_some("status --reset"),
+        LoreCommand::FileStage(args) => (args.case_change > 2).then_some("this stage option"),
+        LoreCommand::RevisionCommit(args) => (!(args.link.is_empty()
+            && args.layer.is_empty()
+            && args.link_paths.is_empty()
+            && args.link_messages.is_empty()
+            && args.layer_paths.is_empty()
+            && args.layer_messages.is_empty()))
+        .then_some("committing links or layers"),
+        LoreCommand::BranchList(_) => None,
+        _ => Some("this command"),
+    };
+    match unsupported {
+        None => Ok(()),
+        Some(what) => Err(io::Error::other(format!(
+            "{what} is not supported through a mounted workspace"
+        ))),
+    }
+}
+
+/// The directories a request's paths are resolved against, all normalized.
+struct Roots {
+    /// The owner's working tree: where the workspace's files are on disk.
+    working: PathBuf,
+    /// Where the workspace is served; the working tree itself unless the provider keeps
+    /// written files in a separate overlay.
+    mountpoint: PathBuf,
+    /// The repository directory.
+    metadata: PathBuf,
+}
+
+fn safe_component(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    if [".urc", ".lore", ".git"]
+        .iter()
+        .any(|dot| name.eq_ignore_ascii_case(dot))
+        || name.contains('\0')
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        // Alternate data streams, device names and Win32 name aliases must not escape the
+        // regular workspace file namespace.
+        if name.contains(':') || name.ends_with(['.', ' ']) {
+            return false;
+        }
+        let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let numbered = |prefix: &str| {
+            stem.strip_prefix(prefix).is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        };
+        if matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || numbered("COM")
+            || numbered("LPT")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn normalized(path: &Path) -> io::Result<PathBuf> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| io::Error::other("non-UTF-8 workspace path"))?;
+    Ok(PathBuf::from(lore_revision::util::path::clean(
+        text.to_owned(),
+    )))
+}
+
+/// Refuse a path that leaves the working tree through a symbolic link or junction, a
+/// dangling one included. Stops at the first missing component: a deleted file is a valid
+/// target.
+fn check_under(root: &Path, relative: &Path) -> io::Result<()> {
+    let mut target = root.to_owned();
+    let mut missing = false;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::other("invalid workspace path component"));
+        };
+        if !safe_component(name) {
+            return Err(io::Error::other("reserved workspace path component"));
+        }
+        target.push(name);
+        if missing {
+            continue;
+        }
+        match std::fs::symlink_metadata(&target) {
+            Ok(info) if info.is_symlink() => {
+                return Err(io::Error::other(
+                    "mounted commands do not traverse symbolic links",
+                ));
+            }
+            Ok(_) =>
+            {
+                #[cfg(windows)]
+                if normalized(&std::fs::canonicalize(&target)?)? != target {
+                    return Err(io::Error::other("redirected mounted workspace path"));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => missing = true,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Rewrite each path the caller named to the file it means in the owner's working tree.
+///
+/// A path is taken as the caller's shell would take it — relative to the caller's working
+/// directory — and must then lie in the workspace as the caller sees it: under the
+/// mountpoint, or under the repository directory when the caller ran the command from
+/// there (its files are the mount's). As in an unmounted workspace, `stage` also accepts a
+/// workspace-relative path from any other directory when that names an existing file.
+fn bind_targets(
+    paths: &mut LoreArray<LoreString>,
+    roots: &Roots,
+    cwd: &Path,
+    stage: bool,
+) -> io::Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut bound = Vec::with_capacity(paths.len());
+    for path in paths.as_slice() {
+        let text = path.as_str();
+        if text.is_empty() || text == "." {
+            bound.push(LoreString::from("."));
+            continue;
+        }
+        let input = normalized(Path::new(text))?;
+        let target = normalized(&cwd.join(&input))?;
+        let mut workspace_relative = false;
+        let relative = if let Ok(relative) = target.strip_prefix(&roots.mountpoint) {
+            relative
+        } else if let Ok(relative) = target.strip_prefix(&roots.working) {
+            relative
+        } else if !input.is_absolute()
+            && let Ok(relative) = target.strip_prefix(&roots.metadata)
+        {
+            relative
+        } else if stage && !input.is_absolute() {
+            workspace_relative = true;
+            input.as_path()
+        } else {
+            return Err(io::Error::other(format!(
+                "{text} is outside the mounted workspace"
+            )));
+        };
+        check_under(&roots.working, relative)?;
+        let target = roots.working.join(relative);
+        if workspace_relative && !target.exists() {
+            return Err(io::Error::other(format!(
+                "{text} is outside the mounted workspace"
+            )));
+        }
+        bound.push(LoreString::from_path(target));
+    }
+    *paths = LoreArray::from_vec(bound);
+    Ok(())
+}
+
+impl Request {
+    /// Validate a request against the owner's own identity and bind it to the owner's
+    /// working tree. `metadata` is the canonical repository directory the owner serves,
+    /// `working_root` its working tree and `mountpoint` where the workspace is served.
+    pub(super) fn prepare(
+        self,
+        metadata: &Path,
+        working_root: &Path,
+        mountpoint: &Path,
+    ) -> io::Result<MessageToServer> {
+        let mut globals = self.globals;
+        // Compare the claimed path to the identity the owner is already bound to. In
+        // particular, never open or canonicalize a path the peer supplied.
+        if Path::new(globals.repository_path()) != metadata {
+            return Err(io::Error::other("mounted workspace repository mismatch"));
+        }
+        let mut command = match self.command {
+            Command::RepositoryStatus(args) => LoreCommand::RepositoryStatus(args),
+            Command::FileStage(args) => LoreCommand::FileStage(args),
+            Command::RevisionCommit(args) => LoreCommand::RevisionCommit(args),
+            Command::BranchList(args) => LoreCommand::BranchList(args),
+        };
+        check(&globals, &command)?;
+        let cwd = normalized(Path::new(globals.working_directory().unwrap_or("")))?;
+        if !cwd.is_absolute() {
+            return Err(io::Error::other(
+                "mounted request requires an absolute caller working directory",
+            ));
+        }
+        let roots = Roots {
+            working: normalized(working_root)?,
+            mountpoint: normalized(mountpoint)?,
+            metadata: normalized(metadata)?,
+        };
+        match &mut command {
+            LoreCommand::RepositoryStatus(args) => {
+                bind_targets(&mut args.paths, &roots, &cwd, false)?;
+            }
+            LoreCommand::FileStage(args) => bind_targets(&mut args.paths, &roots, &cwd, true)?,
+            _ => (),
+        }
+        // Every target is bound. Whatever else the command resolves is relative to the
+        // owner's working tree, never to the owner process's own working directory.
+        globals.working_directory = LoreString::from_path(roots.working);
+        Ok(MessageToServer { globals, command })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::revision::LoreRevisionSyncArgs;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        metadata: PathBuf,
+        working: PathBuf,
+        mountpoint: PathBuf,
+        elsewhere: PathBuf,
+    }
+
+    /// A FUSE-shaped layout: the repository, the mountpoint and the overlay holding the
+    /// written files are three different directories. `edit.bin` and `sub/new.bin` were
+    /// written; `cold.bin` was not, so the overlay has no such file.
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        let fixture = Fixture {
+            metadata: base.join("repository"),
+            working: base.join("overlay"),
+            mountpoint: base.join("view"),
+            elsewhere: base.join("elsewhere"),
+            _dir: dir,
+        };
+        for directory in [
+            &fixture.metadata,
+            &fixture.mountpoint,
+            &fixture.elsewhere,
+            &fixture.working.join("sub"),
+        ] {
+            std::fs::create_dir_all(directory).expect("create directory");
+        }
+        std::fs::write(fixture.working.join("edit.bin"), b"edit").expect("write");
+        std::fs::write(fixture.working.join("sub/new.bin"), b"new").expect("write");
+        fixture
+    }
+
+    fn request(fixture: &Fixture, cwd: &Path, command: LoreCommand) -> io::Result<LoreCommand> {
+        let message = MessageToServer {
+            globals: LoreGlobalArgs {
+                repository_path: LoreString::from_path(fixture.metadata.clone()),
+                working_directory: LoreString::from_path(cwd),
+                ..Default::default()
+            },
+            command,
+        };
+        let frame = serde_json::to_vec(&message).expect("encode");
+        let request: Request = serde_json::from_slice(&frame)?;
+        let prepared = request.prepare(&fixture.metadata, &fixture.working, &fixture.mountpoint)?;
+        assert_eq!(
+            prepared.globals.working_directory(),
+            fixture.working.to_str(),
+            "the command must resolve against the owner's working tree"
+        );
+        Ok(prepared.command)
+    }
+
+    fn stage(paths: &[&str]) -> LoreCommand {
+        LoreCommand::FileStage(LoreFileStageArgs {
+            paths: LoreArray::from_vec(paths.iter().map(|path| LoreString::from(*path)).collect()),
+            case_change: 0,
+            scan: 0,
+        })
+    }
+
+    fn status(paths: &[&str]) -> LoreCommand {
+        LoreCommand::RepositoryStatus(LoreRepositoryStatusArgs {
+            staged: 1,
+            scan: 1,
+            check_dirty: 0,
+            reset: 0,
+            sync_point: 0,
+            revision_only: 0,
+            count: 0,
+            paths: LoreArray::from_vec(paths.iter().map(|path| LoreString::from(*path)).collect()),
+        })
+    }
+
+    fn bound(command: io::Result<LoreCommand>) -> Vec<PathBuf> {
+        match command.expect("request accepted") {
+            LoreCommand::FileStage(args) => args.paths,
+            LoreCommand::RepositoryStatus(args) => args.paths,
+            _ => panic!("unexpected command"),
+        }
+        .as_slice()
+        .iter()
+        .map(|path| PathBuf::from(path.as_str()))
+        .collect()
+    }
+
+    fn refusal(command: io::Result<LoreCommand>) -> String {
+        match command {
+            Ok(_) => panic!("request must be refused"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_path_named_from_the_mountpoint_binds_to_the_owners_working_tree() {
+        let fixture = fixture();
+        let sub = fixture.mountpoint.join("sub");
+        std::fs::create_dir_all(&sub).expect("create directory");
+
+        assert_eq!(
+            bound(request(&fixture, &sub, stage(&["new.bin", "../edit.bin"]))),
+            [
+                fixture.working.join("sub/new.bin"),
+                fixture.working.join("edit.bin")
+            ]
+        );
+        let absolute = fixture.mountpoint.join("edit.bin");
+        assert_eq!(
+            bound(request(
+                &fixture,
+                &fixture.elsewhere,
+                status(&[absolute.to_str().expect("utf-8")])
+            )),
+            [fixture.working.join("edit.bin")]
+        );
+        // A file nobody wrote is not in the overlay; it is still a workspace path.
+        assert_eq!(
+            bound(request(&fixture, &fixture.mountpoint, stage(&["cold.bin"]))),
+            [fixture.working.join("cold.bin")]
+        );
+    }
+
+    #[test]
+    fn a_path_named_from_the_repository_directory_binds_to_its_mounted_counterpart() {
+        let fixture = fixture();
+        assert_eq!(
+            bound(request(
+                &fixture,
+                &fixture.metadata,
+                stage(&["sub/new.bin", "."])
+            )),
+            [fixture.working.join("sub/new.bin"), PathBuf::from(".")]
+        );
+    }
+
+    #[test]
+    fn stage_from_elsewhere_takes_only_an_existing_workspace_relative_path() {
+        let fixture = fixture();
+        assert_eq!(
+            bound(request(&fixture, &fixture.elsewhere, stage(&["edit.bin"]))),
+            [fixture.working.join("edit.bin")]
+        );
+        assert!(
+            refusal(request(
+                &fixture,
+                &fixture.elsewhere,
+                stage(&["absent.bin"])
+            ))
+            .contains("outside the mounted workspace")
+        );
+        // Status has no such convenience: its path must lie in the workspace.
+        assert!(
+            refusal(request(&fixture, &fixture.elsewhere, status(&["edit.bin"])))
+                .contains("outside the mounted workspace")
+        );
+    }
+
+    #[test]
+    fn a_path_cannot_leave_the_workspace() {
+        let fixture = fixture();
+        let outside = fixture.elsewhere.join("secret");
+        std::fs::write(&outside, b"secret").expect("write");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&fixture.elsewhere, fixture.working.join("link"))
+            .expect("symlink");
+
+        for (cwd, path) in [
+            (&fixture.metadata, outside.to_str().expect("utf-8")),
+            (&fixture.metadata, "../elsewhere/secret"),
+            (&fixture.elsewhere, "../elsewhere/secret"),
+            (&fixture.mountpoint, ".lore/id"),
+            (&fixture.mountpoint, "sub/.git/config"),
+            #[cfg(unix)]
+            (&fixture.mountpoint, "link/secret"),
+        ] {
+            let reason = refusal(request(&fixture, cwd, stage(&[path])));
+            assert!(
+                reason.contains("workspace") || reason.contains("symbolic"),
+                "{path} from {}: {reason}",
+                cwd.display()
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_admitted_commands_and_options_are_accepted() {
+        let fixture = fixture();
+        let cwd = &fixture.metadata;
+
+        let commit = |link: &str| {
+            LoreCommand::RevisionCommit(LoreRevisionCommitArgs {
+                message: LoreString::from("message"),
+                link: LoreString::from(link),
+                link_paths: LoreArray::default(),
+                link_messages: LoreArray::default(),
+                layer: LoreString::default(),
+                layer_paths: LoreArray::default(),
+                layer_messages: LoreArray::default(),
+                stats: 0,
+            })
+        };
+        assert!(request(&fixture, cwd, commit("")).is_ok());
+        assert!(
+            request(
+                &fixture,
+                cwd,
+                LoreCommand::BranchList(LoreBranchListArgs { archived: 0 })
+            )
+            .is_ok()
+        );
+        assert!(refusal(request(&fixture, cwd, commit("all"))).contains("not supported"));
+
+        let mut reset = status(&[]);
+        if let LoreCommand::RepositoryStatus(args) = &mut reset {
+            args.reset = 1;
+        }
+        assert!(refusal(request(&fixture, cwd, reset)).contains("not supported"));
+
+        // A command outside the admitted set does not even parse as a request.
+        let sync = LoreCommand::RevisionSync(LoreRevisionSyncArgs::default());
+        assert!(request(&fixture, cwd, sync).is_err());
+    }
+
+    #[test]
+    fn a_request_cannot_redirect_the_owner() {
+        let fixture = fixture();
+        let message = |globals: LoreGlobalArgs| {
+            let frame = serde_json::to_vec(&MessageToServer {
+                globals,
+                command: status(&[]),
+            })
+            .expect("encode");
+            serde_json::from_slice::<Request>(&frame)
+                .and_then(|request| {
+                    request
+                        .prepare(&fixture.metadata, &fixture.working, &fixture.mountpoint)
+                        .map_err(serde::de::Error::custom)
+                })
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        };
+        let globals = || LoreGlobalArgs {
+            repository_path: LoreString::from_path(fixture.metadata.clone()),
+            working_directory: LoreString::from_path(fixture.metadata.clone()),
+            ..Default::default()
+        };
+        assert_eq!(message(globals()), Ok(()));
+
+        let mut other_repository = globals();
+        other_repository.repository_path = LoreString::from_path(fixture.elsewhere.clone());
+        assert!(
+            message(other_repository)
+                .expect_err("another repository")
+                .contains("repository mismatch")
+        );
+
+        for change in [
+            (|globals: &mut LoreGlobalArgs| globals.force = 1) as fn(&mut LoreGlobalArgs),
+            |globals| globals.in_memory = 1,
+            |globals| globals.remote = 1,
+            |globals| globals.identity = LoreString::from("someone-else"),
+            |globals| globals.store_keep_alive = 1,
+        ] {
+            let mut globals = globals();
+            change(&mut globals);
+            assert!(
+                message(globals)
+                    .expect_err("override")
+                    .contains("not supported")
+            );
+        }
+
+        let mut relative = globals();
+        relative.working_directory = LoreString::from("relative/cwd");
+        assert!(
+            message(relative)
+                .expect_err("relative cwd")
+                .contains("absolute")
+        );
+    }
+}

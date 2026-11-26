@@ -7,6 +7,7 @@ use std::io::Read;
 use std::io::Write;
 #[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::slice;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use dashmap::DashMap;
+use futures::future::BoxFuture;
 use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::runtime::runtime;
@@ -25,7 +27,6 @@ use windows_sys::Win32;
 use windows_sys::Win32::Storage::ProjectedFileSystem;
 
 use crate::change::FileAction;
-use crate::file::dirty::ExplicitDirty;
 use crate::interface::ExecutionContext;
 use crate::lore::Context;
 use crate::lore::Hash;
@@ -35,6 +36,7 @@ use crate::lore_error;
 use crate::lore_info;
 use crate::repository::RepositoryContext;
 use crate::repository::clone::VirtualLayer;
+use crate::repository::served;
 use crate::state::State;
 use crate::util::path::RelativePath;
 use crate::vfs::core;
@@ -102,10 +104,9 @@ struct InstanceContext {
     layers: Arc<Mutex<Arc<Vec<VirtualLayer>>>>,
     entry_map: DashMap<Context, EnumerationInstance>,
     file_log: Option<Mutex<File>>,
-    /// Files reported as an add when created whose creating handle has not yet closed. Used to
-    /// avoid downgrading the add to a modify when that handle closes, matching the FUSE
-    /// backend's per-handle `is_new` guard.
-    created_pending: Mutex<HashSet<String>>,
+    /// Notifications contain mount-relative paths, not store writes. The owner drains them
+    /// under the same gate as commands, never while ProjFS is waiting on a callback.
+    pending: Arc<Mutex<HashSet<String>>>,
     /// Repository-relative paths with a staged delete, hidden from the projection so a delete
     /// performed outside this mount (CLI, sync from elsewhere) is not undone by the projected
     /// entry reappearing. Local deletes through the mount are additionally tombstoned on disk
@@ -117,11 +118,6 @@ impl InstanceContext {
     /// Snapshot of the current projection layers (cloned out of the swap lock).
     fn current_layers(&self) -> Arc<Vec<VirtualLayer>> {
         self.layers.lock().clone()
-    }
-
-    /// The base repository module (layer 0).
-    fn base_module(&self) -> Arc<RepositoryContext> {
-        self.current_layers()[0].module.clone()
     }
 
     /// Whether a repository-relative path has a staged delete and is hidden from projection.
@@ -155,16 +151,42 @@ fn is_supported() -> bool {
     true
 }
 
+/// A size-matched committed file can skip a scan's content read only if ProjFS certifies an
+/// untouched, unhydrated placeholder. Full/dirty/unknown items take the ordinary comparison
+/// path. Hydrated placeholders can be compared without fetching anything (and may cache data
+/// from a previously served revision).
+pub(crate) fn is_clean_placeholder(path: &Path) -> bool {
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut state = 0;
+    let query =
+        |state: &mut _| unsafe { ProjectedFileSystem::PrjGetOnDiskFileState(wide.as_ptr(), state) };
+    let mut result = query(&mut state);
+    if result == ERROR_FILE_NOT_FOUND {
+        // Enumeration does not necessarily leave a placeholder on disk. Request only file
+        // attributes to instantiate its metadata, never its contents.
+        let Ok(_metadata) = std::fs::OpenOptions::new()
+            .access_mode(Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES)
+            .open(path)
+        else {
+            return false;
+        };
+        result = query(&mut state);
+    }
+    result == 0 && state == ProjectedFileSystem::PRJ_FILE_STATE_PLACEHOLDER
+}
+
 pub fn serve(
     path: impl AsRef<Path>,
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
     layer: Option<VirtualLayer>,
     prefetch: Option<&str>,
-) {
+) -> Result<(), String> {
     if !is_supported() {
-        lore_error!("ProjectedFS not supported");
-        return;
+        return Err("ProjectedFS not supported".to_string());
+    }
+    if repository.try_write_token().is_none() {
+        return Err("ProjectedFS workspace requires a writable owner context".to_string());
     }
 
     let file_log = if let Ok(value) = std::env::var("LORE_VIRTUAL_FILE_LOG") {
@@ -204,21 +226,11 @@ pub fn serve(
         None
     };
 
-    let repository_path = match repository.require_path() {
-        Ok(repository_path) => repository_path,
-        Err(err) => {
-            lore_error!("Cannot serve ProjectedFS: {err}");
-            return;
-        }
-    };
-    if let Err(err) = std::env::set_current_dir(repository_path) {
-        lore_error!("Failed to set repository path as current working dir: {err}");
-        return;
-    }
-
-    let id_path = path
-        .as_ref()
-        .join(crate::repository::RepositoryFormat::detect(path.as_ref()).dot_dir())
+    let mountpoint = std::path::absolute(path.as_ref())
+        .map_err(|err| format!("Invalid ProjectedFS mountpoint: {err}"))?;
+    let repository = Arc::new(repository.for_served_working_root(mountpoint.clone(), false));
+    let id_path = mountpoint
+        .join(crate::repository::RepositoryFormat::detect(&mountpoint).dot_dir())
         .join(DOT_PROJFSID);
     let mut uuid = uuid::Uuid::nil();
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -236,7 +248,7 @@ pub fn serve(
         }
     }
 
-    let pathref = path.as_ref();
+    let pathref = mountpoint.as_path();
     let mut path: Vec<u16> = {
         #[cfg(not(target_os = "windows"))]
         {
@@ -270,8 +282,7 @@ pub fn serve(
             .open(id_path.as_path())
             .and_then(|mut file| file.write_all(uuid.as_bytes()));
         if let Err(err) = id_write {
-            lore_error!("Failed to write ProjectedFS UUID to file: {err}");
-            return;
+            return Err(format!("Failed to write ProjectedFS UUID: {err}"));
         }
 
         // Safety: Win32 API call
@@ -289,11 +300,10 @@ pub fn serve(
             // Removing a file this module just created; not repository-tracked content.
             #[allow(clippy::disallowed_methods)]
             let _ = std::fs::remove_file(id_path.as_path());
-            lore_error!(
+            return Err(format!(
                 "Failed to mark directory as ProjectedFS placeholder: {}",
                 Win32Error::from(res)
-            );
-            return;
+            ));
         }
     }
 
@@ -308,14 +318,12 @@ pub fn serve(
         CancelCommandCallback: None,
     };
 
-    // Watch the whole virtualization root for the write operations Lore tracks. The
-    // no-modification close is subscribed only to retire `created_pending` bookkeeping.
+    // Subscribe only to changes; a read or metadata query does not dirty the workspace.
     let notification_root: Vec<u16> = vec![0];
     let mut notification_mappings = [ProjectedFileSystem::PRJ_NOTIFICATION_MAPPING {
         NotificationBitMask: ProjectedFileSystem::PRJ_NOTIFY_NEW_FILE_CREATED
             | ProjectedFileSystem::PRJ_NOTIFY_FILE_OVERWRITTEN
             | ProjectedFileSystem::PRJ_NOTIFY_FILE_RENAMED
-            | ProjectedFileSystem::PRJ_NOTIFY_FILE_HANDLE_CLOSED_NO_MODIFICATION
             | ProjectedFileSystem::PRJ_NOTIFY_FILE_HANDLE_CLOSED_FILE_MODIFIED
             | ProjectedFileSystem::PRJ_NOTIFY_FILE_HANDLE_CLOSED_FILE_DELETED,
         NotificationRoot: notification_root.as_ptr(),
@@ -356,13 +364,14 @@ pub fn serve(
         let hidden = hidden.clone();
         let execution = execution_context();
         let seed_repository = repository.clone();
-        let _ = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             runtime().block_on(LORE_CONTEXT.scope(execution, async move {
                 let deleted = core::staged_delete_paths(seed_repository).await;
                 hidden.lock().extend(deleted);
             }));
         })
-        .join();
+        .join()
+        .map_err(|_| "Failed to initialize ProjectedFS staged deletes".to_string())?;
     }
 
     let mut instance_context = InstanceContext {
@@ -375,21 +384,8 @@ pub fn serve(
         layers: Arc::new(Mutex::new(Arc::new(layers))),
         entry_map: DashMap::default(),
         file_log,
-        created_pending: Mutex::new(HashSet::new()),
+        pending: Arc::default(),
         hidden,
-    };
-
-    // Created before starting virtualization so an `lore unmount` racing the mount startup can
-    // still find the event.
-    let stop_event_name = stop_event_name(pathref);
-    // Safety: Win32 API call with a valid, null-terminated name
-    let stop_event = unsafe {
-        Win32::System::Threading::CreateEventW(
-            std::ptr::null(),
-            1, // manual reset: every waiter sees the signal
-            0,
-            stop_event_name.as_ptr(),
-        )
     };
 
     // Safety: Win32 API call, all passed in raw pointers are valid
@@ -403,19 +399,61 @@ pub fn serve(
         )
     };
     if res != 0 {
-        lore_error!(
+        return Err(format!(
             "Failed to start ProjectedFS virtualization: {}",
             Win32Error::from(res)
-        );
-        return;
+        ));
     }
 
     // Safety: Win32 API call, pointers are valid
-    unsafe {
+    let info_result = unsafe {
         ProjectedFileSystem::PrjGetVirtualizationInstanceInfo(
             instance_context.instance,
             &raw mut instance_context.instance_info,
-        );
+        )
+    };
+    let instance = InstanceHandle(instance_context.instance);
+    if info_result != 0 {
+        unsafe { ProjectedFileSystem::PrjStopVirtualizing(instance.0) };
+        return Err(format!(
+            "Failed to query ProjectedFS instance: {}",
+            Win32Error::from(info_result)
+        ));
+    }
+
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let provider = Arc::new(Provider {
+        instance,
+        repository: repository.clone(),
+        layers: instance_context.layers.clone(),
+        hidden: instance_context.hidden.clone(),
+        pending: instance_context.pending.clone(),
+    });
+    let owner = match served::open(served::Owner {
+        repository: repository.clone(),
+        mountpoint: mountpoint.clone(),
+        gate: gate.clone(),
+        provider: provider.clone(),
+    }) {
+        Ok(owner) => owner,
+        Err(err) => {
+            unsafe { ProjectedFileSystem::PrjStopVirtualizing(instance.0) };
+            return Err(format!(
+                "Failed to register ProjectedFS command owner: {err}"
+            ));
+        }
+    };
+
+    // is_serving() discovers this event: publish it only after both ProjFS and the command
+    // owner are ready. Never leave a live mount with no way to control or unmount it.
+    let name = stop_event_name(pathref);
+    let stop_event =
+        unsafe { Win32::System::Threading::CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    if stop_event.is_null() {
+        let err = Win32Error::get_last_error();
+        drop(owner);
+        unsafe { ProjectedFileSystem::PrjStopVirtualizing(instance.0) };
+        return Err(format!("Failed to create ProjectedFS unmount event: {err}"));
     }
 
     lore_info!("Started ProjectedFS service for {}", pathref.display());
@@ -429,24 +467,13 @@ pub fn serve(
     // Reconcile the served revision if the branch anchor advances while mounted.
     let poller_stop = Arc::new(AtomicBool::new(false));
     let poller = spawn_reconcile_poller(
-        InstanceHandle(instance_context.instance),
-        instance_context.layers.clone(),
-        instance_context.hidden.clone(),
+        provider.clone(),
+        gate,
         instance_context.execution.clone(),
-        repository.clone(),
         poller_stop.clone(),
     );
 
     // Block until an unmount signals the per-mountpoint stop event.
-    if stop_event.is_null() {
-        lore_error!(
-            "Failed to create unmount event ({}); mount runs until the process exits",
-            Win32Error::get_last_error()
-        );
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-        }
-    }
     loop {
         // Safety: Win32 wait on the event created above
         let wait = unsafe { Win32::System::Threading::WaitForSingleObject(stop_event, 1000) };
@@ -457,14 +484,24 @@ pub fn serve(
         }
     }
 
+    // Withdraw readiness and finish in-flight commands before invalidating the instance.
+    unsafe { Win32::Foundation::CloseHandle(stop_event) };
+    drop(owner);
     lore_info!("Stopping ProjectedFS service for {}", pathref.display());
     poller_stop.store(true, Ordering::Relaxed);
-    let _ = poller.join();
-    // Safety: Win32 API calls; the instance was started and the event created above
-    unsafe {
-        ProjectedFileSystem::PrjStopVirtualizing(instance_context.instance);
-        Win32::Foundation::CloseHandle(stop_event);
+    let poller_result = poller.join();
+    // StopVirtualizing waits for outstanding callbacks; no paths can be enqueued afterwards.
+    unsafe { ProjectedFileSystem::PrjStopVirtualizing(instance.0) };
+    if !provider.pending.lock().is_empty() {
+        // Catch any final writes that raced StopVirtualizing after the live shutdown flush.
+        let execution = instance_context.execution.clone();
+        std::thread::spawn(move || {
+            runtime().block_on(LORE_CONTEXT.scope(execution, provider.flush()))
+        })
+        .join()
+        .map_err(|_| "ProjectedFS shutdown flush panicked".to_string())??;
     }
+    poller_result.map_err(|_| "ProjectedFS reconcile poller panicked".to_string())
 }
 
 /// Name of the per-mountpoint Win32 event `unmount` uses to signal the serving process.
@@ -538,15 +575,81 @@ struct InstanceHandle(ProjectedFileSystem::PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT)
 
 // Safety: See [`InstanceHandle`] — the raw pointer is an opaque, thread-safe ProjFS token.
 unsafe impl Send for InstanceHandle {}
+unsafe impl Sync for InstanceHandle {}
+
+struct Provider {
+    instance: InstanceHandle,
+    repository: Arc<RepositoryContext>,
+    layers: Arc<Mutex<Arc<Vec<VirtualLayer>>>>,
+    hidden: Arc<Mutex<HashSet<String>>>,
+    pending: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Provider {
+    // Classify the final filesystem state, not each handle transition. In particular a create
+    // followed by a close remains an add, a reverted add disappears, and a directory rename
+    // covers both subtrees. dirty_relative_paths stats only notified paths; it never reads
+    // clean projected file contents.
+    async fn drain(&self) -> Result<(), String> {
+        let pending = std::mem::take(&mut *self.pending.lock());
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let result = async {
+            let paths = pending
+                .iter()
+                .map(RelativePath::new_from_initial_path)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| err.to_string())?;
+            crate::file::dirty::dirty_relative_paths(self.repository.clone(), paths)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        }
+        .await;
+        if result.is_err() {
+            self.pending.lock().extend(pending);
+        }
+        result
+    }
+
+    /// Record the changes still pending and make the staged state durable: the last thing
+    /// a mount does once no further notification can arrive.
+    async fn flush(&self) -> Result<(), String> {
+        self.drain().await?;
+        self.repository
+            .flush(true)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn reconcile(&self) -> Result<(), String> {
+        reconcile_to_anchor(
+            self.instance,
+            &self.layers,
+            &self.hidden,
+            self.repository.clone(),
+        )
+        .await
+    }
+}
+
+impl served::Provider for Provider {
+    fn before(&self) -> BoxFuture<'_, Result<(), served::Refusal>> {
+        Box::pin(async { self.drain().await.map_err(served::Refusal::Unknown) })
+    }
+
+    fn after(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(self.reconcile())
+    }
+}
 
 /// Start a background thread that reconciles the mount to the branch anchor whenever it
 /// advances (e.g. after a sync), so a live mount picks up new revisions without a remount.
 fn spawn_reconcile_poller(
-    instance: InstanceHandle,
-    layers: Arc<Mutex<Arc<Vec<VirtualLayer>>>>,
-    hidden: Arc<Mutex<HashSet<String>>>,
+    provider: Arc<Provider>,
+    gate: Arc<tokio::sync::Mutex<()>>,
     execution: Arc<ExecutionContext>,
-    repository: Arc<RepositoryContext>,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -560,10 +663,14 @@ fn spawn_reconcile_poller(
                 std::thread::sleep(Duration::from_millis(250));
                 waited += Duration::from_millis(250);
             }
-            runtime().block_on(LORE_CONTEXT.scope(
-                execution.clone(),
-                reconcile_to_anchor(instance, &layers, &hidden, repository.clone()),
-            ));
+            runtime().block_on(LORE_CONTEXT.scope(execution.clone(), async {
+                let _guard = gate.lock().await;
+                if let Err(err) = provider.drain().await {
+                    lore_error!("Failed to record ProjectedFS edits: {err}");
+                } else if let Err(err) = provider.reconcile().await {
+                    lore_error!("Failed to reconcile ProjectedFS: {err}");
+                }
+            }));
         }
     })
 }
@@ -579,22 +686,20 @@ async fn reconcile_to_anchor(
     layers: &Arc<Mutex<Arc<Vec<VirtualLayer>>>>,
     hidden: &Arc<Mutex<HashSet<String>>>,
     repository: Arc<RepositoryContext>,
-) {
-    let Ok((current, _staged, _branch)) =
-        State::deserialize_current_and_staged(repository.clone()).await
-    else {
-        return;
-    };
+) -> Result<(), String> {
+    let (current, _staged, _branch) = State::deserialize_current_and_staged(repository.clone())
+        .await
+        .map_err(|err| err.to_string())?;
     let new_revision = current.revision();
     if new_revision.is_zero() {
         // An unset anchor means "no persisted revision", never "reconcile to empty".
-        return;
+        return Ok(());
     }
     let old_state = {
         let guard = layers.lock();
         let old = guard[0].state.clone();
         if old.revision() == new_revision {
-            return;
+            return Ok(());
         }
         old
     };
@@ -611,7 +716,7 @@ async fn reconcile_to_anchor(
 
     // Deletions staged against the new anchor stay hidden from the projection.
     let deleted = core::staged_delete_paths(repository.clone()).await;
-    hidden.lock().extend(deleted);
+    *hidden.lock() = deleted.into_iter().collect();
 
     // Walk the changes between the previously served and the new revision, refreshing the
     // on-disk placeholders ProjFS has already materialized.
@@ -643,11 +748,13 @@ async fn reconcile_to_anchor(
             }
         }
     }
-    if let Ok(Err(err)) = walker.await {
-        lore_error!("VFS reconcile diff walk failed: {err}");
-    }
+    walker
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())?;
 
     lore_info!("VFS mount reconciled to revision {new_revision}");
+    Ok(())
 }
 
 /// Refresh a single on-disk placeholder for the new revision: update its metadata when the
@@ -761,100 +868,51 @@ fn is_internal_path(path: &str) -> bool {
         || first.eq_ignore_ascii_case(crate::repository::DOT_LORE)
 }
 
-/// Report a change to `relative` to Lore's dirty tracking (caller-trusted; no filesystem
-/// re-stat, so it never re-enters the virtualization root).
-fn report_dirty(instance_context: &InstanceContext, relative: &str, action: ExplicitDirty) {
-    let Ok(path) = RelativePath::new_from_initial_path(relative) else {
-        return;
-    };
-    let repository = instance_context.base_module();
-    let result = runtime().block_on(LORE_CONTEXT.scope(
-        instance_context.execution.clone(),
-        crate::file::dirty::dirty_explicit(repository, vec![path], action),
-    ));
-    if let Err(err) = result {
-        lore_error!("vfs failed to mark {relative} dirty ({action:?}): {err}");
-    }
-}
-
-/// Write notifications from ProjFS, mapped to the same dirty reports the FUSE backend makes so
-/// Lore integration behaves identically on both platforms: a created file is an add, a handle
-/// closed after modification is a modify (unless it is the creating handle, which already
-/// carried the add), a delete-on-close is a delete, and a rename is a delete of the source plus
-/// an add of the destination.
-///
-/// ProjFS suppresses notifications for I/O performed by the provider process itself (by
-/// design, to avoid recursion), so only external processes' edits arrive here — which is the
-/// desired tracking behavior, and means the serving process's own writes (staging,
-/// materialization) never loop back as workspace changes.
+/// Enqueue only: the initiating syscall can hold a filesystem lock that an owner command
+/// needs. In particular do not wait on the command gate or reload the staged anchor here.
 unsafe extern "system" fn notification(
     cbdata: *const ProjectedFileSystem::PRJ_CALLBACK_DATA,
-    is_directory: bool,
+    _is_directory: bool,
     notification: ProjectedFileSystem::PRJ_NOTIFICATION,
     destination_file_name: windows_sys::core::PCWSTR,
     _operation_parameters: *mut ProjectedFileSystem::PRJ_NOTIFICATION_PARAMETERS,
 ) -> i32 {
-    let instance_context = instance_context(&cbdata);
-
-    // Safety: Guaranteed by ProjectedFS API to be valid
-    let path = String::from_utf16_lossy(unsafe {
-        slice::from_raw_parts((*cbdata).FilePathName, wcslen((*cbdata).FilePathName))
-    })
-    .replace('\\', "/");
-
-    if is_internal_path(&path) && notification != ProjectedFileSystem::PRJ_NOTIFICATION_FILE_RENAMED
-    {
+    if unsafe { (*cbdata).TriggeringProcessId } == std::process::id() {
         return 0;
     }
-
-    match notification {
-        ProjectedFileSystem::PRJ_NOTIFICATION_NEW_FILE_CREATED => {
-            instance_context.hidden.lock().remove(&path);
-            // A directory is not itself a tracked file node; files created under it carry the
-            // add (parity with the FUSE backend's mkdir).
-            if !is_directory {
-                instance_context.created_pending.lock().insert(path.clone());
-                report_dirty(instance_context, &path, ExplicitDirty::Add);
-            }
+    let instance_context = instance_context(&cbdata);
+    // The rename destination may be absent for a move outside the virtualization root.
+    let read_path = |ptr: windows_sys::core::PCWSTR| {
+        if ptr.is_null() {
+            String::new()
+        } else {
+            String::from_utf16_lossy(unsafe { slice::from_raw_parts(ptr, wcslen(ptr)) })
+                .replace('\\', "/")
         }
-        ProjectedFileSystem::PRJ_NOTIFICATION_FILE_OVERWRITTEN => {
-            report_dirty(instance_context, &path, ExplicitDirty::Modify);
+    };
+    let path = read_path(unsafe { (*cbdata).FilePathName });
+    let mut pending = instance_context.pending.lock();
+    let mut queue = |path: String, deleted: bool| {
+        if path.is_empty() || is_internal_path(&path) {
+            return;
         }
-        ProjectedFileSystem::PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_NO_MODIFICATION => {
-            instance_context.created_pending.lock().remove(&path);
-        }
-        ProjectedFileSystem::PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_FILE_MODIFIED => {
-            // A newly created file was already reported as an add; don't downgrade it to a
-            // modify when the creating handle closes.
-            if !instance_context.created_pending.lock().remove(&path) {
-                report_dirty(instance_context, &path, ExplicitDirty::Modify);
-            }
-        }
-        ProjectedFileSystem::PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_FILE_DELETED => {
-            instance_context.created_pending.lock().remove(&path);
+        if deleted {
             instance_context.hidden.lock().insert(path.clone());
-            report_dirty(instance_context, &path, ExplicitDirty::Delete);
+        } else {
+            instance_context.hidden.lock().remove(&path);
         }
+        pending.insert(path);
+    };
+    match notification {
+        ProjectedFileSystem::PRJ_NOTIFICATION_NEW_FILE_CREATED
+        | ProjectedFileSystem::PRJ_NOTIFICATION_FILE_OVERWRITTEN
+        | ProjectedFileSystem::PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_FILE_MODIFIED => {
+            queue(path, false);
+        }
+        ProjectedFileSystem::PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_FILE_DELETED => queue(path, true),
         ProjectedFileSystem::PRJ_NOTIFICATION_FILE_RENAMED => {
-            // Safety: Guaranteed by ProjectedFS API to be valid (empty when the rename crosses
-            // the virtualization root boundary)
-            let destination = String::from_utf16_lossy(unsafe {
-                slice::from_raw_parts(destination_file_name, wcslen(destination_file_name))
-            })
-            .replace('\\', "/");
-
-            // Tracked as a delete of the source path and an add of the destination. Either
-            // side may be empty (rename across the virtualization root boundary) or
-            // repository-internal; only the tracked sides are reported.
-            if !path.is_empty() && !is_internal_path(&path) {
-                instance_context.created_pending.lock().remove(&path);
-                instance_context.hidden.lock().insert(path.clone());
-                report_dirty(instance_context, &path, ExplicitDirty::Delete);
-            }
-            if !destination.is_empty() && !is_internal_path(&destination) {
-                instance_context.hidden.lock().remove(&destination);
-                report_dirty(instance_context, &destination, ExplicitDirty::Add);
-            }
+            queue(path, true);
+            queue(read_path(destination_file_name), false);
         }
         _ => {}
     }
@@ -978,14 +1036,9 @@ async unsafe fn get_directory_enumeration_async(
         });
 
         let layers = instance_context.current_layers();
-        let module_path = layers[0]
-            .module
-            .require_path()
-            .map_err(|_| ERROR_FILE_NOT_FOUND)?;
-
-        // Repository-relative path of the directory being enumerated.
+        // ProjFS supplies mount-relative paths; never resolve them against the host process cwd.
         let mut relative_path =
-            RelativePath::new_from_user_path(module_path, file_path.as_str()).unwrap_or_default();
+            RelativePath::new_from_initial_path(&file_path).map_err(|_| ERROR_FILE_NOT_FOUND)?;
 
         enum_instance.base_path = String::default();
 
@@ -999,8 +1052,8 @@ async unsafe fn get_directory_enumeration_async(
             if sep > 0 {
                 let (directory_path, search) = enum_instance.search.split_at(sep);
 
-                relative_path = RelativePath::new_from_user_path(module_path, directory_path)
-                    .unwrap_or_default();
+                relative_path = RelativePath::new_from_initial_path(directory_path)
+                    .map_err(|_| ERROR_FILE_NOT_FOUND)?;
 
                 let search = search.to_string();
                 let directory_path = directory_path.to_string();
@@ -1207,12 +1260,8 @@ async unsafe fn get_placeholder_info_async(
     path: String,
 ) -> Result<(), i32> {
     let layers = instance_context.current_layers();
-    let module_path = layers[0]
-        .module
-        .require_path()
-        .map_err(|_| ERROR_FILE_NOT_FOUND)?;
     let relative_path =
-        RelativePath::new_from_user_path(module_path, path.as_str()).unwrap_or_default();
+        RelativePath::new_from_initial_path(&path).map_err(|_| ERROR_FILE_NOT_FOUND)?;
 
     if instance_context.is_hidden(relative_path.as_str()) {
         return Err(ERROR_FILE_NOT_FOUND);
@@ -1256,11 +1305,9 @@ unsafe extern "system" fn query_file_name(
         unsafe { slice::from_raw_parts((*cbdata).FilePathName, wcslen((*cbdata).FilePathName)) };
     let path = String::from_utf16_lossy(path);
     let layers = instance_context.current_layers();
-    let Ok(module_path) = layers[0].module.require_path() else {
+    let Ok(relative_path) = RelativePath::new_from_initial_path(&path) else {
         return ERROR_FILE_NOT_FOUND;
     };
-    let relative_path =
-        RelativePath::new_from_user_path(module_path, path.as_str()).unwrap_or_default();
 
     if instance_context.is_hidden(relative_path.as_str()) {
         return ERROR_FILE_NOT_FOUND;
@@ -1289,12 +1336,9 @@ unsafe extern "system" fn get_file_data(
     let path: &[u16] =
         unsafe { slice::from_raw_parts((*cbdata).FilePathName, wcslen((*cbdata).FilePathName)) };
     let path = String::from_utf16_lossy(path);
-    let layers = instance_context.current_layers();
-    let Ok(module_path) = layers[0].module.require_path() else {
+    let Ok(relative_path) = RelativePath::new_from_initial_path(&path) else {
         return ERROR_FILE_NOT_FOUND;
     };
-    let relative_path =
-        RelativePath::new_from_user_path(module_path, path.as_str()).unwrap_or_default();
 
     match runtime().block_on(LORE_CONTEXT.scope(
         instance_context.execution.clone(),
@@ -1440,6 +1484,10 @@ async fn prefetch_files(
             let repository = repository.clone();
             let state = state.clone();
             async move {
+                let Ok(root) = repository.require_path() else {
+                    return;
+                };
+                let file_path = root.join(&path);
                 if let Some(size) = core::prefetch_path(repository, state, path.as_str()).await {
                     file_size.fetch_add(size as usize, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -1449,7 +1497,7 @@ async fn prefetch_files(
                     .write(false)
                     .truncate(false)
                     .create(false)
-                    .open(path)
+                    .open(file_path)
                     .await
                 {
                     let mut buffer = [0u8; 32];

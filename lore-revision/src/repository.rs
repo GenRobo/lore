@@ -11,6 +11,7 @@ pub mod delete;
 pub mod dump;
 pub mod info;
 pub mod list;
+pub mod served;
 pub mod status;
 pub mod store;
 pub mod verify;
@@ -512,6 +513,21 @@ pub enum RemoteStatus {
     Failed(ProtocolError),
 }
 
+/// How a working tree that was redirected away from the repository directory relates to
+/// the mount it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkingRoot {
+    /// The mountpoint of a mount that is being served: the whole projection is visible.
+    Live,
+    /// A binding that nothing serves. The tree holds only what was materialized, and
+    /// nothing records what was deleted from it.
+    Unserved,
+    /// The backing overlay of a mount, as seen by the process that serves it. The tree
+    /// holds only the files written through the mount; the provider marks every deletion
+    /// in the staged state when it happens, so those marks, not absence, mean "deleted".
+    ServedOverlay,
+}
+
 pub struct RepositoryContext {
     /// Working-tree path for this repository. `None` for path-less contexts
     /// (server-side handlers, in-memory revision-tree handles) that operate
@@ -540,10 +556,9 @@ pub struct RepositoryContext {
     /// redirected to a mounted workspace's mountpoint. `None` when `path` serves both roles
     /// (the default). See [`RepositoryContext::with_working_root`].
     metadata_path: Option<PathBuf>,
-    /// `Some(live)` when the working tree was redirected to a mountpoint binding: `true`
-    /// while the mount is being served (scans see the full projection), `false` when the
-    /// binding exists but nothing is mounted (scans would see a partial tree).
-    working_root_live: Option<bool>,
+    /// Set when the working tree was redirected away from the repository directory to a
+    /// mount's tree; `None` for an ordinary workspace. See [`WorkingRoot`].
+    working_root: Option<WorkingRoot>,
 }
 
 impl std::fmt::Debug for RepositoryContext {
@@ -621,7 +636,7 @@ impl RepositoryContext {
             file_system,
             git_guard: Arc::default(),
             metadata_path: None,
-            working_root_live: None,
+            working_root: None,
         }
     }
 
@@ -666,9 +681,16 @@ impl RepositoryContext {
     }
 
     /// `Some(live)` when this workspace's working tree is a mountpoint binding (see
-    /// [`RepositoryContext::with_working_root`]); `None` for ordinary workspaces.
+    /// [`RepositoryContext::with_working_root`]); `None` for ordinary workspaces. `false`
+    /// means the tree is partial: a file absent from it is not a deleted file.
     pub fn working_root_binding(&self) -> Option<bool> {
-        self.working_root_live
+        self.working_root.map(|root| root == WorkingRoot::Live)
+    }
+
+    /// Whether the working tree is the sparse overlay of a mount this process is serving
+    /// (see [`WorkingRoot::ServedOverlay`]).
+    pub fn serves_sparse_overlay(&self) -> bool {
+        self.working_root == Some(WorkingRoot::ServedOverlay)
     }
 
     /// Redirect the working tree to a mounted workspace's mountpoint, keeping repository
@@ -681,8 +703,43 @@ impl RepositoryContext {
         self.metadata_path = self.path.clone();
         self.file_system = Self::default_filesystem(&mountpoint);
         self.path = Some(mountpoint);
-        self.working_root_live = Some(live);
+        self.working_root = Some(if live {
+            WorkingRoot::Live
+        } else {
+            WorkingRoot::Unserved
+        });
         self
+    }
+
+    /// The mount owner's view of the tree it serves: the same locked stores and caches, with
+    /// the working tree at `root`. `ProjFS` keeps edits in the mountpoint, a full tree
+    /// (`sparse` false); FUSE keeps them in its backing overlay, which holds only the files
+    /// that were written (`sparse` true).
+    pub fn for_served_working_root(&self, root: PathBuf, sparse: bool) -> Self {
+        let mut view = self.to_filter_context(self.filter.clone());
+        view.metadata_path = self.metadata_path.clone().or_else(|| self.path.clone());
+        view.file_system = Self::default_filesystem(&root);
+        view.git_guard = Arc::default();
+        view.path = Some(root);
+        view.working_root = Some(if sparse {
+            WorkingRoot::ServedOverlay
+        } else {
+            WorkingRoot::Live
+        });
+        view.write_token = self.write_token.as_ref().map(RepositoryWriteToken::share);
+        view
+    }
+
+    /// Keep the provider's stores, not its per-command settings or Git index
+    /// snapshot. An offline caller must not inherit the provider's connection.
+    pub fn served_command_view(&self, offline: bool) -> Self {
+        let mut view = self.to_filter_context(self.filter.clone());
+        view.git_guard = Arc::default();
+        view.write_token = self.write_token.as_ref().map(RepositoryWriteToken::share);
+        if offline {
+            view.remote = remote_arc(RemoteState::Offline);
+        }
+        view
     }
 
     /// Display the working-tree path for logging and error messages. Renders
@@ -879,7 +936,7 @@ impl RepositoryContext {
             repo_lock: None,
             git_guard: Arc::default(),
             metadata_path: None,
-            working_root_live: None,
+            working_root: None,
         }
     }
 
@@ -901,7 +958,7 @@ impl RepositoryContext {
             file_system: self.file_system.clone(),
             git_guard: self.git_guard.clone(),
             metadata_path: self.metadata_path.clone(),
-            working_root_live: self.working_root_live,
+            working_root: self.working_root,
         }
     }
 
@@ -926,7 +983,7 @@ impl RepositoryContext {
             repo_lock: None,
             git_guard: Arc::default(),
             metadata_path: None,
-            working_root_live: None,
+            working_root: None,
         }
     }
 
@@ -948,7 +1005,7 @@ impl RepositoryContext {
             file_system: self.file_system.clone(),
             git_guard: self.git_guard.clone(),
             metadata_path: self.metadata_path.clone(),
-            working_root_live: self.working_root_live,
+            working_root: self.working_root,
         }
     }
 
@@ -983,7 +1040,7 @@ impl RepositoryContext {
             file_system: self.file_system.clone(),
             git_guard: self.git_guard.clone(),
             metadata_path: self.metadata_path.clone(),
-            working_root_live: self.working_root_live,
+            working_root: self.working_root,
         }
     }
 
@@ -1012,7 +1069,7 @@ impl RepositoryContext {
             file_system: self.file_system.clone(),
             git_guard: self.git_guard.clone(),
             metadata_path: self.metadata_path.clone(),
-            working_root_live: self.working_root_live,
+            working_root: self.working_root,
         }
     }
 
@@ -1041,7 +1098,7 @@ impl RepositoryContext {
             file_system: self.file_system.clone(),
             git_guard: self.git_guard.clone(),
             metadata_path: self.metadata_path.clone(),
-            working_root_live: self.working_root_live,
+            working_root: self.working_root,
         }
     }
 
@@ -1063,7 +1120,7 @@ impl RepositoryContext {
             file_system: self.file_system.clone(),
             git_guard: self.git_guard.clone(),
             metadata_path: self.metadata_path.clone(),
-            working_root_live: self.working_root_live,
+            working_root: self.working_root,
         }
     }
 

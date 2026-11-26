@@ -312,9 +312,25 @@ async fn dirty_path(
     stats: Arc<DirtyStats>,
 ) -> Result<(), DirtyError> {
     let absolute_path = relative_path.to_absolute_path(repository.require_path()?);
-    let metadata = tokio::fs::metadata(&absolute_path).await;
-    let exists_on_disk = metadata.is_ok();
-    let is_dir = metadata.as_ref().is_ok_and(|m| m.is_dir());
+    let metadata = match tokio::fs::metadata(&absolute_path).await {
+        Ok(metadata) => Some(metadata),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            None
+        }
+        Err(err) => {
+            return Err(DirtyError::internal_with_context(
+                err,
+                &format!("Failed to inspect {}", absolute_path.display()),
+            ));
+        }
+    };
+    let exists_on_disk = metadata.is_some();
+    let is_dir = metadata.is_some_and(|m| m.is_dir());
 
     let staged_link = state_staged
         .find_node_link(repository.clone(), relative_path.as_str())

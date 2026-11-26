@@ -147,11 +147,20 @@ pub async fn stage(
     paths: LoreArray<LoreString>,
     options: StageOptions,
 ) -> Result<Hash, StageError> {
-    // A scan walks the working tree and treats absence as deletion. When the working tree is
-    // a mountpoint binding that is not currently served, unhydrated files are absent from
-    // disk and a scan would stage them all as deletes. Dirty-flag-driven staging (the
-    // default) remains safe: the flagged files are materialized precisely because they were
-    // edited through the mount.
+    // A scan walks the working tree, treats absence as deletion, and disregards the tracked
+    // dirty set. When the working tree holds only part of the workspace — a mountpoint
+    // binding that is not currently served, or the overlay of a mount this process serves —
+    // unhydrated files are absent from it. Dirty-flag-driven staging (the default) remains
+    // safe: the flagged files are materialized precisely because they were edited through
+    // the mount, and a deletion through a served mount is flagged when it happens.
+    if options.scan && repository.serves_sparse_overlay() {
+        return Err(StageError::internal(
+            "A scan cannot stage through a live FUSE mount: files that were never written \
+             are absent from its overlay, and the deletions made through the mount are in \
+             the tracked dirty set a scan disregards. Run `lore status --scan`, then stage \
+             without --scan",
+        ));
+    }
     if options.scan && repository.working_root_binding() == Some(false) {
         return Err(StageError::internal(format!(
             "This workspace's working tree is the virtual mountpoint {}, which is not \
@@ -548,6 +557,18 @@ async fn expand_stage_target(
                 .node(resolved_repository.clone(), node_link.node)
                 .await
                 .forward::<StageError>("Failed to resolve node for dirty staging")?;
+            if repository.working_root_binding() == Some(false)
+                && !node.is_directory()
+                && !node.is_dirty_delete()
+                && !relative_path
+                    .to_absolute_path(repository.require_path()?)
+                    .try_exists()
+                    .internal("Failed to inspect sparse workspace entry")?
+            {
+                return Err(StageError::internal(format!(
+                    "Cannot stage absent sparse path {relative_path}: no recorded deletion"
+                )));
+            }
             Some((
                 resolved_state,
                 resolved_repository,

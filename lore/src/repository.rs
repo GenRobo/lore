@@ -151,6 +151,10 @@ async fn clone_impl(
     let bare = args.bare != 0;
     let ignore_existing = false;
     let virtually = args.virtually != 0;
+    #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
+    if virtually {
+        repository::served::register(crate::remote::mounted::start);
+    }
 
     // On Linux, a FUSE mount fully virtualizes its mountpoint: mounting over the clone
     // directory would hide the repository's own `.lore` from the serving process and
@@ -1059,6 +1063,8 @@ pub struct MountArgs {
 /// repository write token for the lifetime of the mount so edits made through it can be
 /// tracked.
 pub async fn mount(globals: LoreGlobalArgs, args: MountArgs, callback: LoreEventCallback) -> i32 {
+    #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
+    repository::served::register(crate::remote::mounted::start);
     repository_call_write(globals, callback, args, mount, |repository, _token, args| {
         mount_impl(repository, args)
     })
@@ -1129,8 +1135,8 @@ async fn mount_impl(
             auto_unmount: args.auto_unmount,
             read_only: args.read_only,
         },
-    );
-    Ok(())
+    )
+    .map_err(RepositoryError::internal)
 }
 
 #[cfg(all(target_family = "windows", feature = "vfs"))]
@@ -1150,6 +1156,14 @@ async fn mount_impl(
             "--backing is not used on Windows: ProjFS materializes writes in the mountpoint itself",
         ));
     }
+    // ProjFS cannot reject writes to its mountpoint, and a ProjFS mount answers repository
+    // commands from other processes. Refuse rather than serve a writable workspace, with a
+    // writable command endpoint, to someone who asked for neither.
+    if args.read_only {
+        return Err(RepositoryError::internal(
+            "--read-only is not supported on Windows: ProjFS cannot reject writes to the mountpoint",
+        ));
+    }
     std::fs::create_dir_all(&args.mountpoint).map_err(|err| {
         RepositoryError::internal(format!("Failed to create mountpoint directory: {err}"))
     })?;
@@ -1162,8 +1176,8 @@ async fn mount_impl(
         state,
         None,
         args.prefetch.as_deref(),
-    );
-    Ok(())
+    )
+    .map_err(RepositoryError::internal)
 }
 
 #[cfg(not(any(

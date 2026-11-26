@@ -4620,11 +4620,12 @@ pub async fn diff_filesystem_ex(
     layer_mounts: Arc<Vec<LayerMountInfo>>,
 ) -> Result<(Vec<NodeChange>, FilesystemDiffStats), StateError> {
     let link_mounts = Arc::new(collect_link_mounts(&state_current, &repository_current).await?);
-    // Some(false) = the working tree was redirected to a mount's backing overlay and the
-    // mount is not being served. Deletions are undetectable there — suppress them rather
-    // than stage every unmaterialized file as deleted.
+    // Some(false) = the working tree is a mount's backing overlay, which holds only the
+    // files written through the mount. Absence is not deletion there — suppress deletions
+    // rather than stage every unmaterialized file as deleted. A process serving the mount
+    // records each deletion as it happens; an unserved overlay has no such record.
     let suppress_deletes = repository_current.working_root_binding() == Some(false);
-    if suppress_deletes {
+    if suppress_deletes && !repository_current.serves_sparse_overlay() {
         lore_info!(
             "Working tree is an unmounted backing overlay; deletions cannot be detected and will not be staged"
         );
@@ -4986,8 +4987,21 @@ async fn compare_single_file_against_state(
         // which is the current state)
         let force_hash_check =
             current_node.is_none_or(|n| n.address.hash != from_node.address.hash);
+        #[cfg(all(windows, feature = "vfs"))]
+        if !force_hash_check
+            && file_metadata.len() == from_node.size
+            && repository.working_root_binding() == Some(true)
+            && crate::projfs::serve::is_clean_placeholder(
+                &file_path.to_absolute_path(repository.require_path()?),
+            )
+        {
+            // The provider supplies the committed node. Opening an untouched
+            // placeholder just to hash it would fetch its contents.
+            return Ok(SingleFileCompareResult::Unmodified);
+        }
 
         let (file_mtime, file_size) = util::fs::file_mtime_and_size(file_metadata);
+        let force_hash_check = force_hash_check || repository.working_root_binding().is_some();
         let (modified, _) = is_file_modified(
             repository,
             from_node,
@@ -6519,7 +6533,7 @@ pub async fn is_file_modified(
     } else {
         0
     };
-    let mtime_match = file_mtime == node_mtime;
+    let mtime_match = !force_check_hash && file_mtime == node_mtime;
 
     if !mtime_match {
         lore_trace!(
@@ -6559,6 +6573,9 @@ pub async fn is_file_modified(
                 lore_trace!("File {file_path} hash mismatch, modified");
                 return Ok((true, file_hash));
             }
+        } else if repository.working_root_binding().is_some() {
+            // Never clear a mounted change just because its content is unreadable.
+            return file_hash.map(|hash| (false, hash));
         } else {
             lore_trace!("File {file_path} hash failed, consider unmodified");
         }

@@ -10,6 +10,7 @@ crate-type = ["staticlib", "rlib", "cdylib"]
 
 [dependencies]
 bitcode = { workspace = true }
+blake3 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 dashmap = { workspace = true }
@@ -31,7 +32,11 @@ lore-macro = { workspace = true }
 lore-notification = { workspace = true }
 
 [target.'cfg(target_family = "windows")'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Networking_WinSock",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
 
 [build-dependencies]
 anyhow = { workspace = true }
@@ -50,3 +55,4 @@ vfs = ["lore-revision/vfs"]
 [dev-dependencies]
 rand = { workspace = true }
 serial_test = { workspace = true }
+tempfile = "3"

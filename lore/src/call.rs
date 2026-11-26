@@ -38,6 +38,87 @@ pub fn setup_execution(
     ))
 }
 
+#[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
+tokio::task_local! {
+    /// Set while this process, which serves a mounted workspace, runs a command for
+    /// another process: the repository calls below then use the owner's stores instead of
+    /// opening the repository.
+    static MOUNT_OWNER: Arc<repository::served::Owner>;
+}
+
+#[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
+pub(crate) async fn mounted_scope<F: Future>(
+    owner: Arc<repository::served::Owner>,
+    command: F,
+) -> F::Output {
+    MOUNT_OWNER.scope(owner, command).await
+}
+
+/// How long a command waits for files open for writing to be closed. A writer's `close`
+/// returns before the provider hears of it, so a command issued right after a write would
+/// otherwise be refused for a handle that is already gone.
+#[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
+const WRITERS_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Run `command` against the stores of the mount `owner` serves, holding the owner's
+/// command gate: no other command runs, and the provider changes neither the filesystem
+/// nor the staged state, until the result is flushed and the projection is up to date.
+#[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
+async fn mounted_call<F, Fut>(
+    owner: Arc<repository::served::Owner>,
+    execution: Arc<ExecutionContext>,
+    command: F,
+) -> i32
+where
+    F: FnOnce(Arc<RepositoryContext>) -> Fut,
+    Fut: Future<Output = LoreErrorDetail>,
+{
+    use repository::served::Refusal;
+
+    LORE_CONTEXT
+        .scope(execution, async move {
+            let result = async {
+                // Take the gate only once the provider vouches for the filesystem: while
+                // waiting for writers, they must stay free to finish.
+                let deadline = Instant::now() + WRITERS_SETTLE;
+                let _gate = loop {
+                    let gate = owner.gate.lock().await;
+                    match owner.provider.before().await {
+                        Ok(()) => break gate,
+                        Err(Refusal::Writers(_)) if Instant::now() < deadline => {
+                            drop(gate);
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                        Err(Refusal::Writers(reason) | Refusal::Unknown(reason)) => {
+                            return Err(RepositoryError::internal(reason));
+                        }
+                    }
+                };
+                let context = execution_context();
+                let globals = context.globals();
+                let repository = Arc::new(
+                    owner
+                        .repository
+                        .served_command_view(globals.offline_or_local()),
+                );
+                let detail = command(repository.clone()).await;
+                // Report success only once the stores are flushed. Bring the projection up
+                // to date even when the command failed: it may have moved an anchor first.
+                let flush = repository.flush(globals.sync_data()).await;
+                let reconcile = owner.provider.after().await;
+                flush?;
+                reconcile.map_err(RepositoryError::internal)?;
+                Ok::<_, RepositoryError>(detail)
+            }
+            .await;
+            execution_context()
+                .dispatcher
+                .complete(result.unwrap_or_else(|err| LoreErrorDetail::from_error(&err)))
+                .await
+        })
+        .await
+}
+
 /// Read-only repository call. No `RepositoryWriteToken` is minted, so
 /// closures cannot name one — write-gated leaf operations fail at compile
 /// time.
@@ -72,6 +153,13 @@ where
         Ok(v) => v,
         Err(status) => return status,
     };
+    #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
+    if let Ok(owner) = MOUNT_OWNER.try_with(Arc::clone) {
+        return mounted_call(owner, execution, |repo| async move {
+            LoreErrorDetail::from_result(command(repo, args).await)
+        })
+        .await;
+    }
 
     LORE_CONTEXT
         .scope(execution, async move {
@@ -128,6 +216,18 @@ where
         Ok(v) => v,
         Err(status) => return status,
     };
+    #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
+    if let Ok(owner) = MOUNT_OWNER.try_with(Arc::clone) {
+        return mounted_call(owner, execution, |repo| async move {
+            let Some(token) = repo.try_write_token().map(RepositoryWriteToken::share) else {
+                return LoreErrorDetail::from_error(&RepositoryError::internal(
+                    "mount owner has no write token",
+                ));
+            };
+            LoreErrorDetail::from_result(command(repo, token, args).await)
+        })
+        .await;
+    }
 
     let token = RepositoryWriteToken::acquire(&repository_path).await;
     let context_token = token.share();

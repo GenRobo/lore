@@ -920,6 +920,8 @@ pub async fn status(
     let show_staged = options.staged;
     let show_scan = options.scan;
     let check_dirty = options.check_dirty;
+    // The working tree is a mount's backing overlay: it holds only part of the workspace.
+    let sparse_tree = repository.working_root_binding() == Some(false);
 
     // Accumulates per-action dirty counts across the parallel staged/scan
     // walks; emitted as a single summary event for --scan / --check-dirty.
@@ -1215,9 +1217,14 @@ pub async fn status(
                     for change in changes.iter() {
                         // When scanning, skip dirty-only changes from the
                         // state diff — the scan section re-detects them from
-                        // the filesystem and handles set/clear inline.
-                        let dominated_by_scan =
-                            show_scan && change.flags.is_dirty() && !change.flags.is_stage();
+                        // the filesystem and handles set/clear inline. A scan of
+                        // a partial tree (a mount's overlay) cannot re-detect a
+                        // deletion: absence there means "not materialized", so
+                        // the recorded deletion is reported from here.
+                        let dominated_by_scan = show_scan
+                            && change.flags.is_dirty()
+                            && !change.flags.is_stage()
+                            && !(sparse_tree && change.action == FileAction::Delete);
                         if dominated_by_scan
                             || !(change.flags.is_stage() || change.flags.is_dirty())
                         {

@@ -49,6 +49,12 @@ pub(crate) async fn dispatch_call<
     callback: LoreEventCallback,
     handler: Handler,
 ) -> i32 {
+    // A process serving a mount of this repository holds its lock; the commands it accepts
+    // run there, against its stores.
+    #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
+    if let Some(owner) = crate::remote::mounted::connect::<ArgsType>(&globals).await {
+        return crate::remote::mounted::invoke(owner, globals, args.to_command(), callback).await;
+    }
     if let Ok(environment_value) = std::env::var("LORE_USE_SERVICE")
         && !environment_value.is_empty()
     {

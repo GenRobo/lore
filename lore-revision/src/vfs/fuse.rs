@@ -12,8 +12,8 @@
 //! - **projection** — entries that exist in Lore state but not on the backing directory are
 //!   presented as lazily-hydrated placeholders resolved through [`crate::vfs::core`].
 //!
-//! Reads hydrate on demand. This module implements the read side (lazy projection +
-//! pass-through); write interception is layered on top separately.
+//! Reads hydrate on demand. Writes copy up to the backing directory. Mounted repository
+//! commands operate on that sparse directory, ordered with writes and their dirty notifications.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -26,12 +26,12 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -48,7 +48,6 @@ use fuser::INodeNo;
 use fuser::KernelConfig;
 use fuser::LockOwner;
 use fuser::MountOption;
-use fuser::SessionACL;
 use fuser::OpenAccMode;
 use fuser::OpenFlags;
 use fuser::RenameFlags;
@@ -61,15 +60,16 @@ use fuser::ReplyEntry;
 use fuser::ReplyOpen;
 use fuser::ReplyWrite;
 use fuser::Request;
+use fuser::SessionACL;
 use fuser::TimeOrNow;
 use fuser::WriteFlags;
-use parking_lot::Mutex;
-
+use futures::future::BoxFuture;
+use lore_base::fs::lock::FSLock;
 use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::runtime::runtime;
+use parking_lot::Mutex;
 
-use crate::file::dirty::ExplicitDirty;
 use crate::interface::ExecutionContext;
 use crate::lore::Hash;
 use crate::lore::execution_context;
@@ -78,19 +78,18 @@ use crate::lore_info;
 use crate::node::ROOT_NODE;
 use crate::repository::RepositoryContext;
 use crate::repository::clone::VirtualLayer;
+use crate::repository::served;
 use crate::state::State;
 use crate::state::StateError;
 use crate::util::path::RelativePath;
-use crate::util::path::RelativePathBuf;
 use crate::vfs::core;
 use crate::vfs::core::EntryKind;
 use crate::vfs::core::ResolvedNode;
 
 /// The FUSE root inode is fixed by the protocol.
 const ROOT_INODE: u64 = 1;
-/// Attribute/entry cache lifetime handed to the kernel. The mount serves a single revision,
-/// so the tree is stable and a modest TTL is safe.
-const TTL: Duration = Duration::from_secs(1);
+// A repository command can change a projected entry without a FUSE namespace operation.
+const TTL: Duration = Duration::ZERO;
 
 /// Bidirectional map between kernel inode numbers and repository-relative paths.
 ///
@@ -133,13 +132,11 @@ impl InodeTable {
     }
 }
 
-/// State for a file opened for writing: the path it maps to, whether it has been modified (so the
-/// node is reported dirty on release), and whether it was freshly created (already reported as an
-/// add, so release must not overwrite that with a modify).
+/// Byte writes on a handle need just one dirty notification: no repository command can
+/// stage or commit while the handle is open.
 struct WriteHandle {
     relative: String,
     modified: bool,
-    is_new: bool,
 }
 
 /// Kernel-level mount options for a virtual workspace. All default to off, which reproduces the
@@ -160,30 +157,23 @@ pub struct VfsMountOptions {
 
 /// A mounted Lore workspace served over FUSE.
 pub struct LoreFuse {
-    /// The projection layers. Held behind a lock so the served revision can be swapped when the
-    /// branch anchor advances (reconciliation after sync); callbacks clone the inner `Arc` out
-    /// of the lock rather than holding it across async work.
-    layers: Arc<Mutex<Arc<Vec<VirtualLayer>>>>,
+    workspace: Arc<FuseWorkspace>,
+    /// Set by `serve` for a writable CLI mount: other processes may then run repository
+    /// commands through this one, from before the mount appears until after it is gone.
+    /// Library mounts run no command listener.
+    command_service: Option<served::ServedWorkspace>,
     /// Real directory that backs writes and whose contents pass through the mount (a git tree,
     /// materialized/written files). Writes copy up into this "upper" layer; when absent the
     /// mount is read-only.
     backing_dir: Option<PathBuf>,
     execution: Arc<ExecutionContext>,
-    /// Revision timestamp (ms since Unix epoch) reported for projected entries. Computed
-    /// lazily on first use from inside a callback, so construction never blocks on the async
-    /// runtime (which would panic when `serve` is called from an async context).
-    revision_ms: OnceLock<u64>,
-    /// Revision currently being served; compared against the branch anchor to detect syncs.
-    served_revision: Arc<Mutex<Hash>>,
+    /// Serialize filesystem mutations with each other (including staged-anchor updates).
+    callback_writer: Mutex<()>,
+    /// How long a mutation waits for a repository command to finish before it fails.
+    command_wait: Duration,
     inodes: Mutex<InodeTable>,
-    /// Open write handles keyed by file handle id.
-    open_handles: Mutex<HashMap<u64, WriteHandle>>,
     /// Next file handle id to hand out for a write-opened file (0 is reserved for read-only).
     next_fh: AtomicU64,
-    /// Repository-relative paths deleted this session. A projected entry with a whiteout is
-    /// hidden so a delete is not undone by the projection reappearing. In-memory (per mount);
-    /// deletes are also reported to Lore's dirty tracking, which persists them.
-    whiteouts: Arc<Mutex<HashSet<String>>>,
     /// Set on unmount to stop the background reconcile poller.
     reconcile_stop: Arc<AtomicBool>,
     /// Handle to the reconcile poller so it can be joined when the mount ends. The poller holds
@@ -194,8 +184,37 @@ pub struct LoreFuse {
     mount_options: VfsMountOptions,
 }
 
+/// Held by a kernel callback for as long as it changes the overlay or the staged state.
+/// Fields drop in order: the gate is free again before the next callback can take the
+/// writer lock, so a callback never finds the gate still held by the one before it.
+struct Mutation<'a> {
+    _gate: tokio::sync::MutexGuard<'a, ()>,
+    _writer: parking_lot::MutexGuard<'a, ()>,
+}
+
+struct FuseWorkspace {
+    projection: Mutex<Projection>,
+    open_handles: Mutex<HashMap<u64, WriteHandle>>,
+    /// Held by a repository command for its whole run and by each mutating kernel callback.
+    /// A callback waits for a command only for a bounded time (see `LoreFuse::mutation`);
+    /// read and hydration callbacks never take it, so a command can always be answered.
+    gate: Arc<tokio::sync::Mutex<()>>,
+    /// A completed overlay change with an unrecorded action makes "clean" unknowable.
+    tracking_error: Mutex<Option<String>>,
+}
+
+struct Projection {
+    layers: Arc<Vec<VirtualLayer>>,
+    revision_ms: u64,
+    staged_revision: Option<Hash>,
+    whiteouts: HashSet<String>,
+}
+
 /// How often the background poller checks whether the branch anchor has advanced.
 const RECONCILE_POLL: Duration = Duration::from_secs(3);
+
+/// Open-for-write paths named in a command refusal; the rest are only counted.
+const MAX_REPORTED_OPEN: usize = 3;
 
 impl LoreFuse {
     /// Build a backend over the given layers. `backing_dir`, when set, is the real directory
@@ -208,6 +227,10 @@ impl LoreFuse {
         backing_dir: Option<PathBuf>,
         execution: Arc<ExecutionContext>,
     ) -> Self {
+        let repository = match &backing_dir {
+            Some(root) => Arc::new(repository.for_served_working_root(root.clone(), true)),
+            None => repository,
+        };
         let mut layers = vec![VirtualLayer {
             module: repository,
             module_path: RelativePath::default(),
@@ -218,18 +241,25 @@ impl LoreFuse {
             layers.push(layer);
         }
 
-        let served_revision = layers[0].state.revision();
-
         Self {
-            layers: Arc::new(Mutex::new(Arc::new(layers))),
+            workspace: Arc::new(FuseWorkspace {
+                projection: Mutex::new(Projection {
+                    layers: Arc::new(layers),
+                    revision_ms: 0,
+                    staged_revision: None,
+                    whiteouts: HashSet::new(),
+                }),
+                open_handles: Mutex::new(HashMap::new()),
+                gate: Arc::default(),
+                tracking_error: Mutex::new(None),
+            }),
+            command_service: None,
             backing_dir,
             execution,
-            revision_ms: OnceLock::new(),
-            served_revision: Arc::new(Mutex::new(served_revision)),
+            callback_writer: Mutex::new(()),
+            command_wait: FSLock::acquire_timeout(),
             inodes: Mutex::new(InodeTable::new()),
-            open_handles: Mutex::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
-            whiteouts: Arc::new(Mutex::new(HashSet::new())),
             reconcile_stop: Arc::new(AtomicBool::new(false)),
             reconcile_handle: Mutex::new(None),
             mount_options: VfsMountOptions::default(),
@@ -245,7 +275,7 @@ impl LoreFuse {
 
     /// Snapshot of the current projection layers (cloned out of the swap lock).
     fn current_layers(&self) -> Arc<Vec<VirtualLayer>> {
-        self.layers.lock().clone()
+        self.workspace.projection.lock().layers.clone()
     }
 
     /// The base repository module (layer 0).
@@ -253,11 +283,48 @@ impl LoreFuse {
         self.current_layers()[0].module.clone()
     }
 
-    /// Revision timestamp reported for projected entries, computed once on first use.
-    fn revision_ms(&self) -> u64 {
-        *self
-            .revision_ms
-            .get_or_init(|| self.block_on(core::revision_timestamp_ms(&self.current_layers()[0])))
+    /// Called only by mutating kernel callbacks, before touching either the upper layer or
+    /// its dirty anchor. Read/hydration callbacks never acquire either guard.
+    ///
+    /// A change that arrives while a repository command runs waits for the command, as a
+    /// second command would wait for the repository lock, and fails with `EBUSY` only if
+    /// the command outlasts that. The wait is bounded because nothing here can prove the
+    /// command will never need this thread: it must not become a deadlock.
+    fn mutation(&self) -> Result<Mutation<'_>, Errno> {
+        if self.mount_options.read_only || self.backing_dir.is_none() {
+            return Err(Errno::EROFS);
+        }
+        let writer = self.callback_writer.lock();
+        let deadline = Instant::now() + self.command_wait;
+        let gate = loop {
+            match self.workspace.gate.try_lock() {
+                Ok(gate) => break gate,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
+                Err(_) => return Err(Errno::EBUSY),
+            }
+        };
+        if self.workspace.tracking_error.lock().is_some() {
+            return Err(Errno::EIO);
+        }
+        Ok(Mutation {
+            _gate: gate,
+            _writer: writer,
+        })
+    }
+
+    /// Bring the projection up to date with the repository's anchors and staged deletions.
+    /// Runs on a scratch thread: the caller may already be inside the Tokio runtime.
+    fn seed(&self) -> Result<(), String> {
+        let workspace = self.workspace.clone();
+        let execution = self.execution.clone();
+        thread::spawn(move || {
+            runtime().block_on(LORE_CONTEXT.scope(execution, async move {
+                let _gate = workspace.gate.lock().await;
+                workspace.refresh().await
+            }))
+        })
+        .join()
+        .map_err(|_panic| "FUSE projection initialization panicked".to_string())?
     }
 
     /// Mount in a background thread, returning a session handle that unmounts on drop.
@@ -283,7 +350,12 @@ impl LoreFuse {
 
     /// Build attributes for a projected node.
     fn projected_attr(&self, inode: u64, kind: EntryKind, size: u64) -> FileAttr {
-        file_attr(inode, kind, size, self.revision_ms())
+        file_attr(
+            inode,
+            kind,
+            size,
+            self.workspace.projection.lock().revision_ms,
+        )
     }
 
     /// Current attributes for a path: the backing (overlay) file if present, else the projected
@@ -382,40 +454,66 @@ impl LoreFuse {
         Ok(())
     }
 
-    /// Report a change to `relative` to Lore's dirty tracking (caller-trusted; no filesystem
-    /// re-stat, so it never re-enters the mount).
-    fn report_dirty(&self, relative: &str, action: ExplicitDirty) {
-        let Ok(path) = RelativePath::new_from_initial_path(relative) else {
-            return;
-        };
-        let repository = self.base_module();
-        if let Err(err) =
-            self.block_on(crate::file::dirty::dirty_explicit(repository, vec![path], action))
-        {
-            lore_error!("vfs failed to mark {relative} dirty ({action:?}): {err}");
-        }
+    /// Record the changed paths as one staged-anchor update while the mutation permit is
+    /// held. The working root is the physical upper, so statting these specific observed
+    /// paths cannot confuse cold entries with deletions or re-enter the projection.
+    fn report_dirty(&self, paths: &[&str]) -> Result<(), Errno> {
+        let result = paths
+            .iter()
+            .map(|path| {
+                RelativePath::new_from_initial_path(path)
+                    .ok()
+                    .filter(|p| p.as_str() == *path)
+                    .ok_or_else(|| format!("unrepresentable workspace path {path:?}"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(|paths| {
+                self.block_on(crate::file::dirty::dirty_relative_paths(
+                    self.base_module(),
+                    paths,
+                ))
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+            });
+        result.map_err(|err| self.tracking_failed(format!("Cannot track {paths:?}: {err}")))
+    }
+
+    fn tracking_failed(&self, reason: String) -> Errno {
+        lore_error!("{reason}");
+        *self.workspace.tracking_error.lock() = Some(reason);
+        Errno::EIO
     }
 
     /// Whether a path was deleted this session and should be hidden from projection.
     fn is_whiteout(&self, relative: &str) -> bool {
-        self.whiteouts.lock().contains(relative)
+        self.workspace
+            .projection
+            .lock()
+            .whiteouts
+            .contains(relative)
     }
 
-    /// Repository-relative path of `name` within the directory identified by `parent`.
-    fn child_relative(&self, parent: INodeNo, name: &OsStr) -> Option<String> {
-        let name = name.to_str()?;
-        let table = self.inodes.lock();
-        table.path(parent.0).map(|parent_path| join_path(parent_path, name))
+    /// Repository-relative path of `name` within the directory identified by `parent`, for
+    /// an operation that changes it. A name the repository cannot record under the same
+    /// spelling is refused here, before anything is changed, rather than left in the
+    /// overlay as a change nothing tracks.
+    fn child_relative(&self, parent: INodeNo, name: &OsStr) -> Result<String, Errno> {
+        let name = name.to_str().ok_or(Errno::EINVAL)?;
+        let relative = {
+            let table = self.inodes.lock();
+            join_path(table.path(parent.0).ok_or(Errno::ENOENT)?, name)
+        };
+        match RelativePath::new_from_initial_path(&relative) {
+            Ok(path) if path.as_str() == relative => Ok(relative),
+            _ => Err(Errno::EINVAL),
+        }
     }
 
     /// Start a background thread that reconciles the mount to the branch anchor whenever it
     /// advances (e.g. after a sync), so a live mount picks up new revisions without a remount.
     fn spawn_reconcile_poller(&self) {
-        let layers = self.layers.clone();
-        let served = self.served_revision.clone();
-        let whiteouts = self.whiteouts.clone();
+        let workspace = self.workspace.clone();
         let execution = self.execution.clone();
-        let repository = self.base_module();
         let stop = self.reconcile_stop.clone();
         let handle = thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
@@ -431,10 +529,12 @@ impl LoreFuse {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                runtime().block_on(LORE_CONTEXT.scope(
-                    execution.clone(),
-                    reconcile_to_anchor(&layers, &served, &whiteouts, repository.clone()),
-                ));
+                runtime().block_on(LORE_CONTEXT.scope(execution.clone(), async {
+                    let _permit = workspace.gate.lock().await;
+                    if let Err(err) = workspace.refresh().await {
+                        lore_error!("Cannot refresh FUSE projection: {err}");
+                    }
+                }));
             }
         });
         *self.reconcile_handle.lock() = Some(handle);
@@ -453,77 +553,126 @@ impl Drop for LoreFuse {
     }
 }
 
-/// Reload the served revision from the branch anchor if it has advanced, preserving overlay edits
-/// (which live in the backing directory) and re-seeding whiteouts from the new staged deletes.
-/// Overlay edits are kept as-is; a file that also changed in the new baseline keeps its overlay
-/// content and stays dirty, so the divergence surfaces through the normal commit/merge path.
-async fn reconcile_to_anchor(
-    layers: &Arc<Mutex<Arc<Vec<VirtualLayer>>>>,
-    served_revision: &Arc<Mutex<Hash>>,
-    whiteouts: &Arc<Mutex<HashSet<String>>>,
-    repository: Arc<RepositoryContext>,
-) {
-    let Ok((current, _staged, _branch)) =
-        State::deserialize_current_and_staged(repository.clone()).await
-    else {
-        return;
-    };
-    let new_revision = current.revision();
-    if new_revision.is_zero() {
-        // An unset anchor means "no persisted revision", never "reconcile to empty".
-        return;
-    }
-    if *served_revision.lock() == new_revision {
-        return;
-    }
-
-    // Swap the base layer's state to the new revision (keeping any extra layers).
-    {
-        let mut guard = layers.lock();
-        let mut updated = (**guard).clone();
-        if let Some(base) = updated.first_mut() {
-            base.state = current.clone();
+impl FuseWorkspace {
+    /// Load only the anchors and the staged tree's changed branches. Never stat the mount
+    /// or hydrate a projected file. Replace (don't extend) the masks: a staged deletion may
+    /// have been committed or superseded since the previous command.
+    async fn refresh(&self) -> Result<(), String> {
+        let (layers, previous_staged, initialized) = {
+            let projection = self.projection.lock();
+            (
+                projection.layers.clone(),
+                projection.staged_revision,
+                projection.revision_ms != 0,
+            )
+        };
+        let repository = &layers[0].module;
+        let (revision, _) = crate::instance::load_current_anchor(repository)
+            .await
+            .map_err(|err| err.to_string())?;
+        let staged = crate::instance::load_staged_revision(repository)
+            .await
+            .map_err(|err| err.to_string())?
+            .filter(|hash| *hash != revision);
+        // A null anchor means "not persisted"; never replace the supplied layer with empty.
+        let advance = !revision.is_zero() && revision != layers[0].state.revision();
+        if initialized && !advance && staged == previous_staged {
+            return Ok(());
         }
-        *guard = Arc::new(updated);
+        let new_layers = if advance {
+            let state = State::deserialize(repository.clone(), revision)
+                .await
+                .map_err(|err| err.to_string())?;
+            let mut updated = (*layers).clone();
+            updated[0].state = state;
+            Arc::new(updated)
+        } else {
+            layers.clone()
+        };
+        let timestamp = core::revision_timestamp_ms(&new_layers[0]).await;
+        let whiteouts = match staged {
+            Some(hash) => {
+                let state = State::deserialize(repository.clone(), hash)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                deleted_paths(repository, &state)
+                    .await
+                    .map_err(|err| err.to_string())?
+            }
+            None => HashSet::new(),
+        };
+        *self.projection.lock() = Projection {
+            layers: new_layers,
+            revision_ms: timestamp,
+            staged_revision: staged,
+            whiteouts,
+        };
+        Ok(())
     }
-    *served_revision.lock() = new_revision;
-
-    reseed_whiteouts(whiteouts, repository).await;
-
-    lore_info!("VFS mount reconciled to revision {new_revision}");
 }
 
-/// Re-seed the whiteout set from the persisted staged state's dirty-delete nodes, so deletions
-/// are hidden from the projection. Collects the paths (awaiting) before taking the lock, so the
-/// lock is never held across an await point.
-async fn reseed_whiteouts(
-    whiteouts: &Arc<Mutex<HashSet<String>>>,
-    repository: Arc<RepositoryContext>,
-) {
-    let Ok((_current, Some(staged), _branch)) =
-        State::deserialize_current_and_staged(repository.clone()).await
-    else {
-        return;
-    };
-    let Ok(paths) = staged
-        .collect_dirty_paths(repository.clone(), ROOT_NODE, RelativePathBuf::default())
-        .await
-    else {
-        return;
-    };
-    let mut deleted = Vec::new();
-    for path in paths {
-        if let Ok(link) = staged.find_node_link(repository.clone(), path.as_str()).await
-            && link.is_valid()
-            && let Ok(node) = staged.node(repository.clone(), link.node).await
-            && node.is_dirty_delete()
-        {
-            deleted.push(path.as_str().to_string());
+async fn deleted_paths(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+) -> Result<HashSet<String>, StateError> {
+    let mut deleted = HashSet::new();
+    let mut directories = vec![(ROOT_NODE, String::new())];
+    while let Some((directory, parent)) = directories.pop() {
+        for id in state.node_children(repository.clone(), directory).await? {
+            let node = state.node(repository.clone(), id).await?;
+            if !node.is_dirty_or_staged() {
+                continue;
+            }
+            let name = state.node_name_clone(repository.clone(), id).await?;
+            let path = join_path(&parent, &name);
+            if node.is_dirty_delete() || node.is_staged_delete() {
+                deleted.insert(path.clone());
+            }
+            // Also below a deleted directory: when the directory is created again, the
+            // files deleted from it must not come back with it.
+            if node.is_directory() {
+                directories.push((id, path));
+            }
         }
     }
-    let mut whiteouts = whiteouts.lock();
-    for path in deleted {
-        whiteouts.insert(path);
+    Ok(deleted)
+}
+
+impl served::Provider for FuseWorkspace {
+    fn before(&self) -> BoxFuture<'_, Result<(), served::Refusal>> {
+        Box::pin(async {
+            if let Some(reason) = self.tracking_error.lock().as_ref() {
+                return Err(served::Refusal::Unknown(reason.clone()));
+            }
+            // A file still open for writing can change after it is hashed. Refuse rather
+            // than report or record a state the next write makes stale.
+            let handles = self.open_handles.lock();
+            if !handles.is_empty() {
+                let mut paths: Vec<&str> = handles.values().map(|h| h.relative.as_str()).collect();
+                paths.sort_unstable();
+                paths.dedup();
+                let more = paths.len().saturating_sub(MAX_REPORTED_OPEN);
+                paths.truncate(MAX_REPORTED_OPEN);
+                let mut listed = paths.join(", ");
+                if more > 0 {
+                    listed.push_str(&format!(" and {more} more"));
+                }
+                return Err(served::Refusal::Writers(format!(
+                    "The mounted workspace has files open for writing ({listed}); close them \
+                     and retry"
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn after(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async {
+            self.refresh().await.inspect_err(|err| {
+                *self.tracking_error.lock() =
+                    Some(format!("Cannot reconcile FUSE projection: {err}"));
+            })
+        })
     }
 }
 
@@ -642,19 +791,13 @@ fn entry_kind_to_file_type(kind: EntryKind) -> FileType {
 
 impl Filesystem for LoreFuse {
     fn init(&mut self, _req: &Request, _config: &mut KernelConfig) -> std::io::Result<()> {
-        // `init` runs on the thread driving the mount, which for `run()`/`mount()` is already
-        // inside a Tokio runtime — calling `block_on` here would panic. Re-seed whiteouts from
-        // the persisted staged state on a scratch thread (so deletions survive a remount) and
-        // join it so the seed completes before the first lookup.
-        let whiteouts = self.whiteouts.clone();
-        let execution = self.execution.clone();
-        let repository = self.base_module();
-        let _ = thread::spawn(move || {
-            runtime().block_on(LORE_CONTEXT.scope(execution, reseed_whiteouts(&whiteouts, repository)));
-        })
-        .join();
-        // Reconcile the served revision if the branch anchor advances while mounted.
-        self.spawn_reconcile_poller();
+        // Finish seeding the projection before answering the first kernel lookup.
+        self.seed().map_err(std::io::Error::other)?;
+        if self.command_service.is_none() {
+            // No other process can change the anchors of a mount that answers commands:
+            // it holds the repository lock, and refreshes after each command it runs.
+            self.spawn_reconcile_poller();
+        }
         Ok(())
     }
 
@@ -887,10 +1030,10 @@ impl Filesystem for LoreFuse {
             reply.opened(FileHandle(0), FopenFlags::empty());
             return;
         }
-        if self.backing_dir.is_none() {
-            reply.error(Errno::EROFS);
-            return;
-        }
+        let _mutation = match self.mutation() {
+            Ok(permit) => permit,
+            Err(err) => return reply.error(err),
+        };
         let relative = {
             let table = self.inodes.lock();
             let Some(path) = table.path(ino.0) else {
@@ -906,15 +1049,14 @@ impl Filesystem for LoreFuse {
             return;
         }
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        self.open_handles.lock().insert(
+        self.workspace.open_handles.lock().insert(
             fh,
             WriteHandle {
                 relative,
                 modified: false,
-                is_new: false,
             },
         );
-        reply.opened(FileHandle(fh), FopenFlags::empty());
+        reply.opened(FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO);
     }
 
     fn write(
@@ -929,28 +1071,34 @@ impl Filesystem for LoreFuse {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let relative = {
-            let handles = self.open_handles.lock();
-            let Some(handle) = handles.get(&fh.0) else {
-                reply.error(Errno::EBADF);
-                return;
-            };
-            handle.relative.clone()
+        let _mutation = match self.mutation() {
+            Ok(permit) => permit,
+            Err(err) => return reply.error(err),
         };
+        let mut handles = self.workspace.open_handles.lock();
+        let Some(handle) = handles.get_mut(&fh.0) else {
+            return reply.error(Errno::EBADF);
+        };
+        let relative = &handle.relative;
         let Some(backing) = self.backing_dir.as_ref() else {
             reply.error(Errno::EROFS);
             return;
         };
-        match write_at(&backing.join(&relative), offset, data) {
+        match write_at(&backing.join(relative), offset, data) {
             Ok(written) => {
-                if let Some(handle) = self.open_handles.lock().get_mut(&fh.0) {
+                if !handle.modified {
+                    if let Err(err) = self.report_dirty(&[relative]) {
+                        return reply.error(err);
+                    }
                     handle.modified = true;
                 }
                 reply.written(written as u32);
             }
             Err(err) => {
-                lore_error!("vfs write failed for {relative}: {err}");
-                reply.error(Errno::EIO);
+                // write_all can return an error after a short write.
+                reply.error(
+                    self.tracking_failed(format!("FUSE write failed for {relative}: {err}")),
+                );
             }
         }
     }
@@ -987,6 +1135,10 @@ impl Filesystem for LoreFuse {
         // persistence (the mount reports revision/overlay metadata). Truncation (including the
         // size=0 the kernel issues for O_TRUNC) copies the file up and resizes it in the overlay.
         if let Some(new_size) = size {
+            let _mutation = match self.mutation() {
+                Ok(permit) => permit,
+                Err(err) => return reply.error(err),
+            };
             let Some(backing) = self.backing_dir.as_ref() else {
                 reply.error(Errno::EROFS);
                 return;
@@ -1001,7 +1153,11 @@ impl Filesystem for LoreFuse {
                 .open(backing.join(&relative))
                 .and_then(|file| file.set_len(new_size))
             {
-                Ok(()) => self.report_dirty(&relative, ExplicitDirty::Modify),
+                Ok(()) => {
+                    if let Err(err) = self.report_dirty(&[&relative]) {
+                        return reply.error(err);
+                    }
+                }
                 Err(err) => {
                     lore_error!("vfs truncate failed for {relative}: {err}");
                     reply.error(Errno::EIO);
@@ -1023,14 +1179,7 @@ impl Filesystem for LoreFuse {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        let handle = self.open_handles.lock().remove(&fh.0);
-        if let Some(handle) = handle
-            && handle.modified
-            && !handle.is_new
-        {
-            // A newly created file was already reported as an add; don't downgrade it to a modify.
-            self.report_dirty(&handle.relative, ExplicitDirty::Modify);
-        }
+        self.workspace.open_handles.lock().remove(&fh.0);
         reply.ok();
     }
 
@@ -1055,9 +1204,13 @@ impl Filesystem for LoreFuse {
         _flags: i32,
         reply: ReplyCreate,
     ) {
-        let Some(relative) = self.child_relative(parent, name) else {
-            reply.error(Errno::ENOENT);
-            return;
+        let _mutation = match self.mutation() {
+            Ok(permit) => permit,
+            Err(err) => return reply.error(err),
+        };
+        let relative = match self.child_relative(parent, name) {
+            Ok(relative) => relative,
+            Err(err) => return reply.error(err),
         };
         let Some(backing) = self.backing_dir.as_ref() else {
             reply.error(Errno::EROFS);
@@ -1076,22 +1229,29 @@ impl Filesystem for LoreFuse {
             reply.error(Errno::EIO);
             return;
         }
-        self.whiteouts.lock().remove(&relative);
-        self.report_dirty(&relative, ExplicitDirty::Add);
+        self.workspace.projection.lock().whiteouts.remove(&relative);
+        if let Err(err) = self.report_dirty(&[&relative]) {
+            return reply.error(err);
+        }
 
         let inode = self.inodes.lock().intern(&relative);
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        self.open_handles.lock().insert(
-            fh,
-            WriteHandle {
-                relative: relative.clone(),
-                modified: false,
-                is_new: true,
-            },
-        );
         match self.current_attr(inode, &relative) {
             Ok(Some(attr)) => {
-                reply.created(&TTL, &attr, Generation(0), FileHandle(fh), FopenFlags::empty());
+                self.workspace.open_handles.lock().insert(
+                    fh,
+                    WriteHandle {
+                        relative,
+                        modified: true,
+                    },
+                );
+                reply.created(
+                    &TTL,
+                    &attr,
+                    Generation(0),
+                    FileHandle(fh),
+                    FopenFlags::FOPEN_DIRECT_IO,
+                );
             }
             Ok(None) | Err(_) => reply.error(Errno::EIO),
         }
@@ -1106,9 +1266,13 @@ impl Filesystem for LoreFuse {
         _umask: u32,
         reply: ReplyEntry,
     ) {
-        let Some(relative) = self.child_relative(parent, name) else {
-            reply.error(Errno::ENOENT);
-            return;
+        let _mutation = match self.mutation() {
+            Ok(permit) => permit,
+            Err(err) => return reply.error(err),
+        };
+        let relative = match self.child_relative(parent, name) {
+            Ok(relative) => relative,
+            Err(err) => return reply.error(err),
         };
         let Some(backing) = self.backing_dir.as_ref() else {
             reply.error(Errno::EROFS);
@@ -1119,8 +1283,10 @@ impl Filesystem for LoreFuse {
             reply.error(Errno::EIO);
             return;
         }
-        self.whiteouts.lock().remove(&relative);
-        // A directory is not itself a tracked file node; files created under it carry the add.
+        self.workspace.projection.lock().whiteouts.remove(&relative);
+        if let Err(err) = self.report_dirty(&[&relative]) {
+            return reply.error(err);
+        }
         let inode = self.inodes.lock().intern(&relative);
         match self.current_attr(inode, &relative) {
             Ok(Some(attr)) => reply.entry(&TTL, &attr, Generation(0)),
@@ -1130,35 +1296,68 @@ impl Filesystem for LoreFuse {
 
     // The overlay is the mount's own scratch/upper layer (not repository-internal storage), so
     // these operate on it with raw filesystem calls; the tracked change is reported through the
-    // write-token-gated `dirty_explicit`.
+    // write-token-gated dirty anchor.
     #[allow(clippy::disallowed_methods)]
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let Some(relative) = self.child_relative(parent, name) else {
-            reply.error(Errno::ENOENT);
-            return;
+        let _mutation = match self.mutation() {
+            Ok(permit) => permit,
+            Err(err) => return reply.error(err),
         };
-        if let Some(backing) = self.backing_dir.as_ref() {
-            let target = backing.join(&relative);
-            if target.is_file()
-                && let Err(err) = std::fs::remove_file(&target)
-            {
-                lore_error!("vfs unlink failed for {relative}: {err}");
-                reply.error(Errno::EIO);
-                return;
-            }
+        let relative = match self.child_relative(parent, name) {
+            Ok(relative) => relative,
+            Err(err) => return reply.error(err),
+        };
+        if self
+            .workspace
+            .open_handles
+            .lock()
+            .values()
+            .any(|h| h.relative == relative)
+        {
+            return reply.error(Errno::EBUSY);
+        }
+        if let Some(target) = self.backing_path(&relative)
+            && let Err(err) = std::fs::remove_file(target)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            lore_error!("vfs unlink failed for {relative}: {err}");
+            return reply.error(Errno::EIO);
         }
         // Hide the projected entry so the delete sticks, and report it.
-        self.whiteouts.lock().insert(relative.clone());
-        self.report_dirty(&relative, ExplicitDirty::Delete);
+        self.workspace
+            .projection
+            .lock()
+            .whiteouts
+            .insert(relative.clone());
+        if let Err(err) = self.report_dirty(&[&relative]) {
+            return reply.error(err);
+        }
         reply.ok();
     }
 
     #[allow(clippy::disallowed_methods)] // overlay scratch write; see `unlink`
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let Some(relative) = self.child_relative(parent, name) else {
-            reply.error(Errno::ENOENT);
-            return;
+        let _mutation = match self.mutation() {
+            Ok(permit) => permit,
+            Err(err) => return reply.error(err),
         };
+        let relative = match self.child_relative(parent, name) {
+            Ok(relative) => relative,
+            Err(err) => return reply.error(err),
+        };
+        // A cold projected directory need not have a backing directory. Check its logical
+        // children before touching the upper or we could silently remove a nonempty tree.
+        match self.block_on(core::try_enumerate(&self.current_layers(), &relative)) {
+            Ok(entries)
+                if entries
+                    .iter()
+                    .any(|e| !self.is_whiteout(&join_path(&relative, &e.name))) =>
+            {
+                return reply.error(Errno::ENOTEMPTY);
+            }
+            Err(_) => return reply.error(Errno::EIO),
+            Ok(_) => {}
+        }
         if let Some(backing) = self.backing_dir.as_ref() {
             let target = backing.join(&relative);
             if target.is_dir()
@@ -1169,8 +1368,14 @@ impl Filesystem for LoreFuse {
                 return;
             }
         }
-        self.whiteouts.lock().insert(relative.clone());
-        self.report_dirty(&relative, ExplicitDirty::Delete);
+        self.workspace
+            .projection
+            .lock()
+            .whiteouts
+            .insert(relative.clone());
+        if let Err(err) = self.report_dirty(&[&relative]) {
+            return reply.error(err);
+        }
         reply.ok();
     }
 
@@ -1182,20 +1387,57 @@ impl Filesystem for LoreFuse {
         name: &OsStr,
         newparent: INodeNo,
         newname: &OsStr,
-        _flags: RenameFlags,
+        flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
-        let (Some(from), Some(to)) = (
+        let _mutation = match self.mutation() {
+            Ok(permit) => permit,
+            Err(err) => return reply.error(err),
+        };
+        let (from, to) = match (
             self.child_relative(parent, name),
             self.child_relative(newparent, newname),
-        ) else {
-            reply.error(Errno::ENOENT);
-            return;
+        ) {
+            (Ok(from), Ok(to)) => (from, to),
+            (Err(err), _) | (_, Err(err)) => return reply.error(err),
         };
         let Some(backing) = self.backing_dir.as_ref() else {
             reply.error(Errno::EROFS);
             return;
         };
+        if from == to {
+            return reply.ok();
+        }
+        if self
+            .workspace
+            .open_handles
+            .lock()
+            .values()
+            .any(|h| h.relative == from || h.relative == to)
+        {
+            return reply.error(Errno::EBUSY);
+        }
+        // Moving just the upper directory would lose the projected part of its subtree.
+        // Reject directory moves rather than materializing or dropping those cold children.
+        match self.current_attr(0, &from) {
+            Ok(Some(attr)) if attr.kind == FileType::RegularFile => {}
+            Ok(Some(_)) => return reply.error(Errno::EOPNOTSUPP),
+            Ok(None) => return reply.error(Errno::ENOENT),
+            Err(_) => return reply.error(Errno::EIO),
+        }
+        if flags.bits() & !libc::RENAME_NOREPLACE != 0 {
+            return reply.error(Errno::EOPNOTSUPP);
+        }
+        match self.current_attr(0, &to) {
+            Ok(Some(_)) if flags.bits() & libc::RENAME_NOREPLACE != 0 => {
+                return reply.error(Errno::EEXIST);
+            }
+            Ok(Some(attr)) if attr.kind != FileType::RegularFile => {
+                return reply.error(Errno::EISDIR);
+            }
+            Err(_) => return reply.error(Errno::EIO),
+            _ => {}
+        }
         // Materialize the source so there is a file to move.
         if let Err(err) = self.copy_up(&from) {
             lore_error!("vfs rename copy-up failed for {from}: {err}");
@@ -1216,13 +1458,13 @@ impl Filesystem for LoreFuse {
             return;
         }
         {
-            let mut whiteouts = self.whiteouts.lock();
-            whiteouts.insert(from.clone());
-            whiteouts.remove(&to);
+            let mut projection = self.workspace.projection.lock();
+            projection.whiteouts.insert(from.clone());
+            projection.whiteouts.remove(&to);
         }
-        // Tracked as a delete of the source path and an add of the destination.
-        self.report_dirty(&from, ExplicitDirty::Delete);
-        self.report_dirty(&to, ExplicitDirty::Add);
+        if let Err(err) = self.report_dirty(&[&from, &to]) {
+            return reply.error(err);
+        }
         reply.ok();
     }
 }
@@ -1247,11 +1489,38 @@ pub fn serve(
     prefetch: Option<&str>,
     backing_dir: Option<PathBuf>,
     mount_options: VfsMountOptions,
-) {
+) -> Result<(), String> {
     let backing_dir =
         backing_dir.or_else(|| std::env::var_os("LORE_VFS_BACKING").map(PathBuf::from));
 
-    let fuse = LoreFuse::new(
+    let mount = std::fs::canonicalize(mountpoint.as_ref()).map_err(|err| err.to_string())?;
+    let metadata = std::fs::canonicalize(
+        repository
+            .require_metadata_path()
+            .map_err(|err| err.to_string())?,
+    )
+    .map_err(|err| err.to_string())?;
+    let backing_dir = backing_dir
+        .map(std::fs::canonicalize)
+        .transpose()
+        .map_err(|err| err.to_string())?;
+    if metadata.starts_with(&mount)
+        || backing_dir
+            .as_ref()
+            .is_some_and(|upper| upper.starts_with(&mount) || mount.starts_with(upper))
+    {
+        return Err(
+            "FUSE must not cover its repository metadata or overlap its backing directory".into(),
+        );
+    }
+    let commands = !mount_options.read_only
+        && !mount_options.allow_other
+        && layer.is_none()
+        && backing_dir.as_ref().is_some_and(|upper| {
+            !metadata.starts_with(upper)
+                && !upper.starts_with(metadata.join(repository.format.dot_dir()))
+        });
+    let mut fuse = LoreFuse::new(
         repository.clone(),
         state.clone(),
         layer,
@@ -1259,6 +1528,18 @@ pub fn serve(
         execution_context(),
     )
     .with_mount_options(mount_options);
+    if commands {
+        // Listen before the mount appears, so there is no moment at which a workspace is
+        // served but its repository cannot be queried. A command never goes through the
+        // mountpoint: it reads the overlay and the stores.
+        fuse.seed()?;
+        fuse.command_service = Some(served::open(served::Owner {
+            repository: fuse.base_module(),
+            mountpoint: mount.clone(),
+            gate: fuse.workspace.gate.clone(),
+            provider: fuse.workspace.clone(),
+        })?);
+    }
 
     if let Some(prefetch) = prefetch
         && let Ok(file) = std::fs::File::open(prefetch)
@@ -1276,9 +1557,90 @@ pub fn serve(
         });
     }
 
-    lore_info!("Serving Lore FUSE mount at {}", mountpoint.as_ref().display());
-    match fuse.run(mountpoint) {
-        Ok(()) => lore_info!("Lore FUSE mount exited"),
-        Err(err) => lore_error!("Lore FUSE mount failed: {err}"),
+    lore_info!(
+        "Serving Lore FUSE mount at {}",
+        mountpoint.as_ref().display()
+    );
+    fuse.run(mount)
+        .map_err(|err| format!("Lore FUSE mount failed: {err}"))?;
+    lore_info!("Lore FUSE mount exited");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::executor::block_on;
+
+    use super::*;
+    use crate::repository::served::Provider;
+    use crate::repository::served::Refusal;
+
+    fn workspace() -> FuseWorkspace {
+        FuseWorkspace {
+            projection: Mutex::new(Projection {
+                layers: Arc::new(Vec::new()),
+                revision_ms: 0,
+                staged_revision: None,
+                whiteouts: HashSet::new(),
+            }),
+            open_handles: Mutex::new(HashMap::new()),
+            gate: Arc::default(),
+            tracking_error: Mutex::new(None),
+        }
+    }
+
+    fn open(workspace: &FuseWorkspace, handle: u64, relative: &str) {
+        workspace.open_handles.lock().insert(
+            handle,
+            WriteHandle {
+                relative: relative.to_string(),
+                modified: false,
+            },
+        );
+    }
+
+    #[test]
+    fn a_command_runs_when_nothing_is_open_for_writing() {
+        assert!(block_on(workspace().before()).is_ok());
+    }
+
+    #[test]
+    fn a_command_is_refused_while_files_are_open_for_writing() {
+        let workspace = workspace();
+        for (handle, relative) in [
+            (1, "d.bin"),
+            (2, "a.bin"),
+            (3, "a.bin"),
+            (4, "c.bin"),
+            (5, "b.bin"),
+        ] {
+            open(&workspace, handle, relative);
+        }
+        let Err(Refusal::Writers(reason)) = block_on(workspace.before()) else {
+            panic!("open write handles must refuse the command as a writer conflict");
+        };
+        assert!(
+            reason.contains("(a.bin, b.bin, c.bin and 1 more)"),
+            "{reason}"
+        );
+
+        // The refusal lasts exactly as long as the handles do.
+        workspace.open_handles.lock().clear();
+        assert!(block_on(workspace.before()).is_ok());
+    }
+
+    #[test]
+    fn a_command_is_refused_once_a_change_went_unrecorded() {
+        let workspace = workspace();
+        *workspace.tracking_error.lock() = Some("Cannot track [\"a.bin\"]: store failed".into());
+        let Err(Refusal::Unknown(reason)) = block_on(workspace.before()) else {
+            panic!("an unrecorded change must refuse the command for good");
+        };
+        assert!(reason.contains("Cannot track"), "{reason}");
+        // Nothing but a remount clears it: the staged state no longer matches the overlay.
+        assert!(matches!(
+            block_on(workspace.before()),
+            Err(Refusal::Unknown(_))
+        ));
     }
 }

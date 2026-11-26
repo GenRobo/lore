@@ -95,8 +95,9 @@ impl FSLock {
 
     /// How long a contended lock acquisition waits before giving up: long enough to queue
     /// behind another short command, short enough that a lock held open-endedly fails fast.
-    /// Override with `LORE_LOCK_TIMEOUT_SECS`.
-    fn acquire_timeout() -> Duration {
+    /// Override with `LORE_LOCK_TIMEOUT_SECS`. A command sent to the process that holds the
+    /// lock (a mounted workspace's owner) queues behind its other commands for as long.
+    pub fn acquire_timeout() -> Duration {
         std::env::var("LORE_LOCK_TIMEOUT_SECS")
             .ok()
             .and_then(|value| value.parse().ok())

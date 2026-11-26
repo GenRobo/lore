@@ -4,6 +4,8 @@ pub mod call;
 pub mod command;
 pub mod connection;
 pub mod message;
+#[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
+pub(crate) mod mounted;
 
 pub mod network;
 
