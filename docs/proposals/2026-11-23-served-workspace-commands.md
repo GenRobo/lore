@@ -1,0 +1,79 @@
+---
+lep: 2026-11-23-served-workspace-commands
+title: Run repository commands through a live workspace provider
+authors:
+  - GenRobo Lore contributors
+status: Draft
+created: 2026-11-23
+updated: 2026-11-25
+discussion: https://github.com/GenRobo/GRID/issues/3670
+---
+
+# Run repository commands through a live workspace provider
+
+## Summary
+
+A developer should be able to read a file, inspect its revision, edit it, and commit it without stopping the process that serves the working tree. Keep one repository owner. Route supported commands to that owner instead of opening a second writable store or returning a cached answer.
+
+## Motivation
+
+[`mount`](../../lore/src/repository.rs) holds the repository write token until unmount. This protects the store, but a second CLI process cannot even report the revision for a commit hook. On both FUSE and ProjFS a clean code-only commit failed, and a dirty commit failed because the hook could not inspect the assets, not because it detected the edit. Ordinary reads through the same mounts succeeded. A test that unmounts before running the hook exercises a different workflow.
+
+## Goals and non-goals
+
+- Report the mounted revision and actual working-tree changes to a separate process, including offline. Do not read every projected file to answer a scan.
+- Stage and commit the exact edited bytes. Preserve edits across a refused sync or branch switch and never serve old bytes after a successful revision change.
+- Preserve existing exclusive repository access. Do not turn read-only or shared mounts into writable control endpoints.
+- Do not change origin deployment, remote authentication, file formats, or the general-purpose service. Do not make a first offline read of an uncached fragment appear to succeed.
+
+## Proposed design
+
+The provider starts a repository-specific local listener after acquiring the existing lock and before announcing readiness. The client discovers the endpoint from the canonical metadata location and its OS user, not an address in the working tree. Peers verify the repository identity and compatible build and protocol in both directions. An old client, old provider, or ambiguous identity receives no new access.
+
+Use typed requests and the existing command implementations and result events. Accept only explicit commands and options whose working-tree and credential semantics the owner can preserve. Start with status (revision-only and scan), stage, commit, and the read-only branch listing a commit workflow uses to check which branch it is recording to. Run each command against the owner's stores; preserve the caller's offline restriction. Never treat an unavailable command as a clean result or replay an interrupted write.
+
+A command and filesystem mutations must have a defined order. Before reading the anchor or hashing an edit, fence writes and reconcile pending notifications. If an external writer is active, an event was lost, or the provider cannot determine filesystem state, refuse the command. Allow hydration reads needed by the command without taking the mutation gate recursively. Flush persistent state and reconcile the provider view before reporting success. On shutdown stop admitting requests, finish or fail active commands, then release the repository lock.
+
+FUSE must distinguish an absent cold file in its sparse backing directory from a deletion. ProjFS must distinguish an untouched placeholder from local edits and tombstones without opening its payload. Do not admit sync or branch switch until the provider can invalidate old content, preserve edits and deletions, and complete that transition without exposing stale bytes. A refusal is not a passing switch or sync test.
+
+## Compatibility
+
+- **Wire format:** The local channel uses bounded, versioned request and event frames. The origin protocol does not change.
+- **Client/server protocols:** A local client receives the command's normal events and final result. Incompatible peers fail closed. No remote RPC changes.
+- **On-disk format:** No changes to revisions, repository schema, or pin files. Never persist an authoritative clean flag beside the mount.
+- **CLI and public API:** Existing command syntax and output stay unchanged. Supported commands can succeed on a live developer mount where lock acquisition previously failed. No C API or SDK change is needed to opt into this behavior.
+
+## Non-functional considerations
+
+- **Concurrency:** Serialize repository commands and fence competing filesystem modifications. An ambiguous command outcome must never become an automatic retry.
+- **Memory:** Bound event frames and queues. Retain no file payload solely for the command channel.
+- **Statelessness:** The existing provider owns the endpoint for the mount lifetime. No machine-wide daemon or durable command queue.
+- **Determinism:** Staging the same edit from a mount must record the same file contents as staging it from a materialized checkout.
+
+## Migration plan
+
+No repository conversion. Restart the mount with a compatible CLI. Rolling back restores the previous lock refusal; committed revisions remain readable.
+
+## Security and privacy
+
+Limit the endpoint to the mounting OS user and its own repository. Authenticate both peers using OS-local mechanisms. Do not trust socket paths from checkout contents, allow arbitrary commands, pass credentials between users, or accept a request to redirect stores or roots. A read-only consumer cannot gain write privileges through IPC. Paths and command events stay local; no new telemetry.
+
+## Risks and assumptions
+
+- **Assumption:** Each provider can establish a reliable write boundary. *Invalidated if:* a writer can change file bytes after inspection but before success without the provider detecting it. Refuse that operation until the provider can guarantee the boundary.
+- **Risk:** Scanning hydrates unrelated files. *Mitigation:* inspect placeholder state or sparse backing metadata and measure cold files before and after the hooks.
+- **Risk:** A mount shutting down acknowledges an undurable write. *Mitigation:* check completion and disposal ordering and reopen the recorded revision with fresh backing.
+
+## Drawbacks
+
+A caller with a different protocol or build cannot use this path. An open write handle may temporarily prevent a commit. Both are preferable to accepting an unverified revision.
+
+## Alternatives considered
+
+- **Drop and reacquire the repository lock.** Independent live stores can retain different anchors. Lock handoff alone does not reconcile either cache.
+- **Return the mounted pin or bypass the dirty guard.** Neither proves whether a working file changed; both can accept the wrong commit.
+- **Unmount for every commit.** This interrupts readers, changes the working-tree semantics, and does not exercise the required workflow.
+
+## Unresolved questions
+
+Maintainers must agree on the admitted command set, shared-mount exclusions, version negotiation, and each provider's write fence. Acceptance requires uninterrupted FUSE and ProjFS runs: cold reads, clean commit, correct dirty and wrong-pin refusals without moving the Git ref, add/rename/delete and racing writes, persisted bytes from a fresh projection, and safe sync and branch changes. A green ordinary filesystem read or a passing unmounted commit is insufficient.
