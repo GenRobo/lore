@@ -565,8 +565,7 @@ impl LoreFuse {
                 self.execution.clone(),
                 lore_transport::deadline::scope(deadline, work),
             ));
-        let answer =
-            runtime().block_on(async { tokio::time::timeout(bound, work.as_mut()).await });
+        let answer = runtime().block_on(async { tokio::time::timeout(bound, work.as_mut()).await });
         match answer {
             Ok(answer) => answer.map_err(Unserved::Failed),
             Err(_) => {

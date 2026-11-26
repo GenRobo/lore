@@ -364,7 +364,11 @@ impl Lab {
             fs::create_dir_all(target.parent().expect("parent")).expect("create directory");
             fs::write(target, content).expect("write seed file");
         }
-        for args in [&["stage", "--scan", "."][..], &["commit", "seed"], &["push"]] {
+        for args in [
+            &["stage", "--scan", "."][..],
+            &["commit", "seed"],
+            &["push"],
+        ] {
             let output = lore(&base, &author).args(args).output().expect("run lore");
             assert!(
                 output.status.success(),
@@ -419,7 +423,10 @@ impl Lab {
                 "LORE_MOUNT_READ_TIMEOUT_SECS",
                 READ_TIMEOUT.as_secs().to_string(),
             )
-            .env("LORE_RECONNECT_MAX_ATTEMPTS", RECONNECT_ATTEMPTS.to_string())
+            .env(
+                "LORE_RECONNECT_MAX_ATTEMPTS",
+                RECONNECT_ATTEMPTS.to_string(),
+            )
             .stdin(Stdio::null())
             .stdout(log.try_clone().expect("provider log"))
             .stderr(log)
@@ -760,7 +767,10 @@ fn a_cached_file_reads_through_an_outage_that_spends_the_reconnect_attempts() {
     // them, and fails with the cause and the exit code of a lost connection.
     let (sync, took) = lab.run(&["sync"]);
     let said = text(&sync);
-    eprintln!("lore sync through the mount, server away: {:?} in {took:?}", sync.status);
+    eprintln!(
+        "lore sync through the mount, server away: {:?} in {took:?}",
+        sync.status
+    );
     assert_eq!(sync.status.code(), Some(6), "lore sync:\n{said}");
     assert!(
         said.contains("Disconnected from server") && !said.contains("Already on"),
@@ -783,13 +793,21 @@ fn a_cached_file_reads_through_an_outage_that_spends_the_reconnect_attempts() {
 
     lab.server_back();
     eprintln!("server back after {:?} of outage", killed.elapsed());
-    for path in ["cold-a.bin", "cold-b.bin", "deep/er/cold-d.bin", "cold-c.bin"] {
+    for path in [
+        "cold-a.bin",
+        "cold-b.bin",
+        "deep/er/cold-d.bin",
+        "cold-c.bin",
+    ] {
         let took = lab.reads(path);
         eprintln!("server back: {path} read through the same mount in {took:?}");
     }
     let (sync, _) = lab.run(&["sync"]);
     let said = text(&sync);
-    assert!(sync.status.success(), "lore sync with the server back:\n{said}");
+    assert!(
+        sync.status.success(),
+        "lore sync with the server back:\n{said}"
+    );
     assert!(
         said.contains("latest revision") && !said.contains("local"),
         "lore sync answers for the server again:\n{said}"

@@ -144,17 +144,15 @@ where
     let bound = ask_timeout();
     let deadline = Instant::now() + bound - (bound / 5).min(TRANSPORT_HEADROOM);
     let mut question = Box::pin(lore_transport::deadline::scope(deadline, question));
-    match tokio::time::timeout(bound, question.as_mut()).await {
-        Ok(answer) => answer,
-        Err(_) => {
-            drop(lore_spawn!(question));
-            lore_error!(
-                "The server did not answer within {} s ({ASK_TIMEOUT_ENV})",
-                bound.as_secs()
-            );
-            Err(E::from(Disconnected))
-        }
+    if let Ok(answer) = tokio::time::timeout(bound, question.as_mut()).await {
+        return answer;
     }
+    drop(lore_spawn!(question));
+    lore_error!(
+        "The server did not answer within {} s ({ASK_TIMEOUT_ENV})",
+        bound.as_secs()
+    );
+    Err(E::from(Disconnected))
 }
 
 pub struct Owner {
