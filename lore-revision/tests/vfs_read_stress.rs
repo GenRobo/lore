@@ -580,17 +580,32 @@ mod tests {
                 )
                 .await
                 .expect("Failed to create the cold mutable store");
-            let repository = Arc::new(RepositoryContext::new(
-                None,
-                immutable_store,
-                mutable_store,
-                origin.repository_id,
-                origin.instance_id,
-                Ok(connection),
-                Arc::default(),
-                RepositoryFormat::Lore,
-            ));
+            let write_token = repository::RepositoryWriteToken::acquire(store_dir.path()).await;
+            let repository = Arc::new(
+                RepositoryContext::new(
+                    None,
+                    immutable_store,
+                    mutable_store,
+                    origin.repository_id,
+                    origin.instance_id,
+                    Ok(connection),
+                    Arc::default(),
+                    RepositoryFormat::Lore,
+                )
+                .with_write_token(write_token),
+            );
             repository.set_disable_cache(!cache);
+            // The anchors a clone writes before its workspace is served. A mount reads them
+            // when it starts and refuses a workspace that has none.
+            let (_, branch) = lore_revision::instance::load_current_anchor(&origin.repository)
+                .await
+                .expect("Failed to load the origin's branch");
+            lore_revision::instance::store_current_anchor_branch(&repository, branch)
+                .await
+                .expect("Failed to store the reader's anchor branch");
+            lore_revision::instance::store_current_anchor(&repository, origin.revision)
+                .await
+                .expect("Failed to store the reader's anchor");
             let state = State::deserialize(repository.clone(), origin.revision)
                 .await
                 .expect("Failed to fetch the revision state");
