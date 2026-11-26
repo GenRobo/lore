@@ -1869,19 +1869,18 @@ fn a_live_mount_resets_its_branch_and_drops_local_changes() {
     assert_eq!(workspace.revision(), one);
 }
 
-// A merge puts the workspace on a tree that is in no revision yet, and the ProjFS provider
-// serves revisions only. So `branch merge` is refused through the mount, saying what to do
-// instead. (A `sync` of a branch that has diverged from its remote merges too and is
-// refused at the same place; it takes a server to set up, and these tests start none.)
-// Where nothing serves the mountpoint the merge is refused as every move of a partial
-// tree is. Either way the workspace is as it was: its revision, its branch, its staged
-// state, its files, and what ProjFS holds of them on disk.
+/// A read of a staged incoming path must not become a dirty edit: the bytes Windows
+/// hydrates before commit belong to the current revision, not the staged node.
 #[test]
-fn a_merge_is_refused_on_a_projected_workspace_and_changes_nothing() {
+fn a_projected_merge_scans_the_pinned_view_and_publishes_only_at_commit() {
     let Some(mut workspace) = Workspace::seeded_in_place(&[
-        ("a.bin", "a at the seed\n"),
-        ("b.bin", "b at the seed\n"),
-        ("cold.bin", "never read\n"),
+        ("asset.bin", "\0seed"),
+        ("read.txt", "read at seed"),
+        ("incoming.txt", "cold at seed"),
+        ("cold.bin", "never read"),
+        ("before.txt", "original"),
+        ("during.txt", "original"),
+        ("robot.txt", "a\nb\nc\nd\ne\n"),
     ]) else {
         return;
     };
@@ -1889,49 +1888,196 @@ fn a_merge_is_refused_on_a_projected_workspace_and_changes_nothing() {
     let seed = workspace.revision();
     assert_eq!(workspace.state("cold.bin"), PLACEHOLDER);
 
-    // Two branches with a change each to one file; `feature` also changes a file that
-    // `main` leaves alone and adds one.
     workspace.ok(&["branch", "create", "feature"]);
-    workspace.write("a.bin", "a on feature\n");
-    workspace.write("b.bin", "b on feature\n");
-    workspace.write("only.bin", "only on feature\n");
-    let feature = workspace.commit("on feature");
+    fs::write(workspace.view.join("asset.bin"), b"\xfffeature").unwrap();
+    workspace.write("read.txt", "read changed");
+    workspace.write("incoming.txt", "incoming is longer");
+    workspace.write("more/only.txt", "only on feature");
+    workspace.write("robot.txt", "a\nb\nc\nd\nwrist\n");
+    let feature = workspace.commit("feature");
     workspace.ok(&["branch", "switch", "main"]);
     assert_eq!(workspace.revision(), seed);
-    workspace.write("a.bin", "a on main\n");
-    let main = workspace.commit("on main");
-    assert!(main != feature && main != seed);
-
-    let unchanged = |workspace: &Workspace| {
-        assert_eq!(workspace.revision(), main);
-        assert_eq!(workspace.branch(), "main");
-        let status = workspace.ok(&["status"]);
-        assert!(!status.contains("Pending merge"), "{status}");
-        assert!(workspace.scan().contains(CLEAN));
-        assert_eq!(workspace.read("a.bin"), "a on main\n");
-        assert_eq!(workspace.read_afresh("b.bin"), "b at the seed\n");
-        assert!(!workspace.view.join("only.bin").exists());
-        assert_eq!(workspace.state("cold.bin"), PLACEHOLDER);
-    };
-    let refusal = workspace.refused(&["branch", "merge", "feature"]);
-    assert!(
-        refusal.contains("a merge through a ProjFS mount")
-            && refusal.contains("merge in a full checkout of the branch"),
-        "{refusal}"
-    );
-    unchanged(&workspace);
-
-    // With nothing serving it the mountpoint is a partial tree, and no move is made in it.
+    fs::write(workspace.view.join("asset.bin"), b"\xffmain").unwrap();
+    workspace.write("robot.txt", "shoulder\nb\nc\nd\ne\n");
+    let main = workspace.commit("main");
     workspace.unmount();
-    let refusal = workspace.refused(&["branch", "merge", "feature"]);
+    let msg = workspace.refused(&["branch", "merge", "feature"]);
+    assert!(msg.contains("not currently mounted"), "{msg}");
+    workspace.mount();
+
+    workspace.write("read.txt", "changed locally");
+    let msg = workspace.refused(&["branch", "merge", "feature"]);
+    assert!(msg.contains("read.txt"), "{msg}");
+    assert_eq!(workspace.read("read.txt"), "changed locally");
+    workspace.ok(&["sync", "--reset", &main]);
+    workspace.write("before.txt", "before!!");
+    assert_eq!(workspace.read("read.txt"), "read at seed");
+    assert_eq!(workspace.state("read.txt"), HYDRATED);
+    let start = ["branch", "merge", "feature"];
+    let open = open_shared(
+        &workspace.view.join("robot.txt"),
+        SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+    );
+    let msg = workspace.refused(&start);
     assert!(
-        refusal.contains("not currently mounted") && refusal.contains("lore mount"),
-        "{refusal}"
+        msg.contains("open through the mount") && msg.contains("robot.txt"),
+        "{msg}"
+    );
+    drop(open);
+    workspace.ok(&start);
+    workspace.write("during.txt", "during!!");
+    assert_eq!(workspace.revision(), main);
+    assert_eq!(
+        fs::read(workspace.view.join("asset.bin")).unwrap(),
+        b"\xffmain"
+    );
+    assert_eq!(workspace.read("robot.txt"), "shoulder\nb\nc\nd\nwrist\n");
+    assert!(!workspace.view.join("more/only.txt").exists());
+    let status = workspace.scan();
+    assert!(
+        status.contains("Pending merge")
+            && status.contains("M before.txt")
+            && status.contains("M during.txt"),
+        "{status}"
+    );
+    let events = workspace.ok(&["--json", "status", "--scan"]);
+    let dirty: std::collections::BTreeSet<_> = events
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|e| e["tagName"] == "repositoryStatusFile" && e["data"]["flagDirty"] == true)
+        .map(|e| e["data"]["path"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        dirty,
+        ["before.txt".to_owned(), "during.txt".to_owned()].into(),
+        "{events}"
+    );
+    assert_eq!(workspace.state("incoming.txt"), PLACEHOLDER);
+    assert_eq!(workspace.state("cold.bin"), PLACEHOLDER);
+    let msg = workspace.refused(&["commit", "premature"]);
+    assert!(msg.contains("asset.bin is still in conflict"), "{msg}");
+    workspace.ok(&["branch", "merge", "resolve", "mine", "asset.bin"]);
+    workspace.ok(&["branch", "merge", "unresolve", "asset.bin"]);
+    assert!(
+        workspace
+            .refused(&["commit", "unresolved"])
+            .contains("asset.bin is still in conflict")
+    );
+    workspace.ok(&["branch", "merge", "resolve", "theirs", "asset.bin"]);
+    assert_eq!(
+        fs::read(workspace.view.join("asset.bin")).unwrap(),
+        b"\xffmain"
+    );
+    // A write to the very same hydrated file is different from a read. It cannot be
+    // silently discarded in order to publish the staged incoming bytes.
+    workspace.write("read.txt", "locally held");
+    let events = workspace.ok(&["--json", "status", "--scan"]);
+    assert!(
+        events
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .any(|e| e["tagName"] == "repositoryStatusFile"
+                && e["data"]["path"] == "read.txt"
+                && e["data"]["flagDirty"] == true),
+        "{events}"
+    );
+    assert!(
+        workspace
+            .refused(&["commit", "collision"])
+            .contains("read.txt")
+    );
+    assert_eq!(workspace.read("read.txt"), "locally held");
+    workspace.write("read.txt", "read at seed");
+
+    let open = open_shared(
+        &workspace.view.join("robot.txt"),
+        SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+    );
+    let msg = workspace.refused(&["branch", "merge", "abort"]);
+    assert!(
+        msg.contains("open through the mount") && msg.contains("robot.txt"),
+        "{msg}"
+    );
+    drop(open);
+    workspace.ok(&["branch", "merge", "abort"]);
+    assert_eq!(workspace.revision(), main);
+    assert_eq!(
+        fs::read(workspace.view.join("asset.bin")).unwrap(),
+        b"\xffmain"
+    );
+    assert_eq!(workspace.read("robot.txt"), "shoulder\nb\nc\nd\ne\n");
+    assert_eq!(workspace.read("before.txt"), "before!!");
+    assert_eq!(workspace.read("during.txt"), "during!!");
+    assert!(workspace.scan().contains("M during.txt"));
+
+    workspace.ok(&start);
+    workspace.ok(&["branch", "merge", "resolve", "theirs", "asset.bin"]);
+    workspace.scan();
+    let open = open_shared(
+        &workspace.view.join("read.txt"),
+        SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+    );
+    let msg = workspace.refused(&["commit", "open"]);
+    assert!(
+        msg.contains("open through the mount") && msg.contains("read.txt"),
+        "{msg}"
     );
     assert_eq!(workspace.revision(), main);
-
-    // Mounted again, it is where it was.
-    workspace.mount();
-    unchanged(&workspace);
+    assert!(workspace.ok(&["status"]).contains("Pending merge"));
+    drop(open);
+    workspace.ok(&["commit", "merge feature"]);
+    let parents = workspace
+        .ok(&["--json", "history", "1"])
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|e| e["tagName"] == "revisionHistoryEntry")
+        .unwrap()["data"]["parent"]
+        .clone();
+    assert_eq!(parents, serde_json::json!([main, feature]));
+    assert_eq!(
+        fs::read(workspace.view.join("asset.bin")).unwrap(),
+        b"\xfffeature"
+    );
+    assert_eq!(workspace.read_afresh("read.txt"), "read changed");
+    assert_eq!(workspace.read("incoming.txt"), "incoming is longer");
+    assert_eq!(workspace.read("more/only.txt"), "only on feature");
+    assert_eq!(workspace.read("robot.txt"), "shoulder\nb\nc\nd\nwrist\n");
+    let status = workspace.scan();
+    assert!(
+        status.contains("M before.txt") && status.contains("M during.txt"),
+        "{status}"
+    );
+    assert_eq!(workspace.state("cold.bin"), PLACEHOLDER);
     workspace.unmount();
+}
+
+#[test]
+fn a_projected_merge_can_commit_mine_and_auto_commit_without_conflicts() {
+    let Some(mut ws) = Workspace::seeded_in_place(&[("a.bin", "\0seed"), ("cold.bin", "cold")])
+    else {
+        return;
+    };
+    ws.mount();
+    ws.ok(&["branch", "create", "feature"]);
+    fs::write(ws.view.join("a.bin"), b"\xfftheirs").unwrap();
+    ws.commit("theirs");
+    ws.ok(&["branch", "switch", "main"]);
+    fs::write(ws.view.join("a.bin"), b"\xffmine").unwrap();
+    ws.commit("mine");
+    ws.ok(&["branch", "merge", "feature"]);
+    ws.ok(&["branch", "merge", "resolve", "mine", "a.bin"]);
+    ws.ok(&["commit", "keep mine"]);
+    assert_eq!(fs::read(ws.view.join("a.bin")).unwrap(), b"\xffmine");
+    ws.ok(&["branch", "create", "incoming"]);
+    ws.write("new.txt", "incoming");
+    ws.commit("incoming");
+    ws.ok(&["branch", "switch", "main"]);
+    ws.write("local.txt", "local");
+    ws.commit("local");
+    ws.ok(&["branch", "merge", "incoming"]);
+    assert_eq!(ws.read("new.txt"), "incoming");
+    assert_eq!(ws.read("local.txt"), "local");
+    assert!(ws.scan().contains(CLEAN));
+    assert_eq!(ws.state("cold.bin"), PLACEHOLDER);
+    ws.unmount();
 }

@@ -1137,7 +1137,7 @@ async fn merge_start_all(
 
     let eligible_links =
         enumerate_eligible_links(&repository, &state_current, branch, current_branch).await?;
-    if !eligible_links.is_empty() && sync_lazy::is_sparse_overlay(&repository) {
+    if !eligible_links.is_empty() && sync_lazy::is_overlay(&repository) {
         return Err(NotSupported {
             operation: format!(
                 "merging the linked repository at {} in a lazy workspace. Merge the main \
@@ -1905,7 +1905,7 @@ pub async fn apply_diff(
     // against the merged tree once it is built, before the merge is recorded.
     let lazy = merge_type == MergeType::BranchMerge
         && !repository.is_link()
-        && sync_lazy::is_sparse_overlay(&repository);
+        && sync_lazy::is_overlay(&repository);
     if lazy {
         refuse_lazy_link_changes(&diff)?;
     }
@@ -2807,7 +2807,7 @@ pub async fn merge_abort(
     // A merge in a sparse overlay wrote no incoming file, so there is none to write back.
     // The overlay is reconciled with the current revision instead, which drops the staged
     // state: it goes last, after everything that can still refuse the abort.
-    if merge_type == MergeType::BranchMerge && sync_lazy::is_sparse_overlay(&repository) {
+    if merge_type == MergeType::BranchMerge && sync_lazy::is_overlay(&repository) {
         sync_lazy::unmerge(&repository, &state_staged, &state_current)
             .await
             .forward::<MergeError>("Cannot abort the merge")?;
@@ -2899,7 +2899,7 @@ pub async fn merge_restart(
         State::deserialize_current_and_staged(repository.clone())
             .await
             .forward::<MergeError>("deserializing current and staged state")?;
-    if sync_lazy::is_sparse_overlay(&repository) {
+    if sync_lazy::is_overlay(&repository) {
         return Err(NotSupported {
             operation: "restarting a merge in a lazy workspace: abort it (`lore branch merge \
                         abort`) and merge again"
@@ -3273,7 +3273,7 @@ pub async fn merge_unresolve(
 /// overlay, so a path may have been taken for another one, and a command that did nothing
 /// must not look like one that settled the file.
 fn passed_over(repository: &RepositoryContext, path: &str, why: &str) -> Result<(), MergeError> {
-    if sync_lazy::is_sparse_overlay(repository) {
+    if sync_lazy::is_overlay(repository) {
         return Err(sync_lazy::not_of_the_merge(path, why).into());
     }
     Ok(())
@@ -3392,7 +3392,7 @@ async fn resolve_single_file(
     // that revision has nothing either, resolving the path as it stands would resolve it to
     // the incoming side's file, which was never shown here.
     if merge_type == MergeType::BranchMerge
-        && sync_lazy::is_sparse_overlay(repository)
+        && sync_lazy::is_overlay(repository)
         && tokio::fs::symlink_metadata(&absolute_path).await.is_err()
     {
         let (current_revision, _branch) = crate::instance::load_current_anchor(repository)

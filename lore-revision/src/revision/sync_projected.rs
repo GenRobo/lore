@@ -83,6 +83,18 @@ use crate::state::State;
 use crate::util::path::RelativePath;
 use crate::vfs::core;
 
+/// Staging only validates the future move and writes the files merged as text. Publishing
+/// is the actual revision move; its staged anchor must remain intact if that move fails.
+#[derive(Clone, Copy)]
+pub(crate) enum Operation<'a> {
+    Move,
+    Stage {
+        contested: &'a [RelativePath],
+        rewritten: &'a [RelativePath],
+    },
+    Publish,
+}
+
 /// How long a move waits for the files it would replace to be closed. A scanner or an
 /// indexer holds a file for a moment; a program that works on it holds it for longer.
 const OPEN_FILES_SETTLE: Duration = Duration::from_secs(1);
@@ -205,6 +217,23 @@ pub(crate) async fn transition(
     state_target: Arc<State>,
     options: &SyncOptions,
 ) -> Result<LazyTracking, SyncError> {
+    reconcile(
+        repository,
+        state_current,
+        state_target,
+        options,
+        Operation::Move,
+    )
+    .await
+}
+
+pub(crate) async fn reconcile(
+    repository: Arc<RepositoryContext>,
+    state_current: Arc<State>,
+    state_target: Arc<State>,
+    options: &SyncOptions,
+    operation: Operation<'_>,
+) -> Result<LazyTracking, SyncError> {
     let (force, dry_run) = {
         let context = execution_context();
         let globals = context.globals();
@@ -229,6 +258,18 @@ pub(crate) async fn transition(
     if git.is_unavailable() {
         return Err(git_unavailable());
     }
+    // An automatic merge both stages and commits in one owner command. The second fence
+    // is based on the finished commit, including any line merges, not its staged nodes.
+    if matches!(operation, Operation::Publish) {
+        provider.end_move(Ok(())).map_err(internal)?;
+    }
+    let (contested, rewritten) = match operation {
+        Operation::Stage {
+            contested,
+            rewritten,
+        } => (contested, rewritten),
+        _ => (&[][..], &[][..]),
+    };
 
     // From here until the command ends no other process is told what a path the move
     // changes holds: it would be told what the revision being left holds.
@@ -236,7 +277,14 @@ pub(crate) async fn transition(
         let repository = repository.clone();
         let state_current = state_current.clone();
         let state_target = state_target.clone();
+        let rewritten: HashSet<String> = rewritten
+            .iter()
+            .map(|p| p.as_lowercase_str().to_owned())
+            .collect();
         Arc::new(move |path: String| {
+            if !rewritten.is_empty() && rewritten.contains(&path.to_lowercase()) {
+                return Box::pin(async { true });
+            }
             let repository = repository.clone();
             let state_current = state_current.clone();
             let state_target = state_target.clone();
@@ -340,6 +388,9 @@ pub(crate) async fn transition(
         let mut blocking = Vec::new();
         for path in provider.open_paths() {
             if discarded.contains(path.to_lowercase().as_str())
+                || rewritten
+                    .iter()
+                    .any(|p| p.as_str().eq_ignore_ascii_case(&path))
                 || changes(&repository, &state_current, &state_target, &path).await?
             {
                 blocking.push(path);
@@ -375,11 +426,24 @@ pub(crate) async fn transition(
         &repository,
         &root,
         &overlay,
-        staged,
+        if matches!(operation, Operation::Publish) {
+            None
+        } else {
+            staged
+        },
         &state_current,
         &state_target,
         options,
         precedence,
+    )
+    .await?;
+    super::sync_lazy::contest(
+        &repository,
+        &root,
+        &overlay,
+        &state_current,
+        contested,
+        &mut plan,
     )
     .await?;
 
@@ -485,6 +549,14 @@ pub(crate) async fn transition(
         return Err(conflict_error(&plan.conflicts));
     }
 
+    if matches!(operation, Operation::Stage { .. }) {
+        // No incoming-only file is installed or removed now. A rewritten path is replaced
+        // by the text merge. Remove through the provider (never create a tombstone).
+        if !dry_run {
+            replace_merge_files(provider, rewritten)?;
+        }
+        return Ok(plan.tracking);
+    }
     lore_info!(
         "Mounted workspace: nothing is materialized. Placeholders replaced for revision {2}: \
          {0}; local files it supersedes: {1}; tracked local changes kept: {3}",
@@ -558,6 +630,121 @@ pub(crate) async fn transition(
     }
 
     Ok(plan.tracking)
+}
+
+fn replace_merge_files(provider: &Provider, paths: &[RelativePath]) -> Result<(), SyncError> {
+    let _fence = provider
+        .fence(paths.iter().map(RelativePath::as_str))
+        .map_err(in_use)?;
+    for path in paths {
+        gone(
+            path.as_str(),
+            provider.remove(path.as_str(), LOCAL_FILE | ALLOW_TOMBSTONE),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn remove_merge_file(path: &RelativePath) -> Result<(), SyncError> {
+    let owner = served::serving();
+    let provider = owner
+        .as_deref()
+        .and_then(|p| p.projection())
+        .ok_or_else(|| internal("Missing projected workspace provider".into()))?;
+    gone(
+        path.as_str(),
+        provider.remove(path.as_str(), LOCAL_FILE | ALLOW_TOMBSTONE),
+    )
+}
+
+/// Discard a line merge or hand resolution, revealing the still-current revision. A
+/// Windows unlink would leave a tombstone, so use the provider even for a full file.
+pub(crate) fn discard_merge_files(paths: &[RelativePath]) -> Result<(), SyncError> {
+    let owner = served::serving();
+    let provider = owner
+        .as_deref()
+        .and_then(|p| p.projection())
+        .ok_or_else(|| internal("Missing projected workspace provider".into()))?;
+    let changed: HashSet<String> = paths
+        .iter()
+        .map(|p| p.as_lowercase_str().to_owned())
+        .collect();
+    let blocking = provider
+        .open_paths()
+        .into_iter()
+        .filter(|p| changed.contains(&p.to_lowercase()))
+        .collect::<Vec<_>>();
+    if !blocking.is_empty() {
+        return Err(open_files_error(blocking));
+    }
+    provider
+        .begin_move(Arc::new(move |p| {
+            let changed = changed.contains(&p.to_lowercase());
+            Box::pin(async move { changed })
+        }))
+        .map_err(internal)?;
+    replace_merge_files(provider, paths)
+}
+
+pub(crate) async fn abort(
+    repository: &Arc<RepositoryContext>,
+    staged: &Arc<State>,
+    current: &Arc<State>,
+) -> Result<(), SyncError> {
+    let root = repository.require_path()?;
+    let changes = state::diff_collect(
+        repository.clone(),
+        current.clone(),
+        repository.clone(),
+        staged.clone(),
+        None,
+        FilterMode::Full,
+    )
+    .await
+    .forward::<SyncError>("Failed to list the paths of the merge")?;
+    let mut discard = Vec::new();
+    for change in changes {
+        if !change.flags.is_conflict() && !change.flags.is_conflict_automerged() {
+            continue;
+        }
+        let path = change.path.to_absolute_path(root);
+        if crate::projfs::serve::on_disk_state(&path).map_err(internal)?
+            == Some(FileState::Placeholder)
+        {
+            continue;
+        }
+        // A full, unmodified copy may predate the merge. It is already what abort
+        // should show. A tombstone at a conflict path, on the other hand, must go.
+        if let Some(original) = lookup(repository, current, change.path.as_str()).await?
+            && let Ok(metadata) = std::fs::symlink_metadata(&path)
+            && original.held_by(&path, &metadata).await?
+        {
+            continue;
+        }
+        discard.push(change.path);
+    }
+    if !execution_context().globals().dry_run() {
+        let mut keep = Vec::new();
+        state::collect_dirty_only_paths(
+            staged.clone(),
+            repository.clone(),
+            crate::node::ROOT_NODE,
+            RelativePath::new(),
+            &mut keep,
+        )
+        .await
+        .forward::<SyncError>("Failed to collect edits outside the merge")?;
+        discard_merge_files(&discard)?;
+        crate::instance::delete_staged_anchor(repository)
+            .await
+            .forward::<SyncError>("Failed to discard the staged merge")?;
+        if !keep.is_empty() {
+            crate::file::dirty::dirty_relative_paths(repository.clone(), keep)
+                .await
+                .forward::<SyncError>("Failed to restore edits outside the merge")?;
+        }
+    }
+    Ok(())
 }
 
 /// A file the move replaces is held by a process the provider was never told of.

@@ -98,14 +98,6 @@ pub(crate) fn is_overlay(repository: &RepositoryContext) -> bool {
         || is_unmounted_overlay(repository)
 }
 
-/// Whether the working tree of `repository` is a sparse overlay: the backing overlay of a
-/// mount, served by this process or by nothing. A merge there is made on the tree alone and
-/// served by projection, see [`merge`]; a file the merge brings in has no overlay entry, and
-/// what the staged state holds for it is its content.
-pub(crate) fn is_sparse_overlay(repository: &RepositoryContext) -> bool {
-    repository.serves_sparse_overlay() || is_unmounted_overlay(repository)
-}
-
 /// Whether the working tree of `repository` is the recorded backing overlay of a virtual mount
 /// that is not being served — the one unserved binding a revision transition can handle.
 ///
@@ -216,23 +208,10 @@ pub(crate) async fn prepare(
 
 /// Decide how a merge treats the working tree, as [`prepare`] does for a sync: `Ok(true)`
 /// for a workspace whose merge is made on the tree alone and reconciled with the overlay.
-///
-/// A `ProjFS` mount is refused. Its mountpoint holds the placeholders of the revision it
-/// serves, and its provider projects that revision only: it has no means yet to serve the
-/// tree of a merge that is staged but not committed.
+/// The projected provider stages the same merge but does not change revisions until commit.
 pub(crate) async fn prepare_merge(repository: &Arc<RepositoryContext>) -> Result<bool, SyncError> {
     if !binding(repository)? {
         return Ok(false);
-    }
-    if repository.serves_projection() {
-        return Err(NotSupported {
-            operation: "a merge through a ProjFS mount: the mount serves the revision the \
-                        workspace is at and cannot serve a merge that is staged but not yet \
-                        committed. Unmount, merge in a full checkout of the branch (`lore \
-                        clone`), push, and sync this workspace"
-                .into(),
-        }
-        .into());
     }
     refuse_layers(repository, "merging in").await?;
     Ok(true)
@@ -355,7 +334,7 @@ impl Tracked {
     /// hash is an error: "could not compare" must not be taken for "unmodified", because an
     /// unmodified copy may be deleted. The overlay's mode bits are not compared — the mount
     /// neither projects nor records them.
-    async fn held_by(
+    pub(super) async fn held_by(
         &self,
         absolute: &Path,
         metadata: &std::fs::Metadata,
@@ -802,6 +781,20 @@ pub(crate) async fn merge(
     contested: &[RelativePath],
     rewritten: &[RelativePath],
 ) -> Result<LazyTracking, SyncError> {
+    #[cfg(all(windows, feature = "vfs"))]
+    if repository.serves_projection() {
+        return super::sync_projected::reconcile(
+            repository.clone(),
+            state_current.clone(),
+            state_merged.clone(),
+            &SyncOptions::default(),
+            super::sync_projected::Operation::Stage {
+                contested,
+                rewritten,
+            },
+        )
+        .await;
+    }
     reconcile(
         repository,
         state_current,
@@ -819,14 +812,27 @@ pub(crate) async fn merge(
 /// The files a merge wrote into the overlay of a lazy workspace, for as long as the merge
 /// that wrote them may still fail to be recorded.
 #[must_use = "the files stay in the overlay as local changes unless the merge is recorded"]
-pub(crate) struct MergedFiles(Vec<PathBuf>);
+pub(crate) struct MergedFiles<'a> {
+    root: &'a Path,
+    files: &'a [MergedText],
+    #[cfg(all(windows, feature = "vfs"))]
+    projected: bool,
+}
 
-impl MergedFiles {
+impl MergedFiles<'_> {
     /// Take the files out of the overlay again: the merge was not recorded. Each of them
     /// replaced this side's own copy of the file or nothing at all, so the path reads as
     /// the current revision has it once the file is gone.
     pub(crate) async fn withdraw(self) {
-        for absolute in self.0 {
+        for text in self.files {
+            #[cfg(all(windows, feature = "vfs"))]
+            if self.projected {
+                if let Err(err) = super::sync_projected::remove_merge_file(&text.path) {
+                    lore_error!("Cannot withdraw the failed merge of {}: {err}", text.path);
+                }
+                continue;
+            }
+            let absolute = text.path.to_absolute_path(self.root);
             if let Err(err) = remove_file(&absolute).await {
                 lore_error!(
                     "A merge that failed left {} in the overlay, where it reads as a local \
@@ -845,23 +851,27 @@ impl MergedFiles {
 ///
 /// Each file is complete and on disk before it takes its name. When one cannot be written,
 /// the ones written before it are taken out again.
-pub(crate) async fn write_merged(
-    repository: &RepositoryContext,
+pub(crate) async fn write_merged<'a>(
+    repository: &'a RepositoryContext,
     _token: &RepositoryWriteToken,
-    merged: &[MergedText],
-) -> Result<MergedFiles, SyncError> {
+    merged: &'a [MergedText],
+) -> Result<MergedFiles<'a>, SyncError> {
     let root = repository.require_path()?;
-    let mut written = MergedFiles(Vec::with_capacity(merged.len()));
-    for text in merged {
+    let written = |count| MergedFiles {
+        root,
+        files: &merged[..count],
+        #[cfg(all(windows, feature = "vfs"))]
+        projected: repository.serves_projection(),
+    };
+    for (index, text) in merged.iter().enumerate() {
         let absolute = text.path.to_absolute_path(root);
-        if let Err(err) = write_file(&absolute, text.content.as_bytes(), text.executable).await {
-            written.withdraw().await;
+        if let Err(err) = write_file(&absolute, &text.content, text.executable).await {
+            written(index).withdraw().await;
             return Err(SyncError::internal_with_context(
                 err,
                 &format!("Failed to write the merged {} to the overlay", text.path),
             ));
         }
-        written.0.push(absolute);
     }
     if !merged.is_empty() {
         lore_info!(
@@ -871,7 +881,7 @@ pub(crate) async fn write_merged(
             merged.iter().filter(|text| text.conflict).count()
         );
     }
-    Ok(written)
+    Ok(written(merged.len()))
 }
 
 /// Write `content` to a file beside `absolute`, flush it, and give it that name.
@@ -915,6 +925,10 @@ pub(crate) async fn unmerge(
     state_merged: &Arc<State>,
     state_current: &Arc<State>,
 ) -> Result<(), SyncError> {
+    #[cfg(all(windows, feature = "vfs"))]
+    if repository.serves_projection() {
+        return super::sync_projected::abort(repository, state_merged, state_current).await;
+    }
     reconcile(
         repository,
         state_merged,
@@ -1123,7 +1137,7 @@ async fn reconcile(
 /// The merged tree holds this side's node there, so the plan saw nothing incoming and kept
 /// whatever the overlay holds; anything but this side's own content is a local change the
 /// merge would silently take for it.
-async fn contest(
+pub(super) async fn contest(
     repository: &Arc<RepositoryContext>,
     root: &Path,
     overlay: &Overlay,

@@ -2326,8 +2326,7 @@ pub(crate) async fn stage_from_parent_revision(
     }
 
     // In a sparse overlay a side is taken by its node in the tree, not by writing its file.
-    let lazy =
-        !state.is_cherry_pick() && !state.is_revert() && sync_lazy::is_sparse_overlay(&repository);
+    let lazy = !state.is_cherry_pick() && !state.is_revert() && sync_lazy::is_overlay(&repository);
     // There a path that names nothing of the merge fails the command instead of being
     // passed over: nobody stands in the overlay, and a path taken for another one must not
     // leave a command that did nothing looking like one that resolved it.
@@ -2520,6 +2519,11 @@ pub(crate) async fn stage_from_parent_revision(
             .forward::<StageError>("Cannot resolve the merge");
         }
     }
+    #[cfg(all(windows, feature = "vfs"))]
+    if lazy && repository.serves_projection() {
+        crate::revision::sync_projected::discard_merge_files(&resolved_paths)
+            .forward::<StageError>("Cannot resolve the projected merge")?;
+    }
 
     let stats = Arc::new(StageStats::default());
     let mut tasks = JoinSet::new();
@@ -2646,6 +2650,25 @@ pub(crate) async fn stage_from_parent_revision(
             }
 
             if !target_node_link.is_valid() {
+                if lazy && repository.serves_projection() {
+                    // The path remains visible as the current revision has it until commit.
+                    // Stage a deletion by node, without unlinking a projected file.
+                    let mut deleted = node_staged;
+                    deleted.flags = NodeFlags::File.bits()
+                        | final_flags.bits()
+                        | NodeFlags::StagedDelete.bits();
+                    stage_single_node(
+                        repository.clone(),
+                        state.clone(),
+                        relative_path,
+                        deleted,
+                        stats.clone(),
+                        None,
+                        FilterMode::Full,
+                    )
+                    .await?;
+                    continue;
+                }
                 if lazy {
                     discard_overlay_entry(&repository, &relative_path).await?;
                 }
@@ -2778,7 +2801,9 @@ pub(crate) async fn stage_from_parent_revision(
                 // The chosen side is taken by its node, as it stands in that revision: the
                 // mount projects it and the commit records it, and no content is fetched.
                 // An overlay entry would be served and committed in its place.
-                discard_overlay_entry(&repository, &relative_path).await?;
+                if !repository.serves_projection() {
+                    discard_overlay_entry(&repository, &relative_path).await?;
+                }
                 let mut chosen = node;
                 chosen.flags = NodeFlags::from_bits_truncate(node.flags)
                     .bitand(NodeFlags::File | NodeFlags::Link)

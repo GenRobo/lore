@@ -1419,7 +1419,7 @@ async fn stage_conflict_node(
 pub struct MergedText {
     pub path: RelativePath,
     /// The merged file. Regions the two sides changed differently carry both, marked.
-    pub content: String,
+    pub content: bytes::Bytes,
     /// Whether it has such regions.
     pub conflict: bool,
     /// Whether the file is executable on the target side, whose file the merge of a working
@@ -1550,7 +1550,7 @@ async fn merge_text(
     let (Ok(content) | Err(content)) = merged;
     Ok(Some(MergedText {
         path: path.clone(),
-        content,
+        content: content.into(),
         conflict,
         executable: mine.mode & NodeFileMode::Executable == NodeFileMode::Executable,
     }))
@@ -1631,6 +1631,29 @@ pub async fn stage_conflicts(
     stage_conflict_parents(&repository, &state_stage, &conflicts).await?;
     for ((change_from, change_to), text) in conflicts.iter().zip(&merged) {
         let node = conflict_node(change_from, change_to).await?;
+        // A projected workspace keeps showing the committed revision, except for the
+        // local text result. Record that result as the scan baseline: editing the merged
+        // file is a real change; merely scanning the bytes we wrote is not.
+        #[cfg(all(windows, feature = "vfs"))]
+        let node = if repository.serves_projection()
+            && let Some(text) = text
+        {
+            let (address, fragment) = crate::immutable::write(
+                repository.clone(),
+                node.address.context,
+                text.content.clone(),
+                Default::default(),
+            )
+            .await
+            .forward::<SyncError>("Failed to store the merged text")?;
+            Node {
+                address,
+                size: fragment.size_content,
+                ..node
+            }
+        } else {
+            node
+        };
         let combined = text.as_ref().is_some_and(|text| !text.conflict);
         stage_conflict_node(
             &repository,

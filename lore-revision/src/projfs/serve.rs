@@ -325,7 +325,7 @@ fn open_for_writing(path: &Path) -> bool {
 }
 
 /// What `ProjFS` holds on disk at `path`; `None` when nothing is there.
-fn on_disk_state(path: &Path) -> Result<Option<FileState>, String> {
+pub(crate) fn on_disk_state(path: &Path) -> Result<Option<FileState>, String> {
     let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut state = 0;
     // Safety: Win32 API call with a valid, null-terminated path
@@ -1037,7 +1037,7 @@ impl Provider {
 
     /// End the move under way, if there is one. A failure is kept: the mount answers no
     /// other process and runs no command until it is mounted again.
-    fn end_move(&self, result: Result<(), String>) -> Result<(), String> {
+    pub(crate) fn end_move(&self, result: Result<(), String>) -> Result<(), String> {
         let mut transition = self.shared.transition.lock();
         match &result {
             Ok(()) => {

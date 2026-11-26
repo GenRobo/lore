@@ -4941,6 +4941,19 @@ async fn diff_filesystem_subtree_impl(
         }
         util::fs::PathListingResult::NotFound => {
             // Path doesn't exist on filesystem - everything in state is deleted
+            if ctx.from.repository.serves_projection()
+                && ctx.from.state.is_merge()
+                && !ctx.current.root_node.is_valid_node_id()
+                && ctx.from.root_node.is_valid_node_id()
+                && ctx
+                    .from
+                    .state
+                    .node(ctx.from.repository.clone(), ctx.from.root_node)
+                    .await?
+                    .is_staged_merge()
+            {
+                return Ok((Vec::new(), FilesystemDiffStats::default()));
+            }
             diff_filesystem_missing(
                 ctx.from,
                 ctx.filesystem_path,
@@ -5013,6 +5026,33 @@ async fn compare_single_file_against_state(
 
     // At this point, both are files - check for modifications
     if state_is_file && filesystem_is_file {
+        #[cfg(all(windows, feature = "vfs"))]
+        let from_node = if repository.serves_projection() && from_node.is_staged_merge() {
+            // A live ProjFS merge pins the projection to current until the commit. A
+            // placeholder, whether read or still cold, is not an edit to the staged node.
+            // Renamed placeholders are tracked as edits and require a real comparison.
+            let absolute = file_path.to_absolute_path(repository.require_path()?);
+            if !from_node.is_dirty()
+                && matches!(
+                    crate::projfs::serve::on_disk_state(&absolute).map_err(StateError::internal)?,
+                    Some(crate::projfs::serve::FileState::Placeholder)
+                )
+            {
+                return Ok(SingleFileCompareResult::Unmodified);
+            }
+            // A line merge is physically written, so compare to its staged content.
+            // Otherwise a full file may just be an old, locally committed copy of current.
+            if from_node.is_staged_merge_conflict()
+                && !from_node.is_staged_merge_mine()
+                && !from_node.is_staged_merge_theirs()
+            {
+                from_node
+            } else {
+                current_node.unwrap_or(from_node)
+            }
+        } else {
+            from_node
+        };
         // Force hash check if the from state doesn't match current state
         // (timestamp tracking only tells us if file matches what was last written,
         // which is the current state)
@@ -6042,6 +6082,18 @@ async fn diff_filesystem_directory_walk(
         else {
             continue;
         };
+        // Incoming-only entries have not appeared in the pinned projection. Do not turn
+        // them into dirty deletes (or discard the staged add as an undone local add).
+        if ctx.from.repository.serves_projection()
+            && ctx.from.state.is_merge()
+            && current_node_list
+                .children
+                .binary_search_by(|child| child.name.cmp(&from_named_node.name))
+                .is_err()
+            && from_node.node.is_staged_merge()
+        {
+            continue;
+        }
 
         // The backing overlay carries no deletion information for directories any
         // more than for files: an unmaterialized subtree is projected content, not

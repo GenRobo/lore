@@ -481,6 +481,21 @@ pub async fn commit_impl(
         )
         .await?;
 
+        #[cfg(all(windows, feature = "vfs"))]
+        if repository.serves_projection() && !merge_parent_other.is_zero() {
+            let target = State::deserialize(repository.clone(), signature)
+                .await
+                .forward::<CommitError>("Loading the merged revision")?;
+            crate::revision::sync_projected::reconcile(
+                repository.clone(),
+                state_current.clone(),
+                target,
+                &sync::SyncOptions::default(),
+                crate::revision::sync_projected::Operation::Publish,
+            )
+            .await
+            .forward::<CommitError>("Cannot publish the merge through the mount")?;
+        }
         finalize_commit(
             repository.clone(),
             &state_current,
@@ -1814,7 +1829,8 @@ async fn commit_execute(
     let mut commit_failure = None;
 
     // Whether a merged file may have no file in the working tree, see `commit_file`.
-    let sparse_overlay = crate::revision::sync_lazy::is_sparse_overlay(&repository);
+    let sparse_overlay =
+        !repository.serves_projection() && crate::revision::sync_lazy::is_overlay(&repository);
 
     while let Some(file_to_commit) = file_rx.recv().await {
         lore_spawn!(tasks, {
@@ -1912,6 +1928,21 @@ async fn commit_file(
             tokio::fs::symlink_metadata(absolute_path.as_path()).await,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound
         );
+    // The provider still shows the current revision. Incoming-only paths and explicit
+    // side choices are committed from the staged node, never from that old projection.
+    // A line merge or hand resolution is an actual local file.
+    #[cfg(all(windows, feature = "vfs"))]
+    let projected = projected
+        || (repository.serves_projection()
+            && node.is_staged_merge()
+            && (!node.is_staged_merge_conflict()
+                || node.is_staged_merge_mine()
+                || node.is_staged_merge_theirs()
+                || matches!(
+                    crate::projfs::serve::on_disk_state(&absolute_path)
+                        .map_err(CommitError::internal)?,
+                    None | Some(crate::projfs::serve::FileState::Placeholder)
+                )));
 
     if node.is_staged_merge_conflict() {
         // Check if it's resolved on the node level before going to disk
