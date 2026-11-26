@@ -167,7 +167,10 @@ impl Workspace {
             // The CLI keeps its logs under the user's local application data: the test's own.
             .env("HOME", base.join("home"))
             .env("USERPROFILE", base.join("home"))
-            .env("LOCALAPPDATA", base.join("home").join("AppData").join("Local"))
+            .env(
+                "LOCALAPPDATA",
+                base.join("home").join("AppData").join("Local"),
+            )
             .env("APPDATA", base.join("home").join("AppData").join("Roaming"))
             .env("LORE_GLOBAL_PATH", base.join("global"))
             .env("LORE_AUTH_PATH", base.join("auth"))
@@ -659,7 +662,8 @@ fn a_move_is_refused_while_a_file_it_changes_is_open() {
     workspace.ok(&["sync", &two]);
     workspace.ok(&["sync", &one]);
     let mut content = String::new();
-    kept.read_to_string(&mut content).expect("read the open file");
+    kept.read_to_string(&mut content)
+        .expect("read the open file");
     assert_eq!(content, "the same in both\n");
 
     for (path, share, content) in [
@@ -694,7 +698,10 @@ fn a_move_is_refused_while_a_file_it_changes_is_open() {
         // The reader goes on reading the revision it opened, and so does everyone else.
         let mut rest = String::new();
         open.read_to_string(&mut rest).expect("read the open file");
-        assert_eq!(format!("{}{rest}", String::from_utf8_lossy(&first)), content);
+        assert_eq!(
+            format!("{}{rest}", String::from_utf8_lossy(&first)),
+            content
+        );
         assert_eq!(workspace.read("changed.bin"), "changed at one\n");
         assert_eq!(workspace.read("removed.bin"), "removed in two\n");
     }
@@ -831,7 +838,10 @@ fn a_mount_replaces_what_another_revision_left_on_disk_or_refuses_to_start() {
     assert_eq!(workspace.read_afresh("stale.bin"), "stale at two\n");
     assert_eq!(workspace.read("same.bin"), "the same in both\n");
     // What was written here is no placeholder: it is still there, and still a change.
-    assert_eq!(workspace.read("local.bin"), "written here, never committed\n");
+    assert_eq!(
+        workspace.read("local.bin"),
+        "written here, never committed\n"
+    );
     assert_eq!(fs::read_to_string(&record).expect("record").trim(), two);
     let scan = workspace.scan();
     assert!(scan.contains("A local.bin"), "{scan}");
@@ -903,7 +913,11 @@ fn readers_racing_a_move_see_one_revision_each() {
             settled.store(number, Ordering::SeqCst);
             assert_eq!(
                 workspace.read_afresh("raced.bin").len(),
-                if number == 1 { one_content.len() } else { two_content.len() }
+                if number == 1 {
+                    one_content.len()
+                } else {
+                    two_content.len()
+                }
             );
         } else {
             // A reader held the file at that moment: refused, and nothing moved.
@@ -1068,7 +1082,10 @@ fn a_commit_never_records_part_of_a_write() {
             while !stop.load(Ordering::Relaxed) {
                 generation += 1;
                 // Truncated, then written in pieces: a reader in between sees a torn file.
-                let Ok(mut file) = fs::OpenOptions::new().write(true).truncate(true).open(&path)
+                let Ok(mut file) = fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&path)
                 else {
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
@@ -1162,10 +1179,8 @@ impl DualTree {
             eprintln!("skipping: git is not available");
             return None;
         }
-        let mut workspace = Workspace::seeded(&[
-            ("assets/a.bin", "a at one\n"),
-            ("assets/note.txt", "one\n"),
-        ])?;
+        let mut workspace =
+            Workspace::seeded(&[("assets/a.bin", "a at one\n"), ("assets/note.txt", "one\n")])?;
         workspace.mount();
         let one = workspace.revision();
         workspace.write("assets/a.bin", "a at two\n");
@@ -1292,7 +1307,14 @@ fn a_projected_workspace_applies_the_ignore_allowlist() {
                 status.contains("assets/note.txt"),
                 "mounted {mounted}, {command:?}:\n{status}"
             );
-            for ignored in ["README.md", "src", "app.py", ".loreignore", "scratch", ".git"] {
+            for ignored in [
+                "README.md",
+                "src",
+                "app.py",
+                ".loreignore",
+                "scratch",
+                ".git",
+            ] {
                 assert!(
                     !status.contains(ignored),
                     "mounted {mounted}, {command:?} lists {ignored}:\n{status}"
@@ -1307,7 +1329,14 @@ fn a_projected_workspace_applies_the_ignore_allowlist() {
     workspace.ok(&["stage", "."]);
     let status = workspace.ok(&["status"]);
     assert!(status.contains("assets/note.txt"), "{status}");
-    for ignored in ["README.md", "src", "app.py", ".loreignore", "scratch", ".git"] {
+    for ignored in [
+        "README.md",
+        "src",
+        "app.py",
+        ".loreignore",
+        "scratch",
+        ".git",
+    ] {
         assert!(
             !status.contains(ignored),
             "stage . took {ignored}:\n{status}"
@@ -1509,12 +1538,25 @@ fn a_workspace_mounted_in_place_is_a_partial_tree_while_nothing_serves_it() {
         assert_eq!(workspace.revision(), two);
         // The edit is seen; nothing that was never read is taken for deleted.
         let scan = workspace.scan();
-        assert!(scan.contains("M assets/a.bin"), "mounted {mounted}:\n{scan}");
-        for other in ["D ", "never.bin", "cold.bin", "app.py", ".git", ".loreignore"] {
+        assert!(
+            scan.contains("M assets/a.bin"),
+            "mounted {mounted}:\n{scan}"
+        );
+        for other in [
+            "D ",
+            "never.bin",
+            "cold.bin",
+            "app.py",
+            ".git",
+            ".loreignore",
+        ] {
             assert!(!scan.contains(other), "mounted {mounted}, {other}:\n{scan}");
         }
         let refusal = workspace.refused(&["stage", "src/app.py"]);
-        assert!(refusal.contains(GIT_TRACKED), "mounted {mounted}: {refusal}");
+        assert!(
+            refusal.contains(GIT_TRACKED),
+            "mounted {mounted}: {refusal}"
+        );
     }
 
     // With nothing serving it, no sync is made: it would write into a tree the provider

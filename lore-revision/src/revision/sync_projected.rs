@@ -211,7 +211,10 @@ pub(crate) async fn transition(
         (globals.force(), globals.dry_run())
     };
     let serving = served::serving();
-    let Some(provider) = serving.as_deref().and_then(|provider| provider.projection()) else {
+    let Some(provider) = serving
+        .as_deref()
+        .and_then(|provider| provider.projection())
+    else {
         return Err(NotSupported {
             operation: "moving a served workspace to another revision without the provider \
                         that serves it"
@@ -549,7 +552,9 @@ pub(crate) async fn transition(
         remove_directory(&repository, provider, &state_target, directory).await?;
     }
     for directory in project {
-        provider.project_into(directory.as_str()).map_err(internal)?;
+        provider
+            .project_into(directory.as_str())
+            .map_err(internal)?;
     }
 
     Ok(plan.tracking)
@@ -682,9 +687,13 @@ async fn reset(
         if lookup(repository, state_target, directory.as_str())
             .await?
             .is_some_and(|new| new.kind() == Kind::Directory)
-            && !pruned.iter().any(|pruned| pruned.as_str() == directory.as_str())
+            && !pruned
+                .iter()
+                .any(|pruned| pruned.as_str() == directory.as_str())
         {
-            provider.project_into(directory.as_str()).map_err(internal)?;
+            provider
+                .project_into(directory.as_str())
+                .map_err(internal)?;
         }
     }
     Ok(LazyTracking::untouched())

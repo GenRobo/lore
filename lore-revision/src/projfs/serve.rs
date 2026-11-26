@@ -1178,9 +1178,8 @@ impl Provider {
 
     /// Have a directory that was created here show what the projection holds at its path.
     pub(crate) fn project_into(&self, relative: &str) -> Result<(), String> {
-        let wide = |path: &Path| -> Vec<u16> {
-            path.as_os_str().encode_wide().chain(Some(0)).collect()
-        };
+        let wide =
+            |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain(Some(0)).collect() };
         let version = ProjectedFileSystem::PRJ_PLACEHOLDER_VERSION_INFO::default();
         // Safety: Win32 API call; the paths are null-terminated and the pointers valid
         let result = unsafe {
@@ -1638,8 +1637,7 @@ unsafe extern "system" fn notification(
         }
     };
     let path = read_path(unsafe { (*cbdata).FilePathName });
-    let tracked =
-        |path: &str| !path.is_empty() && !is_internal_path(path) && !is_git_path(path);
+    let tracked = |path: &str| !path.is_empty() && !is_internal_path(path) && !is_git_path(path);
 
     // Every handle another process holds, from before it is given the handle until it has
     // closed it. The root itself is never replaced.
@@ -1662,7 +1660,14 @@ unsafe extern "system" fn notification(
         ProjectedFileSystem::PRJ_NOTIFICATION_FILE_RENAMED => {
             if tracked(&path) {
                 let destination = read_path(destination_file_name);
-                shared.renamed(&path, if tracked(&destination) { &destination } else { "" });
+                shared.renamed(
+                    &path,
+                    if tracked(&destination) {
+                        &destination
+                    } else {
+                        ""
+                    },
+                );
             }
         }
         _ => {}

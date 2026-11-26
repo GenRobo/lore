@@ -1065,9 +1065,13 @@ pub struct MountArgs {
 pub async fn mount(globals: LoreGlobalArgs, args: MountArgs, callback: LoreEventCallback) -> i32 {
     #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
     repository::served::register(crate::remote::mounted::start);
-    repository_call_write(globals, callback, args, mount, |repository, _token, args| {
-        mount_impl(repository, args)
-    })
+    repository_call_write(
+        globals,
+        callback,
+        args,
+        mount,
+        |repository, _token, args| mount_impl(repository, args),
+    )
     .await
 }
 

@@ -1115,10 +1115,15 @@ pub fn exclude_writers() {
 
 fn open_for_read(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::File::options();
-    options.create(false).truncate(false).read(true).write(false);
+    options
+        .create(false)
+        .truncate(false)
+        .read(true)
+        .write(false);
     #[cfg(target_family = "windows")]
     if EXCLUDE_WRITERS.load(std::sync::atomic::Ordering::Relaxed) {
         use std::os::windows::fs::OpenOptionsExt;
+
         use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
         use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
         options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);

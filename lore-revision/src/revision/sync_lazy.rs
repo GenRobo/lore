@@ -217,7 +217,10 @@ impl LazyTracking {
     }
 
     /// Write the surviving tracking against the revision the workspace still stands at.
-    pub(super) async fn rewrite(&self, repository: Arc<RepositoryContext>) -> Result<(), SyncError> {
+    pub(super) async fn rewrite(
+        &self,
+        repository: Arc<RepositoryContext>,
+    ) -> Result<(), SyncError> {
         Self {
             tracked: true,
             edits: self.edits.clone(),
@@ -766,10 +769,7 @@ pub(super) struct Plan<'a> {
     pub(super) lapsed: bool,
     /// Tracked deletions that no longer stand. An overlay has nothing to undo for them; a
     /// `ProjFS` mountpoint holds a mark for each that would go on hiding the path.
-    #[cfg_attr(
-        not(all(target_family = "windows", feature = "vfs")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(all(target_family = "windows", feature = "vfs")), allow(dead_code))]
     pub(super) dropped_deletes: Vec<RelativePath>,
     /// Paths where a local change and the incoming revision collide, with the reason.
     pub(super) conflicts: Vec<String>,
