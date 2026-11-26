@@ -1117,7 +1117,7 @@ pub async fn stage_conflicts(
     conflicts: Arc<Vec<(NodeChange, NodeChange)>>,
     stats: Arc<SyncRealizeStats>,
     merge_type: MergeType,
-) -> Result<(), SyncError> {
+) -> Result<Vec<crate::fs::realize::MergedText>, SyncError> {
     crate::fs::realize::stage_conflicts(repository, state_stage, conflicts, stats, merge_type).await
 }
 

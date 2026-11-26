@@ -2041,7 +2041,7 @@ pub async fn apply_diff(
     lore_debug!("Realized non-conflict changes");
 
     let conflicts = Arc::new(diff.conflicts);
-    if lazy {
+    let merged_texts = if lazy {
         sync::stage_conflicts(
             repository.clone(),
             state_staged.clone(),
@@ -2050,7 +2050,7 @@ pub async fn apply_diff(
             merge_type,
         )
         .await
-        .forward::<MergeError>("Cannot merge")?;
+        .forward::<MergeError>("Cannot merge")?
     } else {
         sync::realize_conflicts(
             repository.clone(),
@@ -2065,7 +2065,8 @@ pub async fn apply_diff(
         )
         .await
         .forward::<MergeError>("realizing conflict changes")?;
-    }
+        Vec::new()
+    };
     lore_debug!("Realized conflict changes");
 
     event::LoreEvent::RevisionSyncProgress(LoreRevisionSyncProgressEventData::new(&stats)).send();
@@ -2191,6 +2192,7 @@ pub async fn apply_diff(
         .await
         .forward::<MergeError>("serializing staged state")?;
 
+    let mut merged_files = None;
     if lazy {
         // The overlay is reconciled with the merged tree before the merge is recorded: a
         // local change it collides with, or an open file it would change, fails it here
@@ -2202,15 +2204,30 @@ pub async fn apply_diff(
             .iter()
             .map(|(_, change_to)| change_to.path.clone())
             .collect();
-        let tracking = sync_lazy::merge(&repository, token, &state_to, &state_merged, &contested)
-            .await
-            .forward::<MergeError>("Cannot merge")?;
+        let rewritten: Vec<RelativePath> =
+            merged_texts.iter().map(|text| text.path.clone()).collect();
+        let tracking = sync_lazy::merge(
+            &repository,
+            token,
+            &state_to,
+            &state_merged,
+            &contested,
+            &rewritten,
+        )
+        .await
+        .forward::<MergeError>("Cannot merge")?;
         if !dry_run {
+            // The files merged line by line go into the overlay before the merge is
+            // recorded, and out of it again if it then is not: a recorded merge without
+            // them would commit this side's version of each.
+            let written = sync_lazy::write_merged(&repository, token, &merged_texts)
+                .await
+                .forward::<MergeError>("Cannot merge")?;
             // The tracking that survives, under the parents this merge is committed with:
             // a tracked change whose overlay file the merge superseded must not be read as
             // a deletion when the tracking is applied again.
             let carried = tracking.paths();
-            if carried.is_empty() {
+            let stored = if carried.is_empty() {
                 crate::merge_carry::delete(repository.clone()).await
             } else {
                 crate::merge_carry::store(
@@ -2220,15 +2237,22 @@ pub async fn apply_diff(
                     &carried,
                 )
                 .await
+            };
+            if stored.is_err() {
+                written.withdraw().await;
+                stored.forward::<MergeError>("storing merge dirty-tracking carry")?;
+            } else {
+                merged_files = Some(written);
             }
-            .forward::<MergeError>("storing merge dirty-tracking carry")?;
         }
     }
 
-    if !dry_run {
-        crate::instance::store_staged_anchor(&repository, signature)
-            .await
-            .forward::<MergeError>("storing staged anchor")?;
+    if !dry_run && let Err(err) = crate::instance::store_staged_anchor(&repository, signature).await
+    {
+        if let Some(written) = merged_files {
+            written.withdraw().await;
+        }
+        return Err(err).forward::<MergeError>("storing staged anchor");
     }
 
     Ok(ApplyDiffResults {

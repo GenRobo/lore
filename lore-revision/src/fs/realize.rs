@@ -1414,21 +1414,168 @@ async fn stage_conflict_node(
     Ok(())
 }
 
-/// Stage the paths both sides of a merge changed, as [`realize_conflicts`] does, without
-/// reading or writing a file: for a working tree that holds only part of the workspace.
+/// A file both sides of a merge changed, merged line by line from its three versions in the
+/// store: what [`realize_file_merge`] leaves in a working tree at the path.
+pub struct MergedText {
+    pub path: RelativePath,
+    /// The merged file. Regions the two sides changed differently carry both, marked.
+    pub content: String,
+    /// Whether it has such regions.
+    pub conflict: bool,
+    /// Whether the file is executable on the target side, whose file the merge of a working
+    /// tree writes over.
+    pub executable: bool,
+}
+
+/// Text merges that read their versions from the store at the same time.
+const MAX_TEXT_MERGES: usize = 16;
+
+/// The node one side of a change holds, where that is a file.
+async fn file_node(side: &NodeChangeState) -> Result<Option<Node>, SyncError> {
+    if !side.node.is_valid_node_id() {
+        return Ok(None);
+    }
+    let node = side
+        .get_node()
+        .await
+        .forward::<SyncError>("Failed to resolve node in merge revisions")?;
+    Ok(node.is_file().then_some(node))
+}
+
+/// The first `length` bytes of the file `node` of `side`, from the store, fetched where it
+/// does not hold them. A read that fails, or returns another length, fails the merge: what
+/// is merged from it would be committed.
+async fn stored_bytes(
+    side: &NodeChangeState,
+    node: &Node,
+    length: u64,
+    path: &RelativePath,
+    version: &str,
+) -> Result<bytes::Bytes, SyncError> {
+    if length == 0 {
+        return Ok(bytes::Bytes::new());
+    }
+    let unreadable = || {
+        format!(
+            "Cannot merge {path} line by line: its content in {version} could not be read. \
+             Nothing was changed"
+        )
+    };
+    let content = crate::immutable::read(
+        side.repository.clone(),
+        node.address,
+        Some(0..length as usize),
+        crate::immutable::read_options_from_repository(&side.repository)
+            .with_decompress()
+            .with_remote()
+            .with_verify(),
+    )
+    .await
+    .forward_with::<SyncError, _>(unreadable)?;
+    if content.len() as u64 != length {
+        return Err(SyncError::internal(format!(
+            "{} ({} of {length} bytes)",
+            unreadable(),
+            content.len()
+        )));
+    }
+    Ok(content)
+}
+
+/// Merge a file both sides changed at one path line by line, as [`realize_file_merge`] does
+/// in a working tree, from the three versions in the store instead of from files. `None`
+/// where that merge takes the file for a conflict between two whole files: one side has no
+/// file there, or the target side's does not start as text.
 ///
-/// Every such path is staged in conflict, as the target side has it. Nothing is combined: a
-/// text file both sides edited is not merged line by line, since that takes the content of
-/// both, and no sidecar files are written. Refused, before anything is staged, where the two
-/// sides conflict over different paths (one side moved the file, or made it a directory):
-/// settling those takes a working tree that holds both.
+/// The versions are the ones the working-tree merge reads: the target side's file is the one
+/// it finds in the working tree, whose first [`crate::infer::DIFFABLE_PREFIX`] bytes decide
+/// whether the file is text, and the base is empty where the base revision has no file. Only
+/// those first bytes are read of a file that is not text; the three versions of one that is
+/// are read whole.
+async fn merge_text(
+    change_from: &NodeChange,
+    change_to: &NodeChange,
+) -> Result<Option<MergedText>, SyncError> {
+    let Some(theirs) = file_node(&change_from.to).await? else {
+        return Ok(None);
+    };
+    let Some(mine) = file_node(&change_to.to).await? else {
+        return Ok(None);
+    };
+    let path = &change_to.path;
+    let head = stored_bytes(
+        &change_to.to,
+        &mine,
+        mine.size.min(crate::infer::DIFFABLE_PREFIX),
+        path,
+        "the current revision",
+    )
+    .await?;
+    if !crate::infer::infer_is_diffable_by_slice(&head) {
+        return Ok(None);
+    }
+    let base = if change_from.from.node.is_valid_node_id() {
+        let Some(base) = file_node(&change_from.from).await? else {
+            return Ok(None);
+        };
+        stored_bytes(
+            &change_from.from,
+            &base,
+            base.size,
+            path,
+            "the revision the two sides share",
+        )
+        .await?
+    } else {
+        bytes::Bytes::new()
+    };
+    let mine_content = stored_bytes(
+        &change_to.to,
+        &mine,
+        mine.size,
+        path,
+        "the current revision",
+    )
+    .await?;
+    let theirs_content = stored_bytes(
+        &change_from.to,
+        &theirs,
+        theirs.size,
+        path,
+        "the incoming revision",
+    )
+    .await?;
+    let merged = crate::merge::merge3_text_buffers(&base, &mine_content, &theirs_content);
+    let conflict = merged.is_err();
+    let (Ok(content) | Err(content)) = merged;
+    Ok(Some(MergedText {
+        path: path.clone(),
+        content,
+        conflict,
+        executable: mine.mode & NodeFileMode::Executable == NodeFileMode::Executable,
+    }))
+}
+
+/// Stage the paths both sides of a merge changed, as [`realize_conflicts`] does, without
+/// writing a file: for a working tree that holds only part of the workspace.
+///
+/// A file both sides changed as text is merged line by line from its three versions in the
+/// store, by the function that merges it in a working tree. Where the result has no region
+/// in conflict the path is staged as merged; where it has, in conflict. Every other path is
+/// staged in conflict as the target side has it, and nothing is read for it but the start of
+/// that side's file. Returns the merged files, which the caller writes to the working tree
+/// once nothing can refuse the merge any more; no sidecar files are written.
+///
+/// Refused, before anything is staged, where the two sides conflict over different paths
+/// (one side moved the file, or made it a directory): settling those takes a working tree
+/// that holds both.
 pub async fn stage_conflicts(
     repository: Arc<RepositoryContext>,
     state_stage: Arc<State>,
     conflicts: Arc<Vec<(NodeChange, NodeChange)>>,
     stats: Arc<SyncRealizeStats>,
     merge_type: MergeType,
-) -> Result<(), SyncError> {
+) -> Result<Vec<MergedText>, SyncError> {
     if let Some((change_from, change_to)) = conflicts
         .iter()
         .find(|(change_from, change_to)| change_from.path != change_to.path)
@@ -1445,20 +1592,62 @@ pub async fn stage_conflicts(
         .into());
     }
 
+    let mut merged: Vec<Option<MergedText>> = Vec::new();
+    merged.resize_with(conflicts.len(), || None);
+    let mut tasks = JoinSet::new();
+    let mut failure = None;
+    let mut collect =
+        |result: Result<Result<(usize, Option<MergedText>), SyncError>, _>| match result
+            .internal("Text merge task failed")
+            .map_err(SyncError::from)
+            .flatten()
+        {
+            Ok((index, text)) => merged[index] = text,
+            Err(err) => failure = failure.take().or(Some(err)),
+        };
+    for index in 0..conflicts.len() {
+        lore_spawn!(tasks, {
+            let conflicts = conflicts.clone();
+            async move {
+                let (change_from, change_to) = &conflicts[index];
+                merge_text(change_from, change_to)
+                    .await
+                    .map(|text| (index, text))
+            }
+        });
+        while tasks.len() >= MAX_TEXT_MERGES
+            && let Some(result) = tasks.join_next().await
+        {
+            collect(result);
+        }
+    }
+    while let Some(result) = tasks.join_next().await {
+        collect(result);
+    }
+    if let Some(err) = failure {
+        return Err(err);
+    }
+
     stage_conflict_parents(&repository, &state_stage, &conflicts).await?;
-    for (change_from, change_to) in conflicts.iter() {
+    for ((change_from, change_to), text) in conflicts.iter().zip(&merged) {
         let node = conflict_node(change_from, change_to).await?;
+        let combined = text.as_ref().is_some_and(|text| !text.conflict);
         stage_conflict_node(
             &repository,
             &state_stage,
             change_to,
             node,
-            true,
-            false,
+            !combined,
+            combined,
             merge_type,
         )
         .await?;
-        stats.complete.file_conflict.fetch_add(1, Ordering::Relaxed);
+        let count = if combined {
+            &stats.complete.file_automerge
+        } else {
+            &stats.complete.file_conflict
+        };
+        count.fetch_add(1, Ordering::Relaxed);
         event::LoreEvent::RevisionSyncFile(LoreRevisionSyncFileEventData::new(
             change_to, node.size, true, /* is file */
         ))
@@ -1467,7 +1656,7 @@ pub async fn stage_conflicts(
 
     event::LoreEvent::RevisionSyncProgress(LoreRevisionSyncProgressEventData::new(&stats)).send();
 
-    Ok(())
+    Ok(merged.into_iter().flatten().collect())
 }
 
 #[allow(clippy::too_many_arguments)]

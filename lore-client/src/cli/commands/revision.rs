@@ -1504,7 +1504,9 @@ pub fn handle_sync_event(event: &LoreEvent, progress_bar: &ProgressBar, debug: b
                     "The merge with the remote branch is staged, not committed. For each file \
                      in conflict, `lore branch merge resolve mine <path>` takes the remote \
                      revision's and `lore branch merge resolve theirs <path>` the local \
-                     one's; then `lore commit`."
+                     one's. A text file in conflict holds both versions of each region the \
+                     two changed, between conflict markers: edit it, then `lore branch merge \
+                     resolve <path>` keeps it as it stands. Then `lore commit`."
                 );
             }
         }

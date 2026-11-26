@@ -55,6 +55,21 @@ pub fn merge3_text(
     }
 }
 
+/// Merge the three versions of a file as a working tree merges them: each is read as UTF-8,
+/// with a byte sequence that is none replaced, and the regions in conflict carry the default
+/// markers. Every text merge of a file goes through here, whether its versions were read
+/// from files or from the store, so that the same versions give the same bytes everywhere.
+pub fn merge3_text_buffers(base: &[u8], mine: &[u8], theirs: &[u8]) -> Result<String, String> {
+    merge3_text(
+        &String::from_utf8_lossy(base),
+        &String::from_utf8_lossy(mine),
+        &String::from_utf8_lossy(theirs),
+        None,
+        None,
+        None,
+    )
+}
+
 /// Whether a text merge should persist its output to disk.
 ///
 /// `DryRun` computes the merge and reports conflicts without writing. `Write`
@@ -85,11 +100,7 @@ pub async fn merge3_text_by_pathbuf(
     let mine_buffer = mine_buffer.map_err(std::io::Error::other)??;
     let theirs_buffer = theirs_buffer.map_err(std::io::Error::other)??;
 
-    let base_string = String::from_utf8_lossy(&base_buffer).into_owned();
-    let mine_string = String::from_utf8_lossy(&mine_buffer).into_owned();
-    let theirs_string = String::from_utf8_lossy(&theirs_buffer).into_owned();
-
-    let merge_result = merge3_text(&base_string, &mine_string, &theirs_string, None, None, None);
+    let merge_result = merge3_text_buffers(&base_buffer, &mine_buffer, &theirs_buffer);
     let merge_conflicts = merge_result.is_err();
 
     if let MergeTextMode::Write(_token) = mode {
@@ -128,11 +139,7 @@ pub async fn merge3_text_by_path(
     let mine_buffer = mine_buffer.map_err(std::io::Error::other)??;
     let theirs_buffer = theirs_buffer.map_err(std::io::Error::other)??;
 
-    let base_string = String::from_utf8_lossy(&base_buffer).into_owned();
-    let mine_string = String::from_utf8_lossy(&mine_buffer).into_owned();
-    let theirs_string = String::from_utf8_lossy(&theirs_buffer).into_owned();
-
-    let merge_result = merge3_text(&base_string, &mine_string, &theirs_string, None, None, None);
+    let merge_result = merge3_text_buffers(&base_buffer, &mine_buffer, &theirs_buffer);
     let merge_conflicts = merge_result.is_err();
 
     if let MergeTextMode::Write(_token) = mode {

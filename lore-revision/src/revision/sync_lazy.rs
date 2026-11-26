@@ -41,17 +41,21 @@
 //!
 //! A merge is such a transition too, to a tree that is in no revision yet: the staged state
 //! the merge builds, which holds the incoming side's nodes wherever only that side changed a
-//! path. No content is fetched for it. [`merge`] reconciles the overlay with that tree before
-//! the merge is recorded, and [`unmerge`] with the current revision when a merge is aborted.
-//! While a merge is staged the mount projects the staged tree instead of the current
-//! revision. A path both sides changed stays as this side has it until it is resolved, so
-//! what backs it must be this side's content: a local change there fails the merge, as does
-//! one at a path the incoming side changed.
+//! path. No content is fetched for those. [`merge`] reconciles the overlay with that tree
+//! before the merge is recorded, and [`unmerge`] with the current revision when a merge is
+//! aborted. While a merge is staged the mount projects the staged tree instead of the current
+//! revision. A path both sides changed keeps this side's node, and what the overlay holds
+//! there must be this side's content: a local change there fails the merge, as does one at a
+//! path the incoming side changed. Where the two sides of such a path were merged line by
+//! line (see [`crate::fs::realize::stage_conflicts`]), the result is the one thing a merge
+//! writes: [`write_merged`] puts it in the overlay, with its regions in conflict marked if it
+//! has any, and an abort takes it out again.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use lore_error_set::prelude::*;
@@ -60,10 +64,12 @@ use crate::errors::*;
 use crate::file::dirty;
 use crate::file::dirty::ExplicitDirty;
 use crate::filter::FilterMode;
+use crate::fs::realize::MergedText;
 use crate::immutable;
 use crate::layer;
 use crate::lore::Hash;
 use crate::lore::execution_context;
+use crate::lore_error;
 use crate::lore_info;
 use crate::node::Node;
 use crate::node::ROOT_NODE;
@@ -619,12 +625,17 @@ pub(super) enum Precedence {
 }
 
 /// What a lazy workspace is reconciled for, which decides how a refusal is worded.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Purpose {
+#[derive(Clone, Copy)]
+enum Purpose<'a> {
     /// A move to another revision (`sync`, `branch switch`).
     Move,
     /// A merge is being staged.
-    Merge,
+    Merge {
+        /// The paths both sides changed. The merged tree holds this side's node there.
+        contested: &'a [RelativePath],
+        /// Those of them the merge writes a file for: the two sides merged line by line.
+        rewritten: &'a [RelativePath],
+    },
     /// A staged merge is being aborted.
     Unmerge,
 }
@@ -637,7 +648,7 @@ async fn refuse_open_files(
     state_current: &Arc<State>,
     state_target: &Arc<State>,
     discarded: &HashSet<&str>,
-    purpose: Purpose,
+    purpose: Purpose<'_>,
 ) -> Result<(), SyncError> {
     if !repository.serves_sparse_overlay() {
         return Ok(());
@@ -659,7 +670,7 @@ async fn refuse_open_files(
     }
     Err(match purpose {
         Purpose::Move => open_files_error(blocking),
-        Purpose::Merge => open_files_refusal(blocking, "with the merge"),
+        Purpose::Merge { .. } => open_files_refusal(blocking, "with the merge"),
         Purpose::Unmerge => open_files_refusal(blocking, "when the merge is aborted"),
     })
 }
@@ -753,7 +764,6 @@ pub(crate) async fn transition(
         &state_target,
         options,
         Precedence::of(force, options),
-        &[],
         Purpose::Move,
     )
     .await
@@ -764,8 +774,10 @@ pub(crate) async fn transition(
 /// `state_merged` is that tree: the current revision's, with the incoming side's node at every
 /// path only that side changed. `contested` are the paths both sides changed. They hold this
 /// side's node until they are resolved, so the transition leaves them alone; what the overlay
-/// holds there has to be this side's content, since the mount serves it as such and a commit
-/// of the merge records it.
+/// holds there has to be this side's content, since the merge was made from it, the mount
+/// serves it as such and a commit of the merge records it. `rewritten` are the contested
+/// paths whose two sides were merged line by line: the caller writes the result there once
+/// this has returned (see [`write_merged`]), so what the mount serves at them changes.
 ///
 /// Fails, before anything is changed, on a local change the merge collides with, and under a
 /// live mount on an open file the merge would change. Returns the dirty tracking that
@@ -777,6 +789,7 @@ pub(crate) async fn merge(
     state_current: &Arc<State>,
     state_merged: &Arc<State>,
     contested: &[RelativePath],
+    rewritten: &[RelativePath],
 ) -> Result<LazyTracking, SyncError> {
     reconcile(
         repository,
@@ -784,20 +797,108 @@ pub(crate) async fn merge(
         state_merged,
         &SyncOptions::default(),
         Precedence::Neither,
-        contested,
-        Purpose::Merge,
+        Purpose::Merge {
+            contested,
+            rewritten,
+        },
     )
     .await
+}
+
+/// The files a merge wrote into the overlay of a lazy workspace, for as long as the merge
+/// that wrote them may still fail to be recorded.
+#[must_use = "the files stay in the overlay as local changes unless the merge is recorded"]
+pub(crate) struct MergedFiles(Vec<PathBuf>);
+
+impl MergedFiles {
+    /// Take the files out of the overlay again: the merge was not recorded. Each of them
+    /// replaced this side's own copy of the file or nothing at all, so the path reads as
+    /// the current revision has it once the file is gone.
+    pub(crate) async fn withdraw(self) {
+        for absolute in self.0 {
+            if let Err(err) = remove_file(&absolute).await {
+                lore_error!(
+                    "A merge that failed left {} in the overlay, where it reads as a local \
+                     change: {err}",
+                    absolute.display()
+                );
+            }
+        }
+    }
+}
+
+/// Write the files a merge made line by line into the overlay of a lazy workspace, where
+/// the mount serves them and a commit of the merge records them by their content. Called
+/// once [`merge`] has found nothing that refuses the merge, and before the merge is recorded:
+/// a staged merge whose file is missing would be committed as this side's version of it.
+///
+/// Each file is complete and on disk before it takes its name. When one cannot be written,
+/// the ones written before it are taken out again.
+pub(crate) async fn write_merged(
+    repository: &RepositoryContext,
+    _token: &RepositoryWriteToken,
+    merged: &[MergedText],
+) -> Result<MergedFiles, SyncError> {
+    let root = repository.require_path()?;
+    let mut written = MergedFiles(Vec::with_capacity(merged.len()));
+    for text in merged {
+        let absolute = text.path.to_absolute_path(root);
+        if let Err(err) = write_file(&absolute, text.content.as_bytes(), text.executable).await {
+            written.withdraw().await;
+            return Err(SyncError::internal_with_context(
+                err,
+                &format!("Failed to write the merged {} to the overlay", text.path),
+            ));
+        }
+        written.0.push(absolute);
+    }
+    if !merged.is_empty() {
+        lore_info!(
+            "Lazy workspace: files both sides changed, merged line by line and written to the \
+             overlay: {}, of which with regions left in conflict: {}",
+            merged.len(),
+            merged.iter().filter(|text| text.conflict).count()
+        );
+    }
+    Ok(written)
+}
+
+/// Write `content` to a file beside `absolute`, flush it, and give it that name.
+#[allow(clippy::disallowed_methods)] // The overlay is the mount's scratch layer; see `write_merged`.
+async fn write_file(absolute: &Path, content: &[u8], executable: bool) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let parent = absolute.parent().ok_or(ErrorKind::InvalidInput)?;
+    tokio::fs::create_dir_all(parent).await?;
+    let mut temporary = absolute.as_os_str().to_owned();
+    temporary.push(repository::TEMP_FILE_EXTENSION);
+    let temporary = PathBuf::from(temporary);
+    let result = async {
+        let mut file = tokio::fs::File::create(&temporary).await?;
+        file.write_all(content).await?;
+        if executable {
+            util::fs::metadata_set_executable(&temporary, &file.metadata().await?, true).await;
+        }
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(&temporary, absolute).await?;
+        util::fs::sync_dir(parent)
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&temporary).await;
+    }
+    result
 }
 
 /// Take a lazy workspace from the tree of a staged merge, `state_merged`, back to the
 /// current revision, and drop the staged state.
 ///
-/// The overlay entries that came of the merge go: a file written over a merged path would
-/// otherwise stand as a local change of the revision the workspace returns to. Changes made
-/// through the mount at paths the merge left alone stay, and are tracked again against the
-/// current revision. Under a live mount an open file the abort would change fails it before
-/// anything is changed.
+/// The overlay entries that came of the merge go: a file the merge wrote, or one written
+/// over a merged path, would otherwise stand as a local change of the revision the workspace
+/// returns to. Changes made through the mount at paths the merge left alone stay, and are
+/// tracked again against the current revision. Under a live mount an open file the abort
+/// would change fails it before anything is changed.
 pub(crate) async fn unmerge(
     repository: &Arc<RepositoryContext>,
     state_merged: &Arc<State>,
@@ -809,11 +910,46 @@ pub(crate) async fn unmerge(
         state_current,
         &SyncOptions::default(),
         Precedence::Incoming,
-        &[],
         Purpose::Unmerge,
     )
     .await
     .map(|_tracking| ())
+}
+
+/// The overlay files a staged merge leaves behind at the paths it settled between the two
+/// sides without changing the node there: the result of a line-by-line merge, with or
+/// without regions in conflict, and a file written to resolve a conflict by hand. The staged
+/// tree and the current revision hold the same file at such a path, so the plan of the abort
+/// sees nothing to undo; the overlay holds another one, which the abort takes away. This
+/// side's own copy of the file is none of them, and stays.
+async fn left_by_merge<'a>(
+    repository: &Arc<RepositoryContext>,
+    root: &Path,
+    overlay: &'a Overlay,
+    state_merged: &Arc<State>,
+    state_current: &Arc<State>,
+) -> Result<Vec<&'a RelativePath>, SyncError> {
+    let mut left = Vec::new();
+    for file in &overlay.files {
+        let path = file.path.as_str();
+        let Some(merged) = lookup(repository, state_merged, path).await? else {
+            continue;
+        };
+        if !merged.node.is_staged_merge() {
+            continue;
+        }
+        let Some(mine) = lookup(repository, state_current, path).await? else {
+            continue;
+        };
+        if unchanged(Some(&merged), Some(&mine))
+            && !mine
+                .held_by(&file.path.to_absolute_path(root), &file.metadata)
+                .await?
+        {
+            left.push(&file.path);
+        }
+    }
+    Ok(left)
 }
 
 async fn reconcile(
@@ -822,8 +958,7 @@ async fn reconcile(
     state_target: &Arc<State>,
     options: &SyncOptions,
     precedence: Precedence,
-    contested: &[RelativePath],
-    purpose: Purpose,
+    purpose: Purpose<'_>,
 ) -> Result<LazyTracking, SyncError> {
     let dry_run = execution_context().globals().dry_run();
 
@@ -833,7 +968,22 @@ async fn reconcile(
         .await
         .forward::<SyncError>("Failed to load the staged anchor")?;
 
-    let discarded: HashSet<&str> = if options.reset {
+    let (contested, rewritten): (&[RelativePath], &[RelativePath]) = match purpose {
+        Purpose::Merge {
+            contested,
+            rewritten,
+        } => (contested, rewritten),
+        Purpose::Move | Purpose::Unmerge => (&[], &[]),
+    };
+    let left = match purpose {
+        Purpose::Unmerge => {
+            left_by_merge(repository, &root, &overlay, state_current, state_target).await?
+        }
+        Purpose::Move | Purpose::Merge { .. } => Vec::new(),
+    };
+
+    // The overlay files whose content goes or is replaced where the two trees do not differ.
+    let mut discarded: HashSet<&str> = if options.reset {
         overlay
             .files
             .iter()
@@ -842,6 +992,12 @@ async fn reconcile(
     } else {
         HashSet::new()
     };
+    discarded.extend(
+        rewritten
+            .iter()
+            .chain(left.iter().copied())
+            .map(RelativePath::as_str),
+    );
     refuse_open_files(repository, state_current, state_target, &discarded, purpose).await?;
 
     if options.reset {
@@ -887,12 +1043,21 @@ async fn reconcile(
     if !plan.conflicts.is_empty() {
         return Err(match purpose {
             Purpose::Move | Purpose::Unmerge => conflict_error(&plan.conflicts),
-            Purpose::Merge => conflict_refusal(
+            Purpose::Merge { .. } => conflict_refusal(
                 &plan.conflicts,
                 "the merge",
                 "Commit the local changes or discard them, then merge again",
             ),
         });
+    }
+    if !left.is_empty() {
+        // What the plan kept because the trees agree at the path goes with the merge, and
+        // is no local change of the revision the workspace returns to.
+        let gone: HashSet<&str> = left.iter().map(|path| path.as_lowercase_str()).collect();
+        plan.tracking
+            .edits
+            .retain(|path| !gone.contains(path.as_lowercase_str()));
+        plan.remove.extend(left);
     }
 
     match purpose {
@@ -904,7 +1069,7 @@ async fn reconcile(
             state_target.revision_number(),
             plan.tracking.kept()
         ),
-        Purpose::Merge => lore_info!(
+        Purpose::Merge { .. } => lore_info!(
             "Lazy workspace: nothing is materialized. Overlay files superseded by the merge: \
              {} of {}; tracked local changes kept: {}",
             plan.remove.len(),
@@ -928,9 +1093,7 @@ async fn reconcile(
     // be cut short before the anchors move. The survivors are written against the revision the
     // workspace still stands at, and once more by the caller against the one it moves to. An
     // aborted merge has no later step: the staged state goes here, with the merge in it.
-    if purpose == Purpose::Unmerge {
-        plan.tracking.rewrite(repository.clone()).await?;
-    } else if plan.lapsed {
+    if plan.lapsed || matches!(purpose, Purpose::Unmerge) {
         plan.tracking.rewrite(repository.clone()).await?;
     }
     for path in plan.remove {

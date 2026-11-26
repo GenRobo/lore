@@ -179,14 +179,16 @@ pub async fn infer_is_conflicted_by_path(path: &Path) -> Result<bool, std::io::E
     Ok(false)
 }
 
+/// How much of a file, from its start, decides whether it is diffable.
+pub const DIFFABLE_PREFIX: u64 = 4 * 1024;
+
 /// Checks if a file contains diffable data.
 ///
 /// # Arguments
 ///
 /// * `path` - An absolute path to the file to check.
 pub async fn infer_is_diffable_by_path(path: &Path) -> io::Result<bool> {
-    // Inspect the first 4 KiB of the file at most.
-    let buffer = infer_into_buffer(path, 4 * 1024).await?;
+    let buffer = infer_into_buffer(path, DIFFABLE_PREFIX).await?;
     Ok(infer_is_diffable_by_slice(buffer.as_slice()))
 }
 
