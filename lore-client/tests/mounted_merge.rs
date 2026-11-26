@@ -29,7 +29,6 @@ use std::process::Child;
 use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
-use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::time::Duration;
@@ -38,6 +37,9 @@ use std::time::Instant;
 const LORE: &str = env!("CARGO_BIN_EXE_lore");
 const CLEAN: &str = "No tracked changes";
 const MEBIBYTE: u64 = 1024 * 1024;
+/// How long a `lore mount` process may take to exit once its mountpoint is unmounted. It
+/// takes a moment; the bound is for a machine busy with every other test.
+const ENDS_WITHIN: Duration = Duration::from_secs(30);
 
 fn fuse_available() -> bool {
     let available = Path::new("/dev/fuse").exists()
@@ -149,41 +151,12 @@ enum Mode {
     Live,
 }
 
-/// How many scenarios run at once. Each has a server, a mount and the CLI processes it
-/// starts, a few hundred threads between them: every test of this file at once is more than
-/// the commands are given time for.
-const SIDE_BY_SIDE: usize = 4;
-
-static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
-
-/// One of the [`SIDE_BY_SIDE`] places; held by a scenario for as long as it runs.
-struct Place;
-
-impl Place {
-    fn take() -> Self {
-        let (running, freed) = &RUNNING;
-        let mut running = running.lock().unwrap_or_else(PoisonError::into_inner);
-        while *running >= SIDE_BY_SIDE {
-            running = freed.wait(running).unwrap_or_else(PoisonError::into_inner);
-        }
-        *running += 1;
-        Self
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        let (running, freed) = &RUNNING;
-        *running.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
-        freed.notify_one();
-    }
-}
-
 /// Held while a server picks its ports and until it listens on them, so that two servers of
 /// this process never pick the same ones.
 static PORTS: Mutex<()> = Mutex::new(());
 
-/// A `loreserver` with its stores in a directory of its own, without authentication.
+/// A `loreserver` with its stores in a directory of its own, without authentication: it
+/// listens on the loopback interface only.
 struct Server {
     process: Child,
     address: String,
@@ -210,9 +183,11 @@ impl Server {
             fs::write(
                 config.join("local.toml"),
                 format!(
-                    "[server.quic]\nport = {port}\n[server.quic.certificate]\ncert_file = \
-                     \"{cert}\"\npkey_file = \"{key}\"\n[server.grpc]\nport = \
-                     {port}\n[server.http]\nport = {http}\n[immutable_store.local]\npath = \
+                    "[server.quic]\nhost = \"127.0.0.1\"\nport = \
+                     {port}\n[server.quic.certificate]\ncert_file = \"{cert}\"\npkey_file = \
+                     \"{key}\"\n[server.grpc]\nhost = \"127.0.0.1\"\nport = \
+                     {port}\n[server.http]\nhost = \"127.0.0.1\"\nport = \
+                     {http}\n[immutable_store.local]\npath = \
                      \"{store}\"\n[mutable_store.local]\npath = \
                      \"{store}\"\n[topology]\nprovider = \"none\"\n",
                     cert = test_data.join("test_cert.pem").display(),
@@ -305,7 +280,11 @@ impl Lazy {
             .arg(&lazy.repository)
             .output()
             .expect("run lore clone");
-        assert!(clone.status.success(), "lore clone --bare:\n{}", text(&clone));
+        assert!(
+            clone.status.success(),
+            "lore clone --bare:\n{}",
+            text(&clone)
+        );
         lazy
     }
 
@@ -343,9 +322,9 @@ impl Lazy {
     }
 
     fn unmount(&mut self) {
-        let Some(mut provider) = self.provider.take() else {
+        if self.provider.is_none() {
             return;
-        };
+        }
         // A child forked by another test holds this test's descriptors from its fork to its
         // exec, and the kernel calls the mount busy for that moment.
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -365,11 +344,28 @@ impl Lazy {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        let status = provider.wait().expect("provider exit");
+        let mut provider = self.provider.take().expect("mounted");
+        let log = self.repository.with_extension("provider.log");
+        let deadline = Instant::now() + ENDS_WITHIN;
+        let status = loop {
+            if let Some(status) = provider.try_wait().expect("provider status") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                // Left for `drop` to stop.
+                self.provider = Some(provider);
+                panic!(
+                    "lore mount is still running {ENDS_WITHIN:?} after its mountpoint was \
+                     unmounted:\n{}",
+                    fs::read_to_string(log).unwrap_or_default()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert!(
             status.success(),
             "lore mount exited with {status}:\n{}",
-            fs::read_to_string(self.repository.with_extension("provider.log")).unwrap_or_default()
+            fs::read_to_string(log).unwrap_or_default()
         );
     }
 
@@ -434,13 +430,12 @@ struct Lab {
     // Dropped in this order: the mount goes before the server it reads from, and both
     // before the directory they live in.
     lazy: Lazy,
-    server: Server,
+    _server: Server,
     url: String,
     author: PathBuf,
     verified: usize,
     base: PathBuf,
     _dir: tempfile::TempDir,
-    _place: Place,
 }
 
 impl Lab {
@@ -449,7 +444,6 @@ impl Lab {
         if !fuse_available() {
             return None;
         }
-        let place = Place::take();
         let dir = tempfile::tempdir().expect("tempdir");
         let base = fs::canonicalize(dir.path()).expect("canonical tempdir");
         let author = base.join("author");
@@ -459,10 +453,7 @@ impl Lab {
         let server = Server::start(&base);
         let url = format!("{}/merge", server.address);
         let run = |args: &[&str]| {
-            let output = lore(&base, &author)
-                .args(args)
-                .output()
-                .expect("run lore");
+            let output = lore(&base, &author).args(args).output().expect("run lore");
             assert!(
                 output.status.success(),
                 "lore {args:?} failed:\n{}",
@@ -499,13 +490,12 @@ impl Lab {
         Some(Self {
             mode,
             lazy,
-            server,
+            _server: server,
             url,
             author,
             verified: 0,
             base,
             _dir: dir,
-            _place: place,
         })
     }
 
@@ -870,7 +860,10 @@ fn conflicting_sync(mode: Mode) -> Option<(Lab, [Vec<u8>; 2], [String; 2])> {
     // conflict and how each side is named.
     let sync = lab.ok(&["sync"]);
     assert!(sync.contains("Files in conflict:\nshared.bin\n"), "{sync}");
-    assert!(sync.contains("resolve mine <path>` takes the remote"), "{sync}");
+    assert!(
+        sync.contains("resolve mine <path>` takes the remote"),
+        "{sync}"
+    );
     assert_eq!(lab.conflicts(), ["shared.bin"]);
     assert_eq!(lab.revision(), local, "a merge in conflict records nothing");
     // Until it is resolved the file in conflict reads as the workspace had it, whole; what
@@ -878,7 +871,10 @@ fn conflicting_sync(mode: Mode) -> Option<(Lab, [Vec<u8>; 2], [String; 2])> {
     assert_eq!(lab.read("shared.bin").as_deref(), Some(&ours[..]));
     assert_eq!(lab.read("alongside.bin").as_deref(), Some(&alongside[..]));
     let commit = lab.refused(&["commit", "too early"]);
-    assert!(commit.contains("shared.bin is still in conflict"), "{commit}");
+    assert!(
+        commit.contains("shared.bin is still in conflict"),
+        "{commit}"
+    );
     assert_eq!(lab.revision(), local);
     Some((lab, [ours, theirs], [local, remote]))
 }
@@ -945,7 +941,10 @@ fn conflicting_branches(mode: Mode) -> Option<(Lab, [Vec<u8>; 3], [String; 2])> 
     )?;
     let (ours, theirs, added) = (bytes(22, 300_000), bytes(23, 300_000), bytes(24, 9000));
     let (main, feature) = lab.branch_out(
-        &[("asset.bin", Some(&theirs)), ("feature/only.bin", Some(&added))],
+        &[
+            ("asset.bin", Some(&theirs)),
+            ("feature/only.bin", Some(&added)),
+        ],
         &[("asset.bin", Some(&ours))],
     );
     assert_eq!(lab.read("feature/only.bin"), None);
@@ -968,7 +967,10 @@ fn conflicting_branches(mode: Mode) -> Option<(Lab, [Vec<u8>; 3], [String; 2])> 
     assert_eq!(lab.read("asset.bin").as_deref(), Some(&ours[..]));
     assert_eq!(lab.read("feature/only.bin").as_deref(), Some(&added[..]));
     let commit = lab.refused(&["commit", "too early"]);
-    assert!(commit.contains("asset.bin is still in conflict"), "{commit}");
+    assert!(
+        commit.contains("asset.bin is still in conflict"),
+        "{commit}"
+    );
     Some((lab, [ours, theirs, added], [main, feature]))
 }
 
@@ -1331,7 +1333,8 @@ fn a_conflict_is_not_resolved_under_an_open_file() {
     let open = fs::File::open(lab.lazy.view.join("asset.bin")).expect("open");
     let refusal = lab.refused(&["branch", "merge", "resolve", "theirs", "asset.bin"]);
     assert!(
-        refusal.contains("Files open through the mount would change") && refusal.contains("asset.bin"),
+        refusal.contains("Files open through the mount would change")
+            && refusal.contains("asset.bin"),
         "{refusal}"
     );
     assert!(refusal.contains("Nothing was changed"), "{refusal}");
@@ -1376,7 +1379,10 @@ fn a_read_only_mount_refuses_to_merge() {
         .expect("spawn lore mount");
     let deadline = Instant::now() + Duration::from_secs(30);
     while !is_mounted(&lab.lazy.view) {
-        assert!(Instant::now() < deadline, "the read-only mount did not come up");
+        assert!(
+            Instant::now() < deadline,
+            "the read-only mount did not come up"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     lab.lazy.provider = Some(provider);
@@ -1390,6 +1396,9 @@ fn a_read_only_mount_refuses_to_merge() {
         &["sync"],
     ] {
         let refusal = lab.refused(command);
-        assert!(refusal.contains("mounted read-only"), "{command:?}: {refusal}");
+        assert!(
+            refusal.contains("mounted read-only"),
+            "{command:?}: {refusal}"
+        );
     }
 }

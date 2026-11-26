@@ -1798,3 +1798,70 @@ fn a_workspace_mounted_in_place_is_a_partial_tree_while_nothing_serves_it() {
     assert!(status.trim().is_empty(), "git sees changes:\n{status}");
     workspace.unmount();
 }
+
+// A merge puts the workspace on a tree that is in no revision yet, and the ProjFS provider
+// serves revisions only. So `branch merge` is refused through the mount, saying what to do
+// instead. (A `sync` of a branch that has diverged from its remote merges too and is
+// refused at the same place; it takes a server to set up, and these tests start none.)
+// Where nothing serves the mountpoint the merge is refused as every move of a partial
+// tree is. Either way the workspace is as it was: its revision, its branch, its staged
+// state, its files, and what ProjFS holds of them on disk.
+#[test]
+fn a_merge_is_refused_on_a_projected_workspace_and_changes_nothing() {
+    let Some(mut workspace) = Workspace::seeded_in_place(&[
+        ("a.bin", "a at the seed\n"),
+        ("b.bin", "b at the seed\n"),
+        ("cold.bin", "never read\n"),
+    ]) else {
+        return;
+    };
+    workspace.mount();
+    let seed = workspace.revision();
+    assert_eq!(workspace.state("cold.bin"), PLACEHOLDER);
+
+    // Two branches with a change each to one file; `feature` also changes a file that
+    // `main` leaves alone and adds one.
+    workspace.ok(&["branch", "create", "feature"]);
+    workspace.write("a.bin", "a on feature\n");
+    workspace.write("b.bin", "b on feature\n");
+    workspace.write("only.bin", "only on feature\n");
+    let feature = workspace.commit("on feature");
+    workspace.ok(&["branch", "switch", "main"]);
+    assert_eq!(workspace.revision(), seed);
+    workspace.write("a.bin", "a on main\n");
+    let main = workspace.commit("on main");
+    assert!(main != feature && main != seed);
+
+    let unchanged = |workspace: &Workspace| {
+        assert_eq!(workspace.revision(), main);
+        assert_eq!(workspace.branch(), "main");
+        let status = workspace.ok(&["status"]);
+        assert!(!status.contains("Pending merge"), "{status}");
+        assert!(workspace.scan().contains(CLEAN));
+        assert_eq!(workspace.read("a.bin"), "a on main\n");
+        assert_eq!(workspace.read_afresh("b.bin"), "b at the seed\n");
+        assert!(!workspace.view.join("only.bin").exists());
+        assert_eq!(workspace.state("cold.bin"), PLACEHOLDER);
+    };
+    let refusal = workspace.refused(&["branch", "merge", "feature"]);
+    assert!(
+        refusal.contains("a merge through a ProjFS mount")
+            && refusal.contains("merge in a full checkout of the branch"),
+        "{refusal}"
+    );
+    unchanged(&workspace);
+
+    // With nothing serving it the mountpoint is a partial tree, and no move is made in it.
+    workspace.unmount();
+    let refusal = workspace.refused(&["branch", "merge", "feature"]);
+    assert!(
+        refusal.contains("not currently mounted") && refusal.contains("lore mount"),
+        "{refusal}"
+    );
+    assert_eq!(workspace.revision(), main);
+
+    // Mounted again, it is where it was.
+    workspace.mount();
+    unchanged(&workspace);
+    workspace.unmount();
+}
