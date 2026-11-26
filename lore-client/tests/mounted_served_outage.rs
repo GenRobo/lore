@@ -678,13 +678,15 @@ impl Lab {
 
     /// What the workspace holds and reports, asked without the server.
     fn workspace(&self) -> Workspace {
-        let branches = self
+        // One task for each branch reports it when it has read it: the listing has no order.
+        let mut branches: Vec<String> = self
             .ok(&["--offline", "--json", "branch", "list"])
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|event| event["tagName"] == "branchListEntry")
             .map(|event| format!("{} {}", event["data"]["name"], event["data"]["latest"]))
             .collect();
+        branches.sort();
         Workspace {
             history: self.history(),
             staged: self.ok(&["--offline", "status"]),
