@@ -431,13 +431,27 @@ mod tests {
             &fixture.metadata,
             &fixture.mountpoint,
             &fixture.elsewhere,
-            &fixture.working.join("sub"),
+            &fixture.owned("sub"),
         ] {
             std::fs::create_dir_all(directory).expect("create directory");
         }
-        std::fs::write(fixture.working.join("edit.bin"), b"edit").expect("write");
-        std::fs::write(fixture.working.join("sub/new.bin"), b"new").expect("write");
+        std::fs::write(fixture.owned("edit.bin"), b"edit").expect("write");
+        std::fs::write(fixture.owned("sub/new.bin"), b"new").expect("write");
         fixture
+    }
+
+    impl Fixture {
+        /// A path in the owner's working tree, spelled as a bound request spells it. The
+        /// directories themselves are handed to the owner as the operating system reports
+        /// them, which on Windows is the verbatim form (`\\?\C:\...`) no command takes.
+        fn owned(&self, relative: &str) -> PathBuf {
+            let root = normalized(&self.working).expect("working tree path");
+            if relative.is_empty() {
+                root
+            } else {
+                normalized(&root.join(relative)).expect("workspace path")
+            }
+        }
     }
 
     fn request(fixture: &Fixture, cwd: &Path, command: LoreCommand) -> io::Result<LoreCommand> {
@@ -453,8 +467,8 @@ mod tests {
         let request: Request = serde_json::from_slice(&frame)?;
         let prepared = request.prepare(&fixture.metadata, &fixture.working, &fixture.mountpoint)?;
         assert_eq!(
-            prepared.globals.working_directory(),
-            fixture.working.to_str(),
+            prepared.globals.working_directory().map(PathBuf::from),
+            Some(fixture.owned("")),
             "the command must resolve against the owner's working tree"
         );
         Ok(prepared.command)
@@ -530,8 +544,8 @@ mod tests {
         assert_eq!(
             bound(request(&fixture, &sub, stage(&["new.bin", "../edit.bin"]))),
             [
-                fixture.working.join("sub/new.bin"),
-                fixture.working.join("edit.bin")
+                fixture.owned("sub/new.bin"),
+                fixture.owned("edit.bin")
             ]
         );
         let absolute = fixture.mountpoint.join("edit.bin");
@@ -541,12 +555,12 @@ mod tests {
                 &fixture.elsewhere,
                 status(&[absolute.to_str().expect("utf-8")])
             )),
-            [fixture.working.join("edit.bin")]
+            [fixture.owned("edit.bin")]
         );
         // A file nobody wrote is not in the overlay; it is still a workspace path.
         assert_eq!(
             bound(request(&fixture, &fixture.mountpoint, stage(&["cold.bin"]))),
-            [fixture.working.join("cold.bin")]
+            [fixture.owned("cold.bin")]
         );
     }
 
@@ -559,7 +573,7 @@ mod tests {
                 &fixture.metadata,
                 stage(&["sub/new.bin", "."])
             )),
-            [fixture.working.join("sub/new.bin"), PathBuf::from(".")]
+            [fixture.owned("sub/new.bin"), PathBuf::from(".")]
         );
     }
 
@@ -574,8 +588,8 @@ mod tests {
                 stage(&["edit.bin", "sub/gone.bin"])
             )),
             [
-                fixture.working.join("edit.bin"),
-                fixture.working.join("sub/gone.bin")
+                fixture.owned("edit.bin"),
+                fixture.owned("sub/gone.bin")
             ]
         );
         // Status has no such convenience: its path must lie in the workspace.
@@ -638,7 +652,7 @@ mod tests {
         let outside = fixture.elsewhere.join("secret");
         std::fs::write(&outside, b"secret").expect("write");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&fixture.elsewhere, fixture.working.join("link"))
+        std::os::unix::fs::symlink(&fixture.elsewhere, fixture.owned("link"))
             .expect("symlink");
 
         for (cwd, path) in [
