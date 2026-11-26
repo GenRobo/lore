@@ -26,6 +26,7 @@ use std::io::Write;
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -98,6 +99,61 @@ mod unmounted;
 const ROOT_INODE: u64 = 1;
 // A repository command can change a projected entry without a FUSE namespace operation.
 const TTL: Duration = Duration::ZERO;
+
+/// How long one kernel request (a lookup, an attribute request, a directory listing, a read)
+/// waits for content or metadata that this machine does not hold, before it fails with an I/O
+/// error and the cause in the mount's log. The time is that of the whole request, whatever it
+/// waits for: a connection that was lost, the server's answer, a login to be exchanged. What
+/// the overlay or the local store holds is answered without the server and is not affected.
+///
+/// A request that fails this way does not end the mount: the next one that needs the server
+/// tries to reach it again. Override with [`READ_TIMEOUT_ENV`].
+pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Environment variable that overrides [`READ_TIMEOUT`] for the mount a process serves, in
+/// whole seconds (at least one).
+pub const READ_TIMEOUT_ENV: &str = "LORE_MOUNT_READ_TIMEOUT_SECS";
+
+/// How much earlier than a request's time is up the transport ends its own waits, so that
+/// the request fails with what the transport found and not merely as unanswered: this much,
+/// or a fifth of the time when that is less.
+const TRANSPORT_HEADROOM: Duration = Duration::from_secs(2);
+
+/// For how long a read that failed stands for the reads of the same file that follow it:
+/// this long, or as long as the failed read itself waited when that is less. One read by a
+/// program is often two requests from the kernel, the second for the page that a failed
+/// readahead was to bring: it is not made to wait for the server again. A read that failed
+/// without waiting is asked again in full.
+const FAILED_READ_STANDS: Duration = Duration::from_secs(1);
+
+fn read_timeout() -> Duration {
+    std::env::var(READ_TIMEOUT_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|seconds| *seconds > 0)
+        .map_or(READ_TIMEOUT, Duration::from_secs)
+}
+
+/// Why a kernel request for projected content or metadata was not served.
+enum Unserved<E> {
+    /// The projection could not be read.
+    Failed(E),
+    /// The request's time was up first: see [`READ_TIMEOUT`].
+    Unanswered(Duration),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for Unserved<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unserved::Failed(err) => err.fmt(f),
+            Unserved::Unanswered(bound) => write!(
+                f,
+                "the server did not answer within {} s ({READ_TIMEOUT_ENV})",
+                bound.as_secs()
+            ),
+        }
+    }
+}
 
 /// Bidirectional map between kernel inode numbers and repository-relative paths.
 ///
@@ -192,6 +248,11 @@ pub struct LoreFuse {
     callback_writer: Mutex<()>,
     /// How long a mutation waits for a repository command to finish before it fails.
     command_wait: Duration,
+    /// How long one kernel request waits for the server: see [`READ_TIMEOUT`].
+    read_timeout: Duration,
+    /// Until when the last failed read of a file stands for the reads that follow it, by
+    /// inode: see [`FAILED_READ_STANDS`].
+    read_failures: Mutex<HashMap<u64, Instant>>,
     /// Kernel mount options applied when the mount is established.
     mount_options: VfsMountOptions,
 }
@@ -274,6 +335,9 @@ impl LoreFuse {
         backing_dir: Option<PathBuf>,
         execution: Arc<ExecutionContext>,
     ) -> Self {
+        // The mount outlives an outage: its repository connects again rather than answer
+        // every later request with the connection it lost.
+        repository.set_remote_recovery(true);
         let repository = match &backing_dir {
             Some(root) => Arc::new(repository.for_served_working_root(root.clone(), true)),
             None => repository,
@@ -315,6 +379,8 @@ impl LoreFuse {
             execution,
             callback_writer: Mutex::new(()),
             command_wait: FSLock::acquire_timeout(),
+            read_timeout: read_timeout(),
+            read_failures: Mutex::new(HashMap::new()),
             mount_options: VfsMountOptions::default(),
         }
     }
@@ -443,6 +509,87 @@ impl LoreFuse {
         runtime().block_on(LORE_CONTEXT.scope(self.execution.clone(), fut))
     }
 
+    /// Log an error from a kernel callback where the mount's log is: a callback runs
+    /// outside the execution context that the log is routed through.
+    fn log_error(&self, message: std::fmt::Arguments<'_>) {
+        LORE_CONTEXT.sync_scope(self.execution.clone(), || lore_error!("{message}"));
+    }
+
+    /// Whether a read of this file failed, after waiting, so recently that this one is not
+    /// made to wait for the same answer (see [`FAILED_READ_STANDS`]).
+    fn read_failed_just_now(&self, inode: u64) -> bool {
+        let mut failures = self.read_failures.lock();
+        match failures.get(&inode) {
+            Some(until) if Instant::now() < *until => true,
+            Some(_) => {
+                failures.remove(&inode);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Note that a read of this file failed after it `waited`.
+    fn read_failed(&self, inode: u64, waited: Duration) {
+        let now = Instant::now();
+        let mut failures = self.read_failures.lock();
+        failures.retain(|_, until| now < *until);
+        failures.insert(inode, now + waited.min(FAILED_READ_STANDS));
+    }
+
+    /// Run `work` for one kernel request that may need the server: a lookup, an attribute
+    /// request, a directory listing, a read. It fails as unanswered once the request has
+    /// waited [`READ_TIMEOUT`], whatever it waits for.
+    ///
+    /// The transport is told of the deadline, a little short of that (see
+    /// `lore_transport::deadline`), and ends its own waits there: for a lost connection to
+    /// come back, or for an answer. The request then fails with what the transport found.
+    /// Work that is still not done when the time is up is not dropped, which could leave a
+    /// command half written on a stream that other requests share: it is left to finish in
+    /// the background, and its result is discarded.
+    ///
+    /// Work that needs nothing from the server is not affected: it runs on the calling
+    /// thread and returns as soon as it is done.
+    fn hydrate<T, E>(
+        &self,
+        work: impl Future<Output = Result<T, E>> + Send + 'static,
+    ) -> Result<T, Unserved<E>>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        let bound = self.read_timeout;
+        let deadline = Instant::now() + bound - (bound / 5).min(TRANSPORT_HEADROOM);
+        let mut work: Pin<Box<dyn Future<Output = Result<T, E>> + Send>> =
+            Box::pin(LORE_CONTEXT.scope(
+                self.execution.clone(),
+                lore_transport::deadline::scope(deadline, work),
+            ));
+        let answer =
+            runtime().block_on(async { tokio::time::timeout(bound, work.as_mut()).await });
+        match answer {
+            Ok(answer) => answer.map_err(Unserved::Failed),
+            Err(_) => {
+                drop(lore_spawn!(work));
+                Err(Unserved::Unanswered(bound))
+            }
+        }
+    }
+
+    /// Find `relative` in the projection, as one kernel request (see [`Self::hydrate`]).
+    fn resolve(&self, relative: &str) -> Result<Option<ResolvedNode>, Unserved<StateError>> {
+        let layers = self.current_layers();
+        let relative = relative.to_string();
+        self.hydrate(async move { core::try_resolve(&layers, &relative).await })
+    }
+
+    /// List `relative` in the projection, as one kernel request (see [`Self::hydrate`]).
+    fn enumerate(&self, relative: &str) -> Result<Vec<core::DirEntry>, Unserved<StateError>> {
+        let layers = self.current_layers();
+        let relative = relative.to_string();
+        self.hydrate(async move { core::try_enumerate(&layers, &relative).await })
+    }
+
     /// Absolute path of a repository-relative path on the backing directory, if configured.
     fn backing_path(&self, relative: &str) -> Option<PathBuf> {
         self.backing_dir.as_ref().map(|base| base.join(relative))
@@ -470,7 +617,10 @@ impl LoreFuse {
         if self.is_whiteout(relative) {
             return Ok(None);
         }
-        let resolved = self.block_on(core::try_resolve(&self.current_layers(), relative))?;
+        let resolved = self.resolve(relative).map_err(|err| match err {
+            Unserved::Failed(err) => err,
+            unanswered @ Unserved::Unanswered(_) => StateError::internal(unanswered.to_string()),
+        })?;
         Ok(resolved.map(|resolved| self.projected_attr(inode, resolved.kind(), resolved.size())))
     }
 
@@ -481,7 +631,9 @@ impl LoreFuse {
             Ok(Some(attr)) => reply.attr(&TTL, &attr),
             Ok(None) => reply.error(Errno::ENOENT),
             Err(err) => {
-                lore_error!("vfs attributes of {relative} could not be read: {err}");
+                self.log_error(format_args!(
+                    "vfs attributes of {relative} could not be read: {err}"
+                ));
                 reply.error(Errno::EIO);
             }
         }
@@ -506,14 +658,14 @@ impl LoreFuse {
             std::fs::create_dir_all(parent)?;
         }
         match self
-            .block_on(core::try_resolve(&self.current_layers(), relative))
+            .resolve(relative)
             .map_err(|err| std::io::Error::other(err.to_string()))?
         {
             Some(resolved) if resolved.kind() == EntryKind::Directory => {
                 std::fs::create_dir_all(&target)?;
             }
             Some(resolved) => {
-                if let Err(err) = self.copy_projected(&resolved, &target) {
+                if let Err(err) = self.copy_projected(resolved, &target) {
                     if let Err(remove_err) = std::fs::remove_file(&target)
                         && remove_err.kind() != std::io::ErrorKind::NotFound
                     {
@@ -533,14 +685,21 @@ impl LoreFuse {
     }
 
     /// Write the whole content of a projected file to `target`.
-    fn copy_projected(&self, resolved: &ResolvedNode, target: &Path) -> std::io::Result<()> {
+    fn copy_projected(&self, resolved: ResolvedNode, target: &Path) -> std::io::Result<()> {
         let mut file = std::fs::File::create(target)?;
         let size = resolved.size();
+        let resolved = Arc::new(resolved);
         let mut offset = 0u64;
         let mut buffer = vec![0u8; 1024 * 1024];
         while offset < size {
-            let read = self
-                .block_on(core::read_range(resolved, offset, &mut buffer))
+            // Each window is a request of its own: a large file may take as long as it takes.
+            let resolved = resolved.clone();
+            let read;
+            (buffer, read) = self
+                .hydrate(async move {
+                    let read = core::read_range(&resolved, offset, &mut buffer).await?;
+                    Ok::<_, crate::immutable::ImmutableError>((buffer, read))
+                })
                 .map_err(|err| std::io::Error::other(err.to_string()))?;
             if read == 0 {
                 return Err(std::io::Error::new(
@@ -1224,7 +1383,7 @@ impl Filesystem for LoreFuse {
             return;
         }
 
-        match self.block_on(core::try_resolve(&self.current_layers(), &relative)) {
+        match self.resolve(&relative) {
             Ok(Some(resolved)) => {
                 let inode = self.workspace.inodes.lock().intern(&relative);
                 reply.entry(
@@ -1235,7 +1394,7 @@ impl Filesystem for LoreFuse {
             }
             Ok(None) => reply.error(Errno::ENOENT),
             Err(err) => {
-                lore_error!("vfs lookup failed for {relative}: {err}");
+                self.log_error(format_args!("vfs lookup failed for {relative}: {err}"));
                 reply.error(Errno::EIO);
             }
         }
@@ -1320,11 +1479,10 @@ impl Filesystem for LoreFuse {
 
         // Projected entries fill in the rest, minus anything deleted this session. A projection
         // that cannot be read fails the listing: a short one would pass for the whole directory.
-        let projected = match self.block_on(core::try_enumerate(&self.current_layers(), &relative))
-        {
+        let projected = match self.enumerate(&relative) {
             Ok(projected) => projected,
             Err(err) => {
-                lore_error!("vfs readdir failed for {relative}: {err}");
+                self.log_error(format_args!("vfs readdir failed for {relative}: {err}"));
                 reply.error(Errno::EIO);
                 return;
             }
@@ -1393,32 +1551,49 @@ impl Filesystem for LoreFuse {
             return;
         }
 
-        // Projected file: hydrate the requested window through the neutral core.
-        let resolved = match self.block_on(core::try_resolve(&self.current_layers(), &relative)) {
-            Ok(Some(resolved)) => resolved,
-            Ok(None) => {
-                reply.error(Errno::ENOENT);
-                return;
-            }
-            Err(err) => {
-                lore_error!("vfs projected read failed for {relative}: {err}");
-                reply.error(Errno::EIO);
-                return;
-            }
-        };
-        if resolved.kind() == EntryKind::Directory {
-            reply.error(Errno::EISDIR);
+        // A read that waited for the server and failed is not waited for twice: the kernel
+        // asks again at once, for the page that a failed readahead was to bring.
+        if self.read_failed_just_now(ino.0) {
+            reply.error(Errno::EIO);
             return;
         }
 
-        let mut buffer = vec![0u8; size as usize];
-        match self.block_on(read_projected(&resolved, offset, &mut buffer)) {
-            Ok(read) => {
-                buffer.truncate(read);
-                reply.data(&buffer);
+        // Projected file: hydrate the requested window through the neutral core. Finding the
+        // file and reading the window are one request, and share its time.
+        enum Window {
+            Missing,
+            Directory,
+            Content(Vec<u8>),
+        }
+        let started = Instant::now();
+        let layers = self.current_layers();
+        let path = relative.clone();
+        let window = self.hydrate(async move {
+            let Some(resolved) = core::try_resolve(&layers, &path)
+                .await
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Window::Missing);
+            };
+            if resolved.kind() == EntryKind::Directory {
+                return Ok(Window::Directory);
             }
+            let mut buffer = vec![0u8; size as usize];
+            let read = core::read_range(&resolved, offset, &mut buffer)
+                .await
+                .map_err(|err| err.to_string())?;
+            buffer.truncate(read);
+            Ok::<_, String>(Window::Content(buffer))
+        });
+        match window {
+            Ok(Window::Content(buffer)) => reply.data(&buffer),
+            Ok(Window::Missing) => reply.error(Errno::ENOENT),
+            Ok(Window::Directory) => reply.error(Errno::EISDIR),
             Err(err) => {
-                lore_error!("vfs projected read failed for {relative}: {err}");
+                self.read_failed(ino.0, started.elapsed());
+                self.log_error(format_args!(
+                    "vfs projected read failed for {relative}: {err}"
+                ));
                 reply.error(Errno::EIO);
             }
         }
@@ -1445,7 +1620,7 @@ impl Filesystem for LoreFuse {
         };
         // Materialize the file so writes modify it in place.
         if let Err(err) = self.copy_up(&relative) {
-            lore_error!("vfs copy-up failed for {relative}: {err}");
+            self.log_error(format_args!("vfs copy-up failed for {relative}: {err}"));
             reply.error(Errno::EIO);
             return;
         }
@@ -1752,7 +1927,7 @@ impl Filesystem for LoreFuse {
         };
         // A cold projected directory need not have a backing directory. Check its logical
         // children before touching the upper or we could silently remove a nonempty tree.
-        match self.block_on(core::try_enumerate(&self.current_layers(), &relative)) {
+        match self.enumerate(&relative) {
             Ok(entries)
                 if entries
                     .iter()
@@ -1873,15 +2048,6 @@ impl Filesystem for LoreFuse {
         }
         reply.ok();
     }
-}
-
-/// Thin async wrapper so the sync `read` callback has a single future to block on.
-async fn read_projected(
-    resolved: &ResolvedNode,
-    offset: u64,
-    buffer: &mut [u8],
-) -> Result<usize, crate::immutable::ImmutableError> {
-    core::read_range(resolved, offset, buffer).await
 }
 
 /// Serve a virtual workspace at `mountpoint`, blocking until it is unmounted. `backing_dir` is

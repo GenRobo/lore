@@ -73,6 +73,7 @@ use crate::lore::Hash;
 use crate::lore::RepositoryId;
 use crate::lore::execution_context;
 use crate::lore_debug;
+use crate::lore_info;
 use crate::lore_warn;
 use crate::metadata::Metadata;
 use crate::protocol;
@@ -513,6 +514,59 @@ pub enum RemoteStatus {
     Failed(ProtocolError),
 }
 
+/// The remote of a repository, shared with the contexts derived from it.
+pub(crate) struct RemoteCell {
+    state: tokio::sync::RwLock<RemoteState>,
+    /// What the remote was connected to, for a context opened from a repository's
+    /// configuration: kept to connect again.
+    source: parking_lot::Mutex<Option<Arc<RemoteSource>>>,
+    /// See [`RepositoryContext::set_remote_recovery`].
+    recover: AtomicBool,
+}
+
+impl std::ops::Deref for RemoteCell {
+    type Target = tokio::sync::RwLock<RemoteState>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl RemoteCell {
+    /// Whether a connection that is lost or an attempt that failed is replaced by another.
+    fn recovers(&self) -> bool {
+        self.recover.load(Ordering::Relaxed) && self.source.lock().is_some()
+    }
+
+    /// Whether `connection` is lost for good and to be replaced.
+    fn lost(&self, connection: &Connection) -> bool {
+        connection.stale.load(Ordering::Relaxed) && self.recovers()
+    }
+
+    /// Start a connection attempt in place of a lost connection or a failed attempt, unless
+    /// another caller already has: every caller awaits that one attempt. `Err` holds the
+    /// answer when there is nothing to attempt after all.
+    async fn reconnect(&self) -> Result<RemoteFuture, Result<Arc<Connection>, ProtocolError>> {
+        let mut state = self.state.write().await;
+        let settled = match &*state {
+            RemoteState::Pending(fut) => return Ok(fut.clone()),
+            RemoteState::Offline => return Err(Err(ProtocolError::from(NoRemote))),
+            RemoteState::Connected(c) if !c.stale.load(Ordering::Relaxed) => {
+                return Err(Ok(c.clone()));
+            }
+            RemoteState::Connected(c) => Ok(c.clone()),
+            RemoteState::Failed(e) => Err(e.clone()),
+        };
+        let Some(source) = self.source.lock().clone() else {
+            return Err(settled);
+        };
+        lore_info!("Connecting to {} again", source.remote_url);
+        let fut = (source.connect)();
+        *state = RemoteState::Pending(fut.clone());
+        Ok(fut)
+    }
+}
+
 /// How a working tree that was redirected away from the repository directory relates to
 /// the mount it belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -545,7 +599,7 @@ pub struct RepositoryContext {
     file_system: Arc<dyn FilesystemProvider>,
     pub id: RepositoryId,
     pub instance_id: crate::instance::InstanceId,
-    remote: Arc<tokio::sync::RwLock<RemoteState>>,
+    remote: Arc<RemoteCell>,
     pub filter: Arc<Filter>,
     pub format: RepositoryFormat,
     settings: RepositoryRuntimeSettings,
@@ -584,8 +638,12 @@ impl RemoteState {
     }
 }
 
-fn remote_arc(state: RemoteState) -> Arc<tokio::sync::RwLock<RemoteState>> {
-    Arc::new(tokio::sync::RwLock::new(state))
+fn remote_arc(state: RemoteState) -> Arc<RemoteCell> {
+    Arc::new(RemoteCell {
+        state: tokio::sync::RwLock::new(state),
+        source: parking_lot::Mutex::new(None),
+        recover: AtomicBool::new(false),
+    })
 }
 
 impl RepositoryContext {
@@ -816,6 +874,17 @@ impl RepositoryContext {
             .ok()?
             .identity
             .filter(|identity| !identity.is_empty())
+    }
+
+    /// The remote this repository was opened to connect to, from its configuration: none
+    /// for a context that was told to stay offline, has no remote, or was handed its
+    /// connection.
+    pub fn configured_remote_url(&self) -> Option<String> {
+        self.remote
+            .source
+            .lock()
+            .as_ref()
+            .map(|source| source.remote_url.clone())
     }
 
     /// Display the working-tree path for logging and error messages. Renders
@@ -1256,24 +1325,37 @@ impl RepositoryContext {
     /// Concurrent callers share a single in-flight connect via the state machine's
     /// `Shared` future. After resolution, the state is promoted so subsequent calls
     /// hit the read-lock fast path.
+    ///
+    /// A context that recovers its remote (see [`RepositoryContext::set_remote_recovery`])
+    /// does not keep a connection that was lost or an attempt that failed: the next caller
+    /// starts one new attempt, which every caller until it settles shares.
     pub async fn remote(&self) -> Result<Arc<Connection>, ProtocolError> {
         // Fast path: resolved states take only the read lock and return immediately.
-        let fut = match &*self.remote.read().await {
+        let pending = match &*self.remote.read().await {
             RemoteState::Offline => return Err(ProtocolError::from(NoRemote)),
-            RemoteState::Connected(c) => return Ok(c.clone()),
-            RemoteState::Failed(e) => return Err(e.clone()),
-            RemoteState::Pending(fut) => fut.clone(),
+            RemoteState::Connected(c) if !self.remote.lost(c) => return Ok(c.clone()),
+            RemoteState::Failed(e) if !self.remote.recovers() => return Err(e.clone()),
+            RemoteState::Pending(fut) => Some(fut.clone()),
+            // Lost or failed, and this context connects again.
+            RemoteState::Connected(_) | RemoteState::Failed(_) => None,
+        };
+        let fut = match pending {
+            Some(fut) => fut,
+            None => match self.remote.reconnect().await {
+                Ok(fut) => fut,
+                Err(settled) => return settled,
+            },
         };
 
         // Slow path: await the shared future. All concurrent callers awaken together
         // when it resolves.
-        let result = fut.await;
+        let result = fut.clone().await;
 
         // Opportunistically promote to the terminal state so future calls skip the
-        // shared future entirely. Racing writers are harmless — the matches! guard
-        // makes the second write a no-op.
+        // shared future entirely. Racing writers are harmless — the guard makes the second
+        // write a no-op, and leaves alone an attempt that is not the one awaited here.
         let mut guard = self.remote.write().await;
-        if matches!(*guard, RemoteState::Pending(_)) {
+        if matches!(&*guard, RemoteState::Pending(pending) if pending.ptr_eq(&fut)) {
             *guard = match &result {
                 Ok(c) => RemoteState::Connected(c.clone()),
                 Err(ProtocolError::NoRemote(_)) => RemoteState::Offline,
@@ -1281,6 +1363,16 @@ impl RepositoryContext {
             };
         }
         result
+    }
+
+    /// Whether this context, and those sharing its remote, connect again after a connection
+    /// is lost for good or an attempt fails, instead of answering with that failure from
+    /// then on. For a context that outlives an outage, as the one serving a mount does: a
+    /// command that runs once is better served by the failure it already has than by another
+    /// attempt at every step. Only a context opened from a repository's configuration knows
+    /// what to connect to again.
+    pub fn set_remote_recovery(&self, recover: bool) {
+        self.remote.recover.store(recover, Ordering::Relaxed);
     }
 
     /// Snapshot of the remote state. Awaits the state lock (cheap — only contended
@@ -1946,12 +2038,23 @@ pub async fn create_client_memory_stores()
     Ok((immutable, mutable))
 }
 
-fn connect(
+/// What a repository connects to, and how, kept so that a context which outlives its
+/// connection can connect again.
+struct RemoteSource {
+    remote_url: String,
+    /// Start connecting in the background: every awaiter of the returned future shares the
+    /// one attempt.
+    connect: Box<dyn Fn() -> RemoteFuture + Send + Sync>,
+}
+
+/// The remote this repository connects to: `NoRemote` when it is told to stay offline or has
+/// none configured.
+fn remote_source(
     repository: RepositoryId,
     globals: &LoreGlobalArgs,
     config: &RepositoryConfig,
     identity: Option<String>,
-) -> Result<RemoteFuture, ProtocolError> {
+) -> Result<Arc<RemoteSource>, ProtocolError> {
     if globals.offline() {
         return Err(ProtocolError::from(NoRemote));
     }
@@ -1964,28 +2067,46 @@ fn connect(
         return Err(ProtocolError::from(NoRemote));
     }
 
-    let remote_url = remote_url.as_deref().unwrap_or_default().to_string();
-    let identity = identity.as_deref().unwrap_or_default().to_string();
-
+    let remote_url = remote_url.unwrap_or_default();
+    let identity = identity.unwrap_or_default();
     let correlation_id = globals.correlation_id.to_string();
+    Ok(Arc::new(RemoteSource {
+        remote_url: remote_url.clone(),
+        connect: Box::new(move || {
+            connect(
+                repository,
+                remote_url.clone(),
+                identity.clone(),
+                correlation_id.clone(),
+            )
+        }),
+    }))
+}
+
+fn connect(
+    repository: RepositoryId,
+    remote_url: String,
+    identity: String,
+    correlation_id: String,
+) -> RemoteFuture {
     let handle: JoinHandle<Result<Arc<Connection>, ProtocolError>> = lore_spawn!(async move {
         let connection =
             protocol::connect(remote_url.as_str(), identity.as_str(), repository).await?;
         // Pre-warm session so it's ready when the command runs
         if !repository.is_zero() {
-            let _ = connection.session(repository, &correlation_id).await;
+            let _ = connection.warm_session(repository, &correlation_id).await;
         }
         Ok(connection)
     });
 
     // Wrap the JoinHandle in a Shared future so many awaiters can poll one spawned task.
-    Ok(async move {
+    async move {
         handle
             .await
             .unwrap_or_else(|_| Err(ProtocolError::internal("connect task failed")))
     }
     .boxed()
-    .shared())
+    .shared()
 }
 
 fn read_id_from_file(path: PathBuf) -> io::Result<RepositoryId> {
@@ -2140,7 +2261,11 @@ pub async fn load_and_connect_with_token(
             .await;
     }
 
-    let remote = connect(repository, global, &config, identity);
+    let source = remote_source(repository, global, &config, identity);
+    let remote = source
+        .as_ref()
+        .map(|source| (source.connect)())
+        .map_err(Clone::clone);
 
     // Setup data store with loaded configuration
     let config_store = config.store.as_ref();
@@ -2294,6 +2419,7 @@ pub async fn load_and_connect_with_token(
         filter,
         format,
     );
+    *repository.remote.source.lock() = source.ok();
     let repository = match repo_lock {
         Some(lock) => repository.with_repository_lock(lock),
         None => repository,
@@ -4076,6 +4202,102 @@ mod remote_state_tests {
         assert!(matches!(result, Err(ProtocolError::Disconnected(_))));
         let state = ctx.remote.read().await;
         assert!(matches!(*state, RemoteState::Failed(_)));
+    }
+
+    /// Give `ctx` something to connect to again: each attempt is counted, waits for
+    /// `release`, and then fails as not authorized, which no other state here does.
+    fn connects_again(
+        ctx: &RepositoryContext,
+        release: Arc<tokio::sync::Notify>,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = attempts.clone();
+        *ctx.remote.source.lock() = Some(Arc::new(super::RemoteSource {
+            remote_url: "lore://example.invalid".to_string(),
+            connect: Box::new(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let release = release.clone();
+                async move {
+                    release.notified().await;
+                    Err(ProtocolError::from(crate::errors::NotAuthorized))
+                }
+                .boxed()
+                .shared()
+            }),
+        }));
+        attempts
+    }
+
+    #[tokio::test]
+    async fn a_failed_remote_stays_failed_unless_the_context_recovers_it() {
+        let ctx = context_with_state(RemoteState::Failed(disconnected())).await;
+        let attempts = connects_again(&ctx, Arc::default());
+        assert!(matches!(
+            ctx.remote().await,
+            Err(ProtocolError::Disconnected(_))
+        ));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Told to recover, with nothing to connect to: the failure it has is the answer.
+        let ctx = context_with_state(RemoteState::Failed(disconnected())).await;
+        ctx.set_remote_recovery(true);
+        assert!(matches!(
+            ctx.remote().await,
+            Err(ProtocolError::Disconnected(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_recovering_context_makes_one_attempt_that_its_callers_share() {
+        let ctx = context_with_state(RemoteState::Failed(disconnected())).await;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let attempts = connects_again(&ctx, release.clone());
+        ctx.set_remote_recovery(true);
+
+        // Every caller that finds the failed attempt waits for the one that replaces it.
+        let callers: Vec<_> = (0..8)
+            .map(|_| {
+                let ctx = ctx.clone();
+                #[allow(clippy::disallowed_methods)]
+                tokio::spawn(async move { ctx.remote().await })
+            })
+            .collect();
+        while !matches!(*ctx.remote.read().await, RemoteState::Pending(_)) {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        release.notify_waiters();
+        for caller in callers {
+            let result = caller.await.expect("caller");
+            assert!(
+                matches!(result, Err(ProtocolError::NotAuthorized(_))),
+                "every caller gets the outcome of the new attempt"
+            );
+        }
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(matches!(*ctx.remote.read().await, RemoteState::Failed(_)));
+
+        // That attempt failed too: the next caller starts another.
+        let again = {
+            let ctx = ctx.clone();
+            #[allow(clippy::disallowed_methods)]
+            tokio::spawn(async move { ctx.remote().await })
+        };
+        while attempts.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        release.notify_waiters();
+        // The attempt may not have been waiting yet when it was released.
+        while !again.is_finished() {
+            release.notify_waiters();
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            again.await.expect("caller"),
+            Err(ProtocolError::NotAuthorized(_))
+        ));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
 
