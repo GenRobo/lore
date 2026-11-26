@@ -435,17 +435,27 @@ async fn merge_repository(
         .ok();
     lore_debug!("Local latest {latest_merge:?}");
     let latest_remote = if !execution_context().globals().offline() {
-        let remote = repository
-            .remote()
-            .await
-            .forward::<MergeError>("acquiring remote")?;
-        match branch::load_remote_latest(remote, repository.id, source_branch).await {
-            Ok(remote_latest) => Some(remote_latest),
-            Err(err) if err.is_branch_not_found() => None,
-            Err(err) => {
-                return Err(err).forward::<MergeError>("loading remote branch latest");
+        // A server that could not be asked where the branch is fails the merge with the
+        // cause: it is not a server without the branch, and the head this repository has of
+        // it may be behind the server's. In a command sent to a mount the question has a
+        // bounded time to be answered: see `served::ask`.
+        crate::repository::served::ask({
+            let repository = repository.clone();
+            async move {
+                let remote = repository
+                    .remote()
+                    .await
+                    .forward::<MergeError>("acquiring remote")?;
+                match branch::query_remote_latest(remote.clone(), repository.id, source_branch)
+                    .await
+                {
+                    Ok(remote_latest) => Ok(remote_latest),
+                    Err(err) => Err(branch::unanswered(&remote, err).await)
+                        .forward::<MergeError>("loading remote branch latest"),
+                }
             }
-        }
+        })
+        .await?
     } else {
         None
     };
@@ -1806,11 +1816,15 @@ fn refuse_lazy_link_changes(diff: &DiffResult) -> Result<(), MergeError> {
     let is_link = |change: &NodeChange| {
         change.from.flags.contains(NodeFlags::Link) || change.to.flags.contains(NodeFlags::Link)
     };
-    let linked = diff.changes.iter().find(|change| is_link(change)).or_else(|| {
-        diff.conflicts
-            .iter()
-            .find_map(|(from, to)| [from, to].into_iter().find(|change| is_link(change)))
-    });
+    let linked = diff
+        .changes
+        .iter()
+        .find(|change| is_link(change))
+        .or_else(|| {
+            diff.conflicts
+                .iter()
+                .find_map(|(from, to)| [from, to].into_iter().find(|change| is_link(change)))
+        });
     match linked {
         None => Ok(()),
         Some(change) => Err(NotSupported {

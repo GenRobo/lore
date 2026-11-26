@@ -8,11 +8,16 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::time::Duration;
+use std::time::Instant;
 
 use futures::future::BoxFuture;
+use lore_base::error::Disconnected;
+use lore_base::lore_spawn;
 use tokio::sync::Mutex;
 
 use super::RepositoryContext;
+use crate::lore_error;
 
 /// Why a provider will not let a command run now.
 pub enum Refusal {
@@ -81,6 +86,75 @@ pub async fn scope<F: Future>(provider: Arc<dyn Provider>, command: F) -> F::Out
 /// The provider of the mount the running command was sent to, if it was sent to one.
 pub(crate) fn serving() -> Option<Arc<dyn Provider>> {
     SERVING.try_with(Clone::clone).ok()
+}
+
+/// How long a command that the owner runs for another process waits for the server to answer
+/// what the command asks before it transfers anything: where a branch is, which branches
+/// there are, a storage session to transfer in.
+///
+/// The owner has been connected for as long as the mount has lived. With the server away its
+/// connection would make every reconnect attempt of a transfer, minutes of them, where the
+/// same command in a checkout of its own fails at once on a connection it cannot make. And
+/// the owner answers one command at a time: none is answered while one waits.
+///
+/// The bound is for the question only. Once the server has answered, the command transfers as
+/// it does anywhere, and a connection lost in the middle of that is waited for as long as
+/// the reconnect attempts last. Override with [`ASK_TIMEOUT_ENV`].
+pub const ASK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Environment variable that overrides [`ASK_TIMEOUT`] for the commands a process serving a
+/// mount runs for other processes, in whole seconds (at least one).
+pub const ASK_TIMEOUT_ENV: &str = "LORE_MOUNT_ASK_TIMEOUT_SECS";
+
+/// How much earlier than a question's time is up the transport ends its own waits, so that
+/// the command fails with what the transport found and not merely as unanswered: this much,
+/// or a fifth of the time when that is less.
+const TRANSPORT_HEADROOM: Duration = Duration::from_secs(2);
+
+fn ask_timeout() -> Duration {
+    std::env::var(ASK_TIMEOUT_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|seconds| *seconds > 0)
+        .map_or(ASK_TIMEOUT, Duration::from_secs)
+}
+
+/// Ask the server what a command must know before it transfers anything. In a command sent
+/// to a mount the question has [`ASK_TIMEOUT`] to be answered, whatever it waits for: a
+/// connection that was lost, a session, the answer. Anywhere else it is asked as it is.
+///
+/// The transport is told of the deadline, a little short of that (see
+/// `lore_transport::deadline`), and ends its own waits there, so that the question fails
+/// with what the transport found: the first one asked of a server that is away waits that
+/// long for it to come back, and the ones after it make a single attempt each. A question
+/// still unanswered when the time is up fails as disconnected. It is not dropped, which
+/// could leave a command half written on a stream that other requests share: it is left to
+/// finish in the background, and its answer is discarded.
+///
+/// A question asked as part of another has the time of the one it is part of.
+pub async fn ask<T, E, F>(question: F) -> Result<T, E>
+where
+    F: Future<Output = Result<T, E>> + Send + 'static,
+    T: Send + 'static,
+    E: From<Disconnected> + Send + 'static,
+{
+    if serving().is_none() || lore_transport::deadline::current().is_some() {
+        return question.await;
+    }
+    let bound = ask_timeout();
+    let deadline = Instant::now() + bound - (bound / 5).min(TRANSPORT_HEADROOM);
+    let mut question = Box::pin(lore_transport::deadline::scope(deadline, question));
+    match tokio::time::timeout(bound, question.as_mut()).await {
+        Ok(answer) => answer,
+        Err(_) => {
+            drop(lore_spawn!(question));
+            lore_error!(
+                "The server did not answer within {} s ({ASK_TIMEOUT_ENV})",
+                bound.as_secs()
+            );
+            Err(E::from(Disconnected))
+        }
+    }
 }
 
 pub struct Owner {

@@ -334,6 +334,47 @@ async fn lazy_transition(
     sync_lazy::transition(repository, token, state_current, state_target, options).await
 }
 
+/// Ask the server for its latest revision of `branch`, for a sync that answers for the
+/// server: zero when the server has no such branch, `None` when there is no server to ask
+/// (no remote, or told to stay offline) or the caller settles for what is local. A server
+/// that cannot be asked otherwise is an error that keeps its cause, and a login that has
+/// expired or is missing is said with the command that renews it.
+async fn ask_remote_latest(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> Result<Option<Hash>, SyncError> {
+    let settle_for_local = execution_context().globals().local();
+    match repository.remote().await {
+        Ok(remote) => {
+            match branch::query_remote_latest(remote.clone(), repository.id, branch).await {
+                Ok(latest) => Ok(Some(latest.unwrap_or_default())),
+                Err(err) if settle_for_local => {
+                    lore_debug!("Server not asked for the latest revision: {err}");
+                    Ok(None)
+                }
+                Err(err) => Err(branch::unanswered(&remote, err).await).forward::<SyncError>(
+                    "Unable to ask the server for the latest revision of the branch",
+                ),
+            }
+        }
+        Err(err) if err.is_no_remote() || settle_for_local => {
+            lore_debug!("Sync from what is local: {err}");
+            Ok(None)
+        }
+        Err(err) => {
+            if err.is_not_authenticated()
+                && let Some(remote_url) = repository.configured_remote_url()
+            {
+                lore_error!(
+                    "The login for {remote_url} has expired or is missing: log in with \
+                     `lore auth login {remote_url}`"
+                );
+            }
+            Err(err).forward::<SyncError>("Unable to connect to the server")
+        }
+    }
+}
+
 pub async fn sync(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -426,48 +467,17 @@ pub async fn sync(
     // fails with the cause when it cannot. `--offline` and a repository without a remote give
     // `NoRemote` here and sync from what is local; `--local` settles for it when the server
     // cannot be asked. Either way the target event then names no remote.
+    //
+    // In a command sent to a mount the question has a bounded time to be answered: see
+    // `served::ask`.
     let mut server_asked = false;
-    if options.ask_server {
-        let settle_for_local = execution_context().globals().local();
-        match repository.remote().await {
-            Ok(remote) => {
-                match branch::query_remote_latest(remote.clone(), repository.id, branch_id).await {
-                    Ok(latest) => {
-                        remote_latest = latest.unwrap_or_default();
-                        server_asked = true;
-                        lore_debug!("Remote latest revision is {remote_latest}");
-                    }
-                    Err(err) if settle_for_local => {
-                        lore_debug!("Server not asked for the latest revision: {err}");
-                    }
-                    Err(err) => {
-                        // Whatever the server or the auth service answered: a login that has
-                        // expired or is missing is the cause, and the user's to renew.
-                        if let Some(problem) = remote.login_problem().await {
-                            lore_error!("{}", problem.describe(remote.remote_url()));
-                            return Err(SyncError::from(NotAuthenticated));
-                        }
-                        return Err(err).forward::<SyncError>(
-                            "Unable to ask the server for the latest revision of the branch",
-                        );
-                    }
-                }
-            }
-            Err(err) if err.is_no_remote() || settle_for_local => {
-                lore_debug!("Sync from what is local: {err}");
-            }
-            Err(err) => {
-                if err.is_not_authenticated()
-                    && let Some(remote_url) = repository.configured_remote_url()
-                {
-                    lore_error!(
-                        "The login for {remote_url} has expired or is missing: log in with \
-                         `lore auth login {remote_url}`"
-                    );
-                }
-                return Err(err).forward::<SyncError>("Unable to connect to the server");
-            }
-        }
+    if options.ask_server
+        && let Some(latest) =
+            repository::served::ask(ask_remote_latest(repository.clone(), branch_id)).await?
+    {
+        remote_latest = latest;
+        server_asked = true;
+        lore_debug!("Remote latest revision is {remote_latest}");
     }
 
     let mut revision;

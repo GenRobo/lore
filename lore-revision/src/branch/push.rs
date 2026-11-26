@@ -450,21 +450,53 @@ async fn push_revisions(
     working_root: Option<PathBuf>,
     moved: &mut Vec<LinkHeadMove>,
 ) -> Result<(), PushError> {
-    let remote = repository
-        .remote()
-        .await
-        .forward::<PushError>("acquiring remote")?;
-
-    let revision_protocol = remote
-        .revision(repository.id)
-        .await
-        .forward::<PushError>("acquiring revision protocol")?;
-
+    // What the push must know before it transfers anything: a connection, a storage session
+    // to transfer in, and where the remote branch is. In a command sent to a mount the three
+    // have a bounded time to be had: see `served::ask`.
     let correlation_id = execution_context().globals().correlation_id.to_string();
-    let storage_protocol = remote
-        .session(repository.id, &correlation_id)
-        .await
-        .forward::<PushError>("opening storage session")?;
+    let (remote, revision_protocol, storage_protocol, remote_branch) =
+        repository::served::ask({
+            let repository = repository.clone();
+            async move {
+                let remote = repository
+                    .remote()
+                    .await
+                    .forward::<PushError>("acquiring remote")?;
+
+                let revision_protocol = remote
+                    .revision(repository.id)
+                    .await
+                    .forward::<PushError>("acquiring revision protocol")?;
+
+                let storage_protocol = remote
+                    .session(repository.id, &correlation_id)
+                    .await
+                    .forward::<PushError>("opening storage session")?;
+
+                // Get remote branch info
+                let remote_branch =
+                    match branch::load_remote(remote.clone(), repository.id, branch).await {
+                        Ok(status) => (status.latest, status.metadata, status.deleted),
+                        Err(err) if err.is_branch_not_found() => {
+                            (Hash::default(), Hash::default(), false)
+                        }
+                        // A server that could not be asked is not a server without the
+                        // branch: pushing as if it were would send everything to it.
+                        Err(err) if err.is_disconnected() || err.is_not_authenticated() => {
+                            return Err(branch::unanswered(&remote, err).await)
+                                .forward::<PushError>("asking the server where the branch is");
+                        }
+                        Err(err) => {
+                            lore_debug!(
+                                "Failed to load remote branch info, assuming branch does not exist on remote: {err}"
+                            );
+                            (Hash::default(), Hash::default(), false)
+                        }
+                    };
+                Ok::<_, PushError>((remote, revision_protocol, storage_protocol, remote_branch))
+            }
+        })
+        .await?;
 
     let repository_metadata = repository::metadata_hash(repository.clone())
         .await
@@ -481,23 +513,7 @@ async fn push_revisions(
     let mut current_branch = branch;
     let mut current_revision = local_latest;
 
-    // Get remote branch info
-    let (mut remote_latest, remote_metadata, remote_deleted) = match branch::load_remote(
-        remote.clone(),
-        repository.id,
-        current_branch,
-    )
-    .await
-    {
-        Ok(status) => (status.latest, status.metadata, status.deleted),
-        Err(err) if err.is_branch_not_found() => (Hash::default(), Hash::default(), false),
-        Err(err) => {
-            lore_debug!(
-                "Failed to load remote branch info, assuming branch does not exist on remote: {err}"
-            );
-            (Hash::default(), Hash::default(), false)
-        }
-    };
+    let (mut remote_latest, remote_metadata, remote_deleted) = remote_branch;
 
     while remote_revision.is_none() {
         let current_remote_latest = if current_branch != branch {
@@ -964,8 +980,13 @@ async fn push_revisions(
             if repository.is_link() {
                 // Noted in the workspace before the remote is asked, and written out: this
                 // push may not live to see the answer, and a note still in memory dies with it
-                branch::store_unpinned_push(repository.clone(), branch, link_base, current_revision)
-                    .await;
+                branch::store_unpinned_push(
+                    repository.clone(),
+                    branch,
+                    link_base,
+                    current_revision,
+                )
+                .await;
                 let _ = repository.flush(false).await;
             }
 
@@ -1215,8 +1236,7 @@ async fn withdraw_link_heads(moved: Vec<LinkHeadMove>) {
         let Ok(remote) = link.repository.remote().await else {
             continue;
         };
-        let Ok(status) =
-            branch::load_remote(remote.clone(), link.repository.id, link.branch).await
+        let Ok(status) = branch::load_remote(remote.clone(), link.repository.id, link.branch).await
         else {
             continue;
         };

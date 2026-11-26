@@ -661,14 +661,28 @@ pub async fn load_name_to_id(
         return Ok(id.to_context());
     }
 
-    if let Ok(remote) = repository.remote().await
-        && let Ok(revision_service) = remote.revision(repository.id).await
-        && let Ok(response) = revision_service.branch_query(None, Some(name)).await
-        && !response.id.is_zero()
-    {
-        let branch = response.id;
-        let _ = store_name_to_id(repository.clone(), branch, name).await;
-        let _ = mutable_store(repository.clone(), METADATA, branch, response.metadata).await;
+    // In a command sent to a mount the server has a bounded time to answer: see
+    // `served::ask`. A server that does not answer leaves the name unknown here.
+    let asked = repository::served::ask({
+        let repository = repository.clone();
+        let name = name.to_string();
+        async move {
+            if let Ok(remote) = repository.remote().await
+                && let Ok(revision_service) = remote.revision(repository.id).await
+                && let Ok(response) = revision_service.branch_query(None, Some(&name)).await
+                && !response.id.is_zero()
+            {
+                let branch = response.id;
+                let _ = store_name_to_id(repository.clone(), branch, &name).await;
+                let _ =
+                    mutable_store(repository.clone(), METADATA, branch, response.metadata).await;
+                return Ok::<_, BranchError>(Some(branch));
+            }
+            Ok(None)
+        }
+    })
+    .await;
+    if let Ok(Some(branch)) = asked {
         return Ok(branch);
     }
 
@@ -708,18 +722,30 @@ pub async fn load_name_to_id_local(
     Ok(id.to_context())
 }
 
+/// Ask the server about `branch`, by its id. In a command sent to a mount the server has a
+/// bounded time to answer: see [`repository::served::ask`].
+async fn ask_remote(
+    remote: Arc<Connection>,
+    repository: RepositoryId,
+    branch: BranchId,
+) -> Result<Result<lore_transport::BranchQueryResponse, ProtocolError>, BranchError> {
+    repository::served::ask(async move {
+        let revision = remote
+            .revision(repository)
+            .await
+            .forward::<BranchError>("Failed to connect to remote revision service")?;
+        Ok(revision.branch_query(Some(branch), None).await)
+    })
+    .await
+}
+
 pub async fn load_remote(
     remote: Arc<Connection>,
     repository: RepositoryId,
     branch: BranchId,
 ) -> Result<BranchStatus, BranchError> {
-    let revision = remote
-        .revision(repository)
-        .await
-        .forward::<BranchError>("Failed to connect to remote revision service")?;
-    let response = revision
-        .branch_query(Some(branch), None)
-        .await
+    let response = ask_remote(remote, repository, branch)
+        .await?
         .map_matched_err("Failed to get information from remote", |m| match m {
             MatchedProtocolError::NotFound(_) => BranchError::from(BranchNotFound {
                 branch: branch.to_string(),
@@ -795,13 +821,7 @@ pub async fn load_remote_latest(
     repository: RepositoryId,
     branch: BranchId,
 ) -> Result<Hash, BranchError> {
-    if let Ok(response) = remote
-        .revision(repository)
-        .await
-        .forward::<BranchError>("Failed to connect to remote revision service")?
-        .branch_query(Some(branch), None)
-        .await
-    {
+    if let Ok(response) = ask_remote(remote, repository, branch).await? {
         Ok(response.latest)
     } else {
         // Silent error return, let caller determine if error
@@ -819,16 +839,25 @@ pub async fn query_remote_latest(
     repository: RepositoryId,
     branch: BranchId,
 ) -> Result<Option<Hash>, BranchError> {
-    let queried = remote
-        .revision(repository)
-        .await
-        .forward::<BranchError>("Failed to connect to remote revision service")?
-        .branch_query(Some(branch), None)
-        .await;
+    let queried = ask_remote(remote, repository, branch).await?;
     match queried {
         Ok(response) => Ok(Some(response.latest)),
         Err(err) if err.is_not_found() => Ok(None),
         Err(err) => Err(err).forward::<BranchError>("Failed to query the remote branch"),
+    }
+}
+
+/// What a question to the server fails with, when it failed with `err`. Whatever the server
+/// or the auth service answered, a login that has expired or is missing is the cause, and the
+/// user's to renew: it is logged with the command that renews it, and the error is
+/// `NotAuthenticated`.
+pub(crate) async fn unanswered<E: From<NotAuthenticated>>(remote: &Connection, err: E) -> E {
+    match remote.login_problem().await {
+        Some(problem) => {
+            lore_error!("{}", problem.describe(remote.remote_url()));
+            E::from(NotAuthenticated)
+        }
+        None => err,
     }
 }
 
@@ -906,7 +935,10 @@ pub async fn load_unpinned_push(
 
 /// Drop the note of [`store_unpinned_push`]: the head is pinned on the remote, or gone from it.
 pub async fn clear_unpinned_push(repository: Arc<RepositoryContext>, branch: BranchId) {
-    if load_unpinned_push(repository.clone(), branch).await.is_some() {
+    if load_unpinned_push(repository.clone(), branch)
+        .await
+        .is_some()
+    {
         let _ = mutable_store(repository, UNPINNED_PUSH, branch, Hash::default()).await;
     }
 }
@@ -1153,45 +1185,58 @@ async fn resolve_default(
     repository: Arc<RepositoryContext>,
     branch: &str,
 ) -> Result<BranchStatus, BranchError> {
-    let branch_input = branch;
     let id = if let Ok(id) = Context::from_str(branch) {
         id
     } else if let Ok(branch) = branch::load_name_to_id(repository.clone(), branch).await {
         branch
     } else {
-        let remote = repository.remote().await.map_err(|_err| {
-            BranchError::from(BranchNotFound {
-                branch: branch_input.to_string(),
-            })
-        })?;
-        match remote
-            .revision(repository.id)
-            .await
-            .forward::<BranchError>("Failed to connect to remote revision service")?
-            .branch_query(None, Some(branch))
-            .await
-        {
-            Ok(response) => {
-                return Ok(BranchStatus {
-                    id: response.id,
-                    latest: response.latest,
-                    metadata: response.metadata,
-                    local: false,
-                    deleted: response.deleted,
-                });
+        // Only the server knows the name. A server that could not be asked is not a server
+        // without the branch: the failure keeps its cause. In a command sent to a mount the
+        // question has a bounded time to be answered: see `served::ask`.
+        return repository::served::ask({
+            let repository = repository.clone();
+            let branch = branch.to_string();
+            async move {
+                let remote = match repository.remote().await {
+                    Ok(remote) => remote,
+                    // No server to ask: no remote, or told to stay offline.
+                    Err(err) if err.is_no_remote() => {
+                        return Err(BranchError::from(BranchNotFound { branch }));
+                    }
+                    connection => {
+                        connection.forward::<BranchError>("Failed to connect to remote")?
+                    }
+                };
+                let queried = remote
+                    .revision(repository.id)
+                    .await
+                    .forward::<BranchError>("Failed to connect to remote revision service")?
+                    .branch_query(None, Some(&branch))
+                    .await;
+                match queried {
+                    Ok(response) => Ok(BranchStatus {
+                        id: response.id,
+                        latest: response.latest,
+                        metadata: response.metadata,
+                        local: false,
+                        deleted: response.deleted,
+                    }),
+                    Err(ProtocolError::NotFound(_)) => {
+                        Err(BranchError::from(BranchNotFound { branch }))
+                    }
+                    Err(err) => {
+                        let unanswered: Result<BranchStatus, _> = Err(err);
+                        match unanswered
+                            .forward::<BranchError>("Failed to get information from remote")
+                        {
+                            Err(err) => Err(branch::unanswered(&remote, err).await),
+                            answered => answered,
+                        }
+                    }
+                }
             }
-            Err(ProtocolError::NotFound(_)) => {
-                return Err(BranchError::from(BranchNotFound {
-                    branch: branch_input.to_string(),
-                }));
-            }
-            Err(err) => {
-                return Err(BranchError::internal_with_context(
-                    err,
-                    "Failed to get information from remote",
-                ));
-            }
-        }
+        })
+        .await;
     };
 
     if let Ok(metadata) = metadata_hash(repository.clone(), id).await {
@@ -1208,9 +1253,21 @@ async fn resolve_default(
         });
     }
 
-    if let Ok(remote) = repository.remote().await
-        && let Ok(status) = load_remote(remote, repository.id, id).await
-    {
+    // In a command sent to a mount the server has a bounded time to answer: see
+    // `served::ask`.
+    let asked = repository::served::ask({
+        let repository = repository.clone();
+        async move {
+            if let Ok(remote) = repository.remote().await
+                && let Ok(status) = load_remote(remote, repository.id, id).await
+            {
+                return Ok::<_, BranchError>(Some(status));
+            }
+            Ok(None)
+        }
+    })
+    .await;
+    if let Ok(Some(status)) = asked {
         return Ok(status);
     }
 
@@ -2075,21 +2132,26 @@ pub async fn list(
     Ok(UnboundedReceiverStream::new(stream.channel()).map(|(_, id)| id.to_context()))
 }
 
+/// List the branches the server has. In a command sent to a mount the server has a bounded
+/// time to answer: see [`repository::served::ask`].
 pub async fn list_remote(
     remote: Arc<Connection>,
     repository: RepositoryId,
 ) -> Result<Vec<BranchMetadata>, BranchError> {
-    let remote = remote
-        .revision(repository)
-        .await
-        .forward::<BranchError>("Failed to connect to remote revision service")?;
+    repository::served::ask(async move {
+        let remote = remote
+            .revision(repository)
+            .await
+            .forward::<BranchError>("Failed to connect to remote revision service")?;
 
-    let response = remote
-        .branch_list()
-        .await
-        .forward::<BranchError>("Failed to list branches on remote")?;
+        let response = remote
+            .branch_list()
+            .await
+            .forward::<BranchError>("Failed to list branches on remote")?;
 
-    Ok(response.list)
+        Ok(response.list)
+    })
+    .await
 }
 
 pub async fn list_output(
@@ -2270,20 +2332,32 @@ pub async fn list_output(
 /// Emit the remote branch list. When `required` (an explicit `--remote`), a
 /// missing connection or a failed remote listing is propagated as an error;
 /// otherwise the remote is optional and such failures emit no remote events.
+///
+/// In a command sent to a mount the server has a bounded time to answer: see
+/// [`crate::repository::served::ask`].
 async fn list_remote_output(
     repository: Arc<RepositoryContext>,
     required: bool,
 ) -> Result<(), BranchError> {
-    let remote = match repository.remote().await {
-        Ok(remote) => remote,
-        Err(_) if !required => return Ok(()),
-        connection => connection.forward::<BranchError>("Failed to connect to remote")?,
-    };
+    let listed = crate::repository::served::ask({
+        let repository = repository.clone();
+        async move {
+            let remote = match repository.remote().await {
+                Ok(remote) => remote,
+                Err(_) if !required => return Ok(None),
+                connection => connection.forward::<BranchError>("Failed to connect to remote")?,
+            };
 
-    let list = match list_remote(remote, repository.id).await {
-        Ok(list) => list,
-        Err(err) if required => return Err(err),
-        Err(_) => return Ok(()),
+            match list_remote(remote.clone(), repository.id).await {
+                Ok(list) => Ok(Some(list)),
+                Err(err) if required => Err(unanswered(&remote, err).await),
+                Err(_) => Ok(None),
+            }
+        }
+    })
+    .await?;
+    let Some(list) = listed else {
+        return Ok(());
     };
 
     event::LoreEvent::BranchListBegin(LoreBranchListBeginEventData {

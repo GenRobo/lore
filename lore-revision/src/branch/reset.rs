@@ -177,10 +177,20 @@ pub async fn reset(
     .await
     .forward::<ResetError>("resolving revision")?;
 
-    let state = state::State::deserialize(repository.clone(), revision)
-        .await
-        .forward::<ResetError>("deserializing revision state")?;
-    if state.branch(repository.clone()).await != branch.id && revision != branch_point {
+    // The revision may be one this repository has never held: its state is then the server's
+    // to give. In a command sent to a mount the server has a bounded time to answer: see
+    // `served::ask`.
+    let revision_branch = crate::repository::served::ask({
+        let repository = repository.clone();
+        async move {
+            let state = state::State::deserialize(repository.clone(), revision)
+                .await
+                .forward::<ResetError>("deserializing revision state")?;
+            Ok::<_, ResetError>(state.branch(repository).await)
+        }
+    })
+    .await?;
+    if revision_branch != branch.id && revision != branch_point {
         return Err(ResetError::internal(
             "Given revision is not on the same branch",
         ));
