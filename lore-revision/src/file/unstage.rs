@@ -233,7 +233,7 @@ pub async fn unstage(
 
     for path in paths.as_slice().iter() {
         let Ok(relative_path) =
-            RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
+            repository.workspace_path(repository.require_path()?, path.as_str())
         else {
             emit_path_ignore(path.as_str()).await;
             lore_debug!("Ignoring invalid path: {path}");
@@ -435,11 +435,12 @@ async fn unstage_path(
         repository_root.clone()
     };
 
-    let relative_path = RelativePath::new_from_user_path(
-        repository.require_path()?,
-        full_path.to_string_lossy().as_ref(),
-    )
-    .forward::<UnstageError>(&format!("Invalid path {relative_path}"))?;
+    let relative_path = repository
+        .workspace_path(
+            repository.require_path()?,
+            full_path.to_string_lossy().as_ref(),
+        )
+        .forward::<UnstageError>(&format!("Invalid path {relative_path}"))?;
 
     let force = execution_context().globals().force();
     if !force

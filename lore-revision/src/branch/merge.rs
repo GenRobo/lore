@@ -2946,7 +2946,7 @@ pub async fn apply_restart_diff(
     let mut relative_paths = vec![];
     for path in paths.as_slice().iter() {
         let Ok(relative_path) =
-            RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
+            repository.workspace_path(repository.require_path()?, path.as_str())
         else {
             emit_path_ignore(path.as_str()).await;
             lore_debug!("Ignoring invalid path: {path}");
@@ -3090,6 +3090,11 @@ pub async fn merge_unresolve(
         let Ok(relative_path) =
             repository.workspace_path(repository.require_path()?, path.as_str())
         else {
+            passed_over(
+                &repository,
+                path.as_str(),
+                "it is not a path of this workspace",
+            )?;
             emit_path_ignore(path.as_str()).await;
             lore_debug!("Ignoring invalid path: {path}");
             continue;
@@ -3107,6 +3112,11 @@ pub async fn merge_unresolve(
             .await
             .unwrap_or_default();
         if !node_link.is_valid() {
+            passed_over(
+                &repository,
+                path.as_str(),
+                "the merge in progress has no such file",
+            )?;
             emit_path_ignore(path.as_str()).await;
             lore_debug!("Ignoring invalid path, does not exist in staged state: {path}");
             continue;
@@ -3127,12 +3137,13 @@ pub async fn merge_unresolve(
             .await
             .forward::<MergeError>("deserializing block")?;
         let mut node = block.node(node_index);
-        if !node.is_staged_merge() {
-            emit_path_ignore(path.as_str()).await;
-            lore_debug!("Ignoring invalid path, node is not a staged merge: {path}");
-            continue;
-        }
         if !node.is_staged_merge_conflict() {
+            // Covers a node the merge did not touch as well: it carries no conflict either.
+            passed_over(
+                &repository,
+                path.as_str(),
+                "the merge in progress has no conflict there",
+            )?;
             emit_path_ignore(path.as_str()).await;
             lore_debug!("Ignoring invalid path, node is not a staged merge conflict: {path}");
             continue;
@@ -3243,6 +3254,17 @@ pub async fn merge_unresolve(
     Ok(())
 }
 
+/// What a command that settles a merge does with a path it was given and cannot act on. A
+/// working tree lets it pass. A lazy workspace fails the command: nobody stands in its
+/// overlay, so a path may have been taken for another one, and a command that did nothing
+/// must not look like one that settled the file.
+fn passed_over(repository: &RepositoryContext, path: &str, why: &str) -> Result<(), MergeError> {
+    if sync_lazy::is_sparse_overlay(repository) {
+        return Err(sync_lazy::not_of_the_merge(path, why).into());
+    }
+    Ok(())
+}
+
 /// Recursively collect all file paths with unresolved merge conflicts under a node.
 /// If the node is a file with an unresolved merge conflict, returns it directly.
 /// If the node is a directory, walks all descendants and collects matching files.
@@ -3325,14 +3347,13 @@ async fn resolve_single_file(
         .await
         .forward::<MergeError>("deserializing block")?;
     let mut node = block.node(node_index);
-    if !node.is_staged_merge() {
-        lore_warn!(
-            "Ignoring invalid path, node is not a staged merge: {}",
-            relative_path.as_str()
-        );
-        return Ok(());
-    }
     if !node.is_staged_merge_conflict() {
+        // Covers a node the merge did not touch as well: it carries no conflict either.
+        passed_over(
+            repository,
+            relative_path.as_str(),
+            "the merge in progress has no conflict there",
+        )?;
         lore_warn!(
             "Ignoring invalid path, node is not a staged merge conflict: {}",
             relative_path.as_str()
@@ -3556,6 +3577,11 @@ pub async fn merge_resolve(
         let Ok(relative_path) =
             repository.workspace_path(repository.require_path()?, path.as_str())
         else {
+            passed_over(
+                &repository,
+                path.as_str(),
+                "it is not a path of this workspace",
+            )?;
             emit_path_ignore(path.as_str()).await;
             lore_warn!("Ignoring invalid path: {path}");
             continue;
@@ -3573,7 +3599,21 @@ pub async fn merge_resolve(
             .find_node_link(repository.clone(), relative_path.as_str())
             .await
             .unwrap_or_default();
+        // A path that is not in the state comes back as the default link, which is the
+        // root: it is then expanded as a directory that holds nothing by that name.
+        if node_link.node == crate::node::ROOT_NODE && !relative_path.is_empty() {
+            passed_over(
+                &repository,
+                path.as_str(),
+                "the merge in progress has no such file",
+            )?;
+        }
         if !node_link.is_valid_or_root() {
+            passed_over(
+                &repository,
+                path.as_str(),
+                "the merge in progress has no such file",
+            )?;
             emit_path_ignore(path.as_str()).await;
             lore_warn!("Ignoring invalid path, does not exist in staged state: {path}");
             continue;

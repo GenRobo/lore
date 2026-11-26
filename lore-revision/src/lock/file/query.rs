@@ -19,7 +19,6 @@ use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::lore_trace;
 use crate::repository::RepositoryContext;
-use crate::util::path::RelativePath;
 
 #[derive(Clone, Debug)]
 pub struct QueryOptions {
@@ -108,9 +107,9 @@ pub async fn query(
     let relative_path = if options.path.is_empty() {
         None
     } else {
-        let relative_path =
-            RelativePath::new_from_user_path(repository.require_path()?, options.path.as_str())
-                .forward_with::<QueryError, _>(|| format!("Invalid path: {}", options.path))?;
+        let relative_path = repository
+            .workspace_path(repository.require_path()?, options.path.as_str())
+            .forward_with::<QueryError, _>(|| format!("Invalid path: {}", options.path))?;
 
         if !execution_context().globals().force()
             && repository

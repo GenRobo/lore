@@ -742,6 +742,17 @@ fn conflict_refusal(conflicts: &[String], with: &str, advice: &str) -> SyncError
     InvalidArguments { reason }.into()
 }
 
+/// The refusal for a path named to `branch merge resolve` or `unresolve` in a lazy
+/// workspace that the command cannot act on; `why` completes "<path>: ...".
+pub(crate) fn not_of_the_merge(path: &str, why: &str) -> InvalidArguments {
+    InvalidArguments {
+        reason: format!(
+            "{path}: {why}. Nothing was changed. Name the file as `lore status` lists it, \
+             from the repository directory or from the mountpoint"
+        ),
+    }
+}
+
 /// Take a lazy workspace from `state_current` to `state_target`: check every overlay
 /// entry and every tracked deletion against both revisions, fail on a conflict before changing
 /// anything, then remove the overlay entries that would mask the target revision. No incoming

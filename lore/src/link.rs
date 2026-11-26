@@ -87,9 +87,9 @@ async fn add_impl(
     args: LoreLinkAddArgs,
 ) -> Result<(), LinkError> {
     let link_identifier = args.link.to_string();
-    let link_path =
-        RelativePath::new_from_user_path(repository.require_path()?, args.link_path.as_str())
-            .forward::<LinkError>("resolving link path")?;
+    let link_path = repository
+        .workspace_path(repository.require_path()?, args.link_path.as_str())
+        .forward::<LinkError>("resolving link path")?;
     let source_path = RelativePath::new_from_initial_path(
         if args.source_path.as_str() == "/" || args.source_path.as_str() == "\\" {
             ""
@@ -168,9 +168,9 @@ async fn remove_impl(
     token: &RepositoryWriteToken,
     args: LoreLinkRemoveArgs,
 ) -> Result<(), LinkError> {
-    let link_path =
-        RelativePath::new_from_user_path(repository.require_path()?, args.link_path.as_str())
-            .forward::<LinkError>("resolving link path")?;
+    let link_path = repository
+        .workspace_path(repository.require_path()?, args.link_path.as_str())
+        .forward::<LinkError>("resolving link path")?;
 
     lore_revision::link::remove::remove(repository, token, link_path).await
 }
@@ -290,9 +290,9 @@ async fn update_impl(
     token: &RepositoryWriteToken,
     args: LoreLinkUpdateArgs,
 ) -> Result<(), LinkError> {
-    let link_path =
-        RelativePath::new_from_user_path(repository.require_path()?, args.link_path.as_str())
-            .forward::<LinkError>("resolving link path")?;
+    let link_path = repository
+        .workspace_path(repository.require_path()?, args.link_path.as_str())
+        .forward::<LinkError>("resolving link path")?;
 
     lore_revision::link::update::update(repository, token, link_path, args.pin.into()).await
 }

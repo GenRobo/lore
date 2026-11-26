@@ -10,7 +10,6 @@ use crate::branch::BranchError;
 use crate::lore::execution_context;
 use crate::repository::RepositoryContext;
 use crate::state;
-use crate::util::path::RelativePath;
 
 pub async fn diff(
     repository: Arc<RepositoryContext>,
@@ -35,7 +34,8 @@ pub async fn diff(
     let path = if path.is_empty() {
         None
     } else {
-        let path = RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
+        let path = repository
+            .workspace_path(repository.require_path()?, path.as_str())
             .forward::<BranchError>("Invalid path")?;
         Some(path)
     };

@@ -445,7 +445,8 @@ async fn history_start(
     options: HistoryOptions,
 ) -> Result<NodeLink, FileHistoryError> {
     let path_for_error = path.clone();
-    let relative_path = RelativePath::new_from_user_path(repository.require_path()?, &path)
+    let relative_path = repository
+        .workspace_path(repository.require_path()?, &path)
         .forward::<FileHistoryError>("resolving user path")?;
 
     // Start from the given revision, or from the branch latest (remote / local) if not given.

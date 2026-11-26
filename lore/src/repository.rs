@@ -28,7 +28,6 @@ use lore_revision::repository::create::CreateOptions;
 use lore_revision::repository::status::StatusOptions;
 use lore_revision::revision;
 use lore_revision::util;
-use lore_revision::util::path::RelativePath;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -386,7 +385,8 @@ async fn dump_impl(
 
     let path = if args.path.length > 0 {
         Some(
-            RelativePath::new_from_user_path(repository.require_path()?, args.path.as_str())
+            repository
+                .workspace_path(repository.require_path()?, args.path.as_str())
                 .forward::<RepositoryError>("Invalid repository path")?,
         )
     } else {
@@ -952,7 +952,7 @@ async fn status_impl(
 ) -> Result<(), repository::status::StatusError> {
     let paths = if !paths.is_empty() {
         Some(
-            convert_user_paths(repository.require_path()?, paths)
+            convert_user_paths(&repository, repository.require_path()?, paths)
                 .forward::<repository::status::StatusError>("converting user paths")?,
         )
     } else {
@@ -1029,7 +1029,8 @@ async fn verify_state_impl(
 ) -> Result<(), RepositoryError> {
     let path = if !args.path.is_empty() {
         Some(
-            RelativePath::new_from_user_path(repository.require_path()?, args.path.as_str())
+            repository
+                .workspace_path(repository.require_path()?, args.path.as_str())
                 .forward::<RepositoryError>("Invalid repository path")?,
         )
     } else {

@@ -332,7 +332,7 @@ pub async fn reset(
         };
         for path in paths.as_slice().iter() {
             let Ok(relative_path) =
-                RelativePath::new_from_user_path(repository_root.as_path(), path.as_str())
+                producer_repository.workspace_path(repository_root.as_path(), path.as_str())
             else {
                 emit_path_ignore(path.as_str()).await;
                 lore_trace!("Ignoring invalid path: {path}");
@@ -528,7 +528,7 @@ pub async fn reset_to_last_merged(
         };
         for path in paths.as_slice().iter() {
             let Ok(relative_path) =
-                RelativePath::new_from_user_path(repository_root.as_path(), path.as_str())
+                producer_repository.workspace_path(repository_root.as_path(), path.as_str())
             else {
                 emit_path_ignore(path.as_str()).await;
                 lore_trace!("Ignoring invalid path: {path}");
@@ -635,7 +635,7 @@ async fn reset_staged_links_under_paths(
     let mut reset_all = false;
     for path in paths.as_slice().iter() {
         let Ok(relative_path) =
-            RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
+            repository.workspace_path(repository.require_path()?, path.as_str())
         else {
             continue;
         };
@@ -648,8 +648,7 @@ async fn reset_staged_links_under_paths(
 
     let mut matched: Vec<LoreString> = Vec::new();
     for absolute in staged_link_paths.iter() {
-        let Ok(relative_link) =
-            RelativePath::new_from_user_path(repository.require_path()?, absolute)
+        let Ok(relative_link) = repository.workspace_path(repository.require_path()?, absolute)
         else {
             continue;
         };
@@ -960,11 +959,12 @@ async fn reset_walk_path(ctx: ResetContext, relative_path: RelativePath) -> Resu
         repository.require_path()?.to_path_buf()
     };
 
-    let relative_path = RelativePath::new_from_user_path(
-        repository.require_path()?,
-        full_path.to_string_lossy().as_ref(),
-    )
-    .forward::<ResetError>(&format!("Invalid path {relative_path}"))?;
+    let relative_path = repository
+        .workspace_path(
+            repository.require_path()?,
+            full_path.to_string_lossy().as_ref(),
+        )
+        .forward::<ResetError>(&format!("Invalid path {relative_path}"))?;
 
     if relative_path.is_empty() {
         if options.single_node {

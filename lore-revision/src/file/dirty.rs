@@ -98,8 +98,7 @@ pub async fn dirty(
 ) -> Result<Hash, DirtyError> {
     let mut relative_paths: Vec<RelativePath> = Vec::with_capacity(paths.as_slice().len());
     for path in paths.as_slice().iter() {
-        if let Ok(rp) = RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
-        {
+        if let Ok(rp) = repository.workspace_path(repository.require_path()?, path.as_str()) {
             relative_paths.push(rp);
         } else {
             emit_path_ignore(path.as_str()).await;
@@ -241,14 +240,23 @@ pub async fn dirty_explicit(
     for relative_path in &paths {
         match action {
             ExplicitDirty::Add => {
-                dirty_add(repository.clone(), state.clone(), relative_path, stats.clone()).await?;
+                dirty_add(
+                    repository.clone(),
+                    state.clone(),
+                    relative_path,
+                    stats.clone(),
+                )
+                .await?;
                 changed = true;
             }
             ExplicitDirty::Modify => {
                 let Some(link) =
                     resolve_dirty_link(&repository, &state, &state_current, relative_path).await
                 else {
-                    lore_trace!("dirty_explicit modify: no node for {}", relative_path.as_str());
+                    lore_trace!(
+                        "dirty_explicit modify: no node for {}",
+                        relative_path.as_str()
+                    );
                     continue;
                 };
                 state
@@ -261,7 +269,10 @@ pub async fn dirty_explicit(
                 let Some(link) =
                     resolve_dirty_link(&repository, &state, &state_current, relative_path).await
                 else {
-                    lore_trace!("dirty_explicit delete: no node for {}", relative_path.as_str());
+                    lore_trace!(
+                        "dirty_explicit delete: no node for {}",
+                        relative_path.as_str()
+                    );
                     continue;
                 };
                 dirty_delete(
@@ -859,10 +870,11 @@ pub async fn dirty_move(
     from_path: String,
     to_path: String,
 ) -> Result<Hash, DirtyError> {
-    let from_path =
-        RelativePath::new_from_user_path(repository.require_path()?, from_path.as_str())
-            .forward::<DirtyError>(&format!("Invalid path {from_path}"))?;
-    let to_path = RelativePath::new_from_user_path(repository.require_path()?, to_path.as_str())
+    let from_path = repository
+        .workspace_path(repository.require_path()?, from_path.as_str())
+        .forward::<DirtyError>(&format!("Invalid path {from_path}"))?;
+    let to_path = repository
+        .workspace_path(repository.require_path()?, to_path.as_str())
         .forward::<DirtyError>(&format!("Invalid path {to_path}"))?;
 
     if from_path.as_str() == to_path.as_str() {
@@ -1075,10 +1087,11 @@ pub async fn dirty_copy(
     from_path: String,
     to_path: String,
 ) -> Result<Hash, DirtyError> {
-    let from_path =
-        RelativePath::new_from_user_path(repository.require_path()?, from_path.as_str())
-            .forward::<DirtyError>(&format!("Invalid path {from_path}"))?;
-    let to_path = RelativePath::new_from_user_path(repository.require_path()?, to_path.as_str())
+    let from_path = repository
+        .workspace_path(repository.require_path()?, from_path.as_str())
+        .forward::<DirtyError>(&format!("Invalid path {from_path}"))?;
+    let to_path = repository
+        .workspace_path(repository.require_path()?, to_path.as_str())
         .forward::<DirtyError>(&format!("Invalid path {to_path}"))?;
 
     let (state_current, state_staged, _branch) =

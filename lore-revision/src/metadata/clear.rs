@@ -17,7 +17,6 @@ use crate::node::NodeFileMetadataBlock;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::state;
-use crate::util::path::RelativePath;
 
 /// Data for an event reporting that revision metadata was cleared.
 #[repr(C)]
@@ -101,7 +100,8 @@ pub async fn clear_file(
         .await
         .forward::<MetadataErrors>("deserializing state")?;
 
-    let relative_path = RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
+    let relative_path = repository
+        .workspace_path(repository.require_path()?, path.as_str())
         .forward::<MetadataErrors>("resolving user path")?;
 
     let node_link = state

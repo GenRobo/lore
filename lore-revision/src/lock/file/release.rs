@@ -27,7 +27,6 @@ use crate::lore_error;
 use crate::lore_trace;
 use crate::repository::RepositoryContext;
 use crate::state;
-use crate::util::path::RelativePath;
 
 #[derive(Clone, Debug)]
 pub struct ReleaseOptions {
@@ -170,11 +169,9 @@ pub async fn release(
 
         lore_debug!("Inspecting {} path(s)", options.paths.len());
         for path in options.paths.as_slice().iter() {
-            let relative_path = RelativePath::new_from_user_path(
-                repository.require_path()?,
-                path.as_str(),
-            )
-            .forward_with::<ReleaseError, _>(|| format!("Invalid path: {}", path.as_str()))?;
+            let relative_path = repository
+                .workspace_path(repository.require_path()?, path.as_str())
+                .forward_with::<ReleaseError, _>(|| format!("Invalid path: {}", path.as_str()))?;
             if !force {
                 if repository
                     .filter

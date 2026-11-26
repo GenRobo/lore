@@ -22,7 +22,6 @@ use crate::repository::RepositoryWriteToken;
 use crate::revision;
 use crate::state;
 use crate::util;
-use crate::util::path::RelativePath;
 use crate::util::path::is_path_inside_repository;
 
 /// Data for the event emitted when file content is written to a destination.
@@ -137,7 +136,8 @@ pub async fn write_file(
 ) -> Result<(), WriteError> {
     check_destination_access(repository.require_path()?, output.as_str(), token)?;
 
-    let relative_path = RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
+    let relative_path = repository
+        .workspace_path(repository.require_path()?, path.as_str())
         .forward::<WriteError>("resolving user path")?;
 
     let signature = if let Some(revision) = options.revision {

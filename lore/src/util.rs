@@ -19,17 +19,17 @@ pub fn convert_user_optional_path(
     RelativePath::new_from_user_path(repository_path.as_ref(), path)
 }
 
+/// The workspace paths a caller named; see
+/// [`lore_revision::repository::RepositoryContext::workspace_path`].
 pub fn convert_user_paths(
+    repository: &lore_revision::repository::RepositoryContext,
     repository_path: impl AsRef<Path>,
     paths: LoreArray<LoreString>,
 ) -> Result<Vec<RelativePath>, lore_revision::util::path::PathError> {
     let mut relative_paths = Vec::with_capacity(paths.len());
 
     for path in paths.as_slice() {
-        relative_paths.push(RelativePath::new_from_user_path(
-            repository_path.as_ref(),
-            path.as_str(),
-        )?);
+        relative_paths.push(repository.workspace_path(repository_path.as_ref(), path.as_str())?);
     }
 
     Ok(relative_paths)

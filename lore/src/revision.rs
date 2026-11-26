@@ -997,7 +997,7 @@ async fn diff_impl(
 ) -> Result<(), revision::diff::DiffError> {
     let paths = if !args.paths.is_empty() {
         Some(
-            convert_user_paths(repository.require_path()?, args.paths)
+            convert_user_paths(&repository, repository.require_path()?, args.paths)
                 .forward::<revision::diff::DiffError>("invalid path argument")?,
         )
     } else {

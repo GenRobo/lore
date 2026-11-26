@@ -20,7 +20,6 @@ use crate::stage::stage_delete;
 use crate::state;
 use crate::store::StoreObliterateStats;
 use crate::util;
-use crate::util::path::RelativePath;
 
 /// Data for the event emitted when file content is obliterated.
 #[repr(C)]
@@ -105,7 +104,8 @@ pub async fn obliterate_file(
     token: &RepositoryWriteToken,
     path: String,
 ) -> Result<(), ObliterateError> {
-    let relative_path = RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
+    let relative_path = repository
+        .workspace_path(repository.require_path()?, path.as_str())
         .forward::<ObliterateError>("resolving user path")?;
 
     let (current_revision, _current_branch) = crate::instance::load_current_anchor(&repository)

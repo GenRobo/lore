@@ -12,7 +12,6 @@ use crate::lore::execution_context;
 use crate::metadata;
 use crate::repository::RepositoryContext;
 use crate::revision;
-use crate::util::path::RelativePath;
 
 pub async fn get_revision(
     repository: Arc<RepositoryContext>,
@@ -76,7 +75,8 @@ pub async fn get_file(
             .unwrap_or(current_revision)
     };
 
-    let relative_path = RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
+    let relative_path = repository
+        .workspace_path(repository.require_path()?, path.as_str())
         .forward::<MetadataErrors>("resolving user path")?;
 
     if let Some(metadata) =

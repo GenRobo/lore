@@ -96,7 +96,7 @@ async fn info_impl(
     args: LoreFileInfoArgs,
 ) -> Result<(), file::info::InfoError> {
     let paths = {
-        convert_user_paths(repository.require_path()?, args.paths)
+        convert_user_paths(&repository, repository.require_path()?, args.paths)
             .forward::<file::info::InfoError>("Invalid path")?
     };
 
@@ -171,7 +171,7 @@ async fn diff_impl(
     args: LoreFileDiffArgs,
 ) -> Result<(), file::diff::DiffError> {
     let paths = if !args.paths.is_empty() {
-        convert_user_paths(repository.require_path()?, args.paths)
+        convert_user_paths(&repository, repository.require_path()?, args.paths)
             .forward::<file::diff::DiffError>("Invalid path")?
     } else {
         vec![]

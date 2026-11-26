@@ -28,7 +28,6 @@ use crate::path::emit_path_ignore;
 use crate::repository::RepositoryContext;
 use crate::runtime::execution_context;
 use crate::state;
-use crate::util::path::RelativePath;
 
 #[derive(Clone, Debug)]
 pub struct StatusOptions {
@@ -151,9 +150,9 @@ pub async fn status(
     lore_debug!("Inspecting {} path(s)", options.paths.len());
     let force = execution_context().globals().force();
     for path in options.paths.as_slice().iter() {
-        let relative_path =
-            RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
-                .forward_with::<StatusError, _>(|| format!("Invalid path: {}", path.as_str()))?;
+        let relative_path = repository
+            .workspace_path(repository.require_path()?, path.as_str())
+            .forward_with::<StatusError, _>(|| format!("Invalid path: {}", path.as_str()))?;
 
         if !force
             && repository

@@ -12,7 +12,6 @@ use crate::lore::Address;
 use crate::repository::RepositoryContext;
 use crate::state;
 use crate::store::StoreMatch;
-use crate::util::path::RelativePath;
 
 /// Data for the event reporting the stored representation of file content.
 #[repr(C)]
@@ -82,7 +81,8 @@ pub enum DumpError {
 impl crate::event::EventError for DumpError {}
 
 pub async fn dump_file(repository: Arc<RepositoryContext>, path: String) -> Result<(), DumpError> {
-    let relative_path = RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
+    let relative_path = repository
+        .workspace_path(repository.require_path()?, path.as_str())
         .forward::<DumpError>("invalid path")?;
 
     let (current_revision, _current_branch) = crate::instance::load_current_anchor(&repository)

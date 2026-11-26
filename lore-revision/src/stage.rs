@@ -2325,6 +2325,19 @@ pub(crate) async fn stage_from_parent_revision(
         return Err(StageError::internal("No merge in progress"));
     }
 
+    // In a sparse overlay a side is taken by its node in the tree, not by writing its file.
+    let lazy =
+        !state.is_cherry_pick() && !state.is_revert() && sync_lazy::is_sparse_overlay(&repository);
+    // There a path that names nothing of the merge fails the command instead of being
+    // passed over: nobody stands in the overlay, and a path taken for another one must not
+    // leave a command that did nothing looking like one that resolved it.
+    let passed_over = |path: &str, why: &str| -> Result<(), StageError> {
+        if lazy {
+            return Err(sync_lazy::not_of_the_merge(path, why).into());
+        }
+        Ok(())
+    };
+
     // Link-paths need a separate helper that operates against each link's
     // own state (and updates the parent's pin afterwards).
     let mut parent_paths: Vec<LoreString> = Vec::new();
@@ -2342,6 +2355,11 @@ pub(crate) async fn stage_from_parent_revision(
             .find_node_link(repository.clone(), relative_path.as_str())
             .await
             .unwrap_or_default();
+        // A path that is not in the state comes back as the default link: the root, in no
+        // repository, which is then taken for a path into a linked one.
+        if node_link.node == ROOT_NODE && !relative_path.is_empty() {
+            passed_over(path.as_str(), "the merge in progress has no such file")?;
+        }
         if node_link.is_valid_or_root() && node_link.repository != repository.id {
             link_paths.push(path.clone());
         } else {
@@ -2412,6 +2430,7 @@ pub(crate) async fn stage_from_parent_revision(
         let Ok(relative_path) =
             repository.workspace_path(repository.require_path()?, path.as_str())
         else {
+            passed_over(path.as_str(), "it is not a path of this workspace")?;
             emit_path_ignore(path.as_str()).await;
             lore_debug!("Ignoring invalid path: {path}");
             continue;
@@ -2428,7 +2447,13 @@ pub(crate) async fn stage_from_parent_revision(
             .find_node_link(repository.clone(), relative_path.as_str())
             .await
             .unwrap_or_default();
+        // A path that is not in the state comes back as the default link, which is the
+        // root: it is then expanded as a directory that holds nothing by that name.
+        if node_link.node == ROOT_NODE && !relative_path.is_empty() {
+            passed_over(path.as_str(), "the merge in progress has no such file")?;
+        }
         if !node_link.is_valid_or_root() {
+            passed_over(path.as_str(), "the merge in progress has no such file")?;
             emit_path_ignore(path.as_str()).await;
             lore_debug!("Ignoring invalid path, does not exist in staged state: {path}");
             continue;
@@ -2453,6 +2478,7 @@ pub(crate) async fn stage_from_parent_revision(
             if node.is_staged_merge() {
                 resolved_paths.push(relative_path);
             } else {
+                passed_over(path.as_str(), "the merge in progress did not change it")?;
                 emit_path_ignore(path.as_str()).await;
                 lore_debug!("Ignoring invalid path, node is not a staged merge: {path}");
             }
@@ -2473,13 +2499,9 @@ pub(crate) async fn stage_from_parent_revision(
         }
     }
 
-    // In a sparse overlay a side is taken by its node in the tree, not by writing its file.
-    // What the mount serves at each of these paths changes with it: a file that is open
-    // there would be read across the change, so it fails the command before anything is
-    // staged.
-    let lazy = !state.is_cherry_pick()
-        && !state.is_revert()
-        && sync_lazy::is_sparse_overlay(&repository);
+    // What the mount serves at each of these paths changes with the side that is taken: a
+    // file that is open there would be read across the change, so it fails the command
+    // before anything is staged.
     if lazy && repository.serves_sparse_overlay() {
         let open: std::collections::HashSet<String> = sync_lazy::open_through_mount()
             .forward::<StageError>("Cannot resolve the merge")?
@@ -2904,7 +2926,7 @@ pub(crate) async fn stage_link_paths_from_parent_revision(
 
     for path in paths.as_slice().iter() {
         let Ok(relative_path) =
-            RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
+            repository.workspace_path(repository.require_path()?, path.as_str())
         else {
             emit_path_ignore(path.as_str()).await;
             lore_debug!("Ignoring invalid path: {path}");

@@ -199,7 +199,8 @@ async fn set_file_task(
     formats: &[MetadataType],
     events: bool,
 ) -> Result<(), SetError> {
-    let relative_path = RelativePath::new_from_user_path(repository.require_path()?, path)
+    let relative_path = repository
+        .workspace_path(repository.require_path()?, path)
         .internal("Invalid path")?;
 
     let node_link = state

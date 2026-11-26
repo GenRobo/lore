@@ -683,10 +683,15 @@ impl RelativePathBuf {
         }
         let repository_path = clean(repository_path.display().to_string()).to_lowercase();
 
-        if !absolute_path
-            .to_lowercase()
-            .starts_with(repository_path.as_str())
-        {
+        // The path is inside when the repository path is a prefix of it that ends where one
+        // of its components ends: `/work/props-repo/a.bin` is not inside `/work/props`.
+        let lower = absolute_path.to_lowercase();
+        let inside = lower
+            .strip_prefix(repository_path.as_str())
+            .is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with('/') || repository_path.ends_with('/')
+            });
+        if !inside {
             return Err(InvalidPath {
                 path: absolute_path,
             }
@@ -948,6 +953,23 @@ mod tests {
         fn case_insensitive() {
             // new_from_user_path lowercases both sides before comparing.
             assert!(is_path_inside_repository(Path::new("/A/B"), "/a/b/x.txt",));
+        }
+
+        #[test]
+        fn a_sibling_whose_name_starts_with_the_repository_name_is_outside() {
+            assert!(!is_path_inside_repository(
+                Path::new("/work/props"),
+                "/work/props-repo/a.bin",
+            ));
+            assert!(!is_path_inside_repository(
+                Path::new("/work/props"),
+                "/work/props.bak",
+            ));
+            assert!(is_path_inside_repository(
+                Path::new("/work/props"),
+                "/work/props/a.bin",
+            ));
+            assert!(is_path_inside_repository(Path::new("/"), "/a.bin"));
         }
     }
 }

@@ -18,7 +18,6 @@ use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::state;
 use crate::state::State;
-use crate::util::path::RelativePath;
 
 /// A `(dependency_path, tags)` pair.
 pub type DepSpec<'a> = (&'a str, &'a [&'a str]);
@@ -163,7 +162,8 @@ pub async fn resolve_path(
     state: &State,
     path: &str,
 ) -> Result<NodeID, DependencyError> {
-    let relative_path = RelativePath::new_from_user_path(repository.require_path()?, path)
+    let relative_path = repository
+        .workspace_path(repository.require_path()?, path)
         .map_err(|_e| FileNotFound {
             resource: path.to_string(),
         })?;

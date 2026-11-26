@@ -108,7 +108,7 @@ async fn try_stage_path(
     path: &LoreString,
 ) -> Option<RelativePath> {
     let repository_path = repository.require_path().ok()?;
-    if let Ok(relative_path) = RelativePath::new_from_user_path(repository_path, path.as_str()) {
+    if let Ok(relative_path) = repository.workspace_path(repository_path, path.as_str()) {
         return Some(relative_path);
     }
     // A relative path that does not resolve under the working tree from the current
@@ -742,10 +742,11 @@ pub async fn stage_move(
 ) -> Result<Hash, StageError> {
     event::LoreEvent::FileStageBegin(LoreFileStageBeginEventData { path_count: 1 }).send();
 
-    let from_path =
-        RelativePath::new_from_user_path(repository.require_path()?, from_path.as_str())
-            .forward::<StageError>(&format!("Invalid path {from_path}"))?;
-    let to_path = RelativePath::new_from_user_path(repository.require_path()?, to_path.as_str())
+    let from_path = repository
+        .workspace_path(repository.require_path()?, from_path.as_str())
+        .forward::<StageError>(&format!("Invalid path {from_path}"))?;
+    let to_path = repository
+        .workspace_path(repository.require_path()?, to_path.as_str())
         .forward::<StageError>(&format!("Invalid path {to_path}"))?;
     lore_debug!(
         "Stage move {} -> {} in repository {}",
