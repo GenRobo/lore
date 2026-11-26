@@ -305,6 +305,29 @@ fn ensure_destructive_sync_allowed(repository: &RepositoryContext) -> Result<(),
     Ok(())
 }
 
+/// The transition of a workspace that realizes nothing: the one the process serving a
+/// projection makes with its provider, or that of an overlay.
+async fn lazy_transition(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    state_current: Arc<State>,
+    state_target: Arc<State>,
+    options: &SyncOptions,
+) -> Result<sync_lazy::LazyTracking, SyncError> {
+    #[cfg(all(target_family = "windows", feature = "vfs"))]
+    if repository.serves_projection() {
+        return crate::revision::sync_projected::transition(
+            repository,
+            token,
+            state_current,
+            state_target,
+            options,
+        )
+        .await;
+    }
+    sync_lazy::transition(repository, token, state_current, state_target, options).await
+}
+
 pub async fn sync(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -650,7 +673,7 @@ pub async fn sync(
 
     let state_synced = state_target.clone();
     let result = if lazy {
-        Box::pin(sync_lazy::transition(
+        Box::pin(lazy_transition(
             repository.clone(),
             token,
             state_current,

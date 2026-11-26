@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::BufRead;
@@ -9,9 +10,11 @@ use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
+use std::path::PathBuf;
 use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -20,13 +23,17 @@ use futures::future::BoxFuture;
 use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::runtime::runtime;
+use parking_lot::Condvar;
 use parking_lot::Mutex;
+use parking_lot::RwLock;
+use parking_lot::RwLockReadGuard;
 use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
 use windows_sys::Win32;
 use windows_sys::Win32::Storage::ProjectedFileSystem;
 
 use crate::change::FileAction;
+use crate::filter::FilterMode;
 use crate::interface::ExecutionContext;
 use crate::lore::Context;
 use crate::lore::Hash;
@@ -43,7 +50,7 @@ use crate::vfs::core;
 use crate::vfs::core::EntryKind;
 use crate::vfs::core::ResolvedNode;
 
-const DOT_PROJFSID: &str = ".projfsid";
+pub(crate) const DOT_PROJFSID: &str = ".projfsid";
 
 #[repr(transparent)]
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -112,6 +119,7 @@ struct InstanceContext {
     /// entry reappearing. Local deletes through the mount are additionally tombstoned on disk
     /// by ProjFS itself, which is what persists them across remounts.
     hidden: Arc<Mutex<HashSet<String>>>,
+    shared: Arc<MountState>,
 }
 
 impl InstanceContext {
@@ -124,6 +132,275 @@ impl InstanceContext {
     fn is_hidden(&self, relative: &str) -> bool {
         self.hidden.lock().contains(relative)
     }
+}
+
+/// Tells whether a move to another revision changes what the workspace holds at a path.
+/// `true` also when that cannot be told.
+pub(crate) type Changes = Arc<dyn Fn(String) -> BoxFuture<'static, bool> + Send + Sync>;
+
+enum Transition {
+    Idle,
+    /// A command is moving the workspace to another revision. Until it ends, a path the move
+    /// changes is not answered from the projection: the answer would be of the revision the
+    /// workspace is leaving.
+    Moving(Changes),
+    /// What is on disk is no longer known to match the revision the workspace is at.
+    Failed(String),
+}
+
+/// A file or directory other processes hold handles to.
+struct Open {
+    /// As its first opener spelled it.
+    path: String,
+    directory: bool,
+    handles: usize,
+}
+
+/// What the `ProjFS` callbacks and the commands the owner runs agree on.
+struct MountState {
+    /// Held shared by a callback from the moment it reads the projection until it has
+    /// answered, and exclusively while the projection is replaced: an answer made from the
+    /// old revision is on disk before the new one is served, where the replacement finds it.
+    epoch: RwLock<()>,
+    transition: Mutex<Transition>,
+    /// Signalled when a move ends.
+    moved: Condvar,
+    /// By lowercased workspace path. `ProjFS` tells of every handle another process opens
+    /// before that process is given it, and of its close.
+    opens: Mutex<HashMap<String, Open>>,
+    /// Nonzero while the owner lists what is on disk: its own enumerations then project
+    /// nothing, so what a listing returns is exactly what the directory holds.
+    disk_only: AtomicUsize,
+}
+
+impl MountState {
+    fn opened(&self, path: &str, directory: bool) {
+        self.opens
+            .lock()
+            .entry(path.to_lowercase())
+            .or_insert_with(|| Open {
+                path: path.to_owned(),
+                directory,
+                handles: 0,
+            })
+            .handles += 1;
+    }
+
+    /// A close with no open on record is of a handle older than the mount.
+    fn closed(&self, path: &str) {
+        let mut opens = self.opens.lock();
+        let key = path.to_lowercase();
+        if let Some(open) = opens.get_mut(&key) {
+            open.handles -= 1;
+            if open.handles == 0 {
+                opens.remove(&key);
+            }
+        }
+    }
+
+    /// A handle keeps following its file: closes are reported under the new name, also for
+    /// everything beneath a renamed directory.
+    fn renamed(&self, from: &str, to: &str) {
+        let mut opens = self.opens.lock();
+        let from_key = from.to_lowercase();
+        let beneath = format!("{from_key}/");
+        let moved: Vec<String> = opens
+            .keys()
+            .filter(|key| **key == from_key || key.starts_with(&beneath))
+            .cloned()
+            .collect();
+        for key in moved {
+            let Some(mut open) = opens.remove(&key) else {
+                continue;
+            };
+            // Renamed out of the mount: its close is no longer reported.
+            if to.is_empty() {
+                continue;
+            }
+            open.path = format!("{to}{}", &open.path[from.len()..]);
+            match opens.entry(open.path.to_lowercase()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().handles += open.handles;
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(open);
+                }
+            }
+        }
+    }
+
+    fn is_open(&self, path: &str) -> bool {
+        self.opens.lock().contains_key(&path.to_lowercase())
+    }
+
+    fn failure(&self) -> Option<String> {
+        match &*self.transition.lock() {
+            Transition::Failed(reason) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// What `ProjFS` holds on disk for a file or directory of the workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileState {
+    /// A stand-in for what the provider projected at the time it was created, with or
+    /// without the content. It still stands for that as long as nothing renamed it.
+    Placeholder,
+    /// A placeholder whose timestamps or attributes were changed.
+    DirtyPlaceholder,
+    /// Local content: written, created or copied here.
+    Full,
+}
+
+/// An entry that exists on disk, as opposed to one the provider only projects.
+pub(crate) struct OnDisk {
+    /// Workspace path, with forward slashes.
+    pub path: String,
+    pub directory: bool,
+    pub state: FileState,
+}
+
+/// What [`Provider::remove`] found.
+#[derive(Debug)]
+pub(crate) enum Removed {
+    /// Nothing is on disk there.
+    Absent,
+    Deleted,
+    /// Something is there that the flags given do not allow to be removed. The causes are
+    /// those of `PRJ_UPDATE_FAILURE_CAUSES`.
+    Local(i32),
+    /// A directory that still holds something on disk.
+    NotEmpty,
+    Failed(String),
+}
+
+pub(crate) const ALLOW_NONE: i32 = ProjectedFileSystem::PRJ_UPDATE_NONE;
+pub(crate) const ALLOW_DIRTY_METADATA: i32 = ProjectedFileSystem::PRJ_UPDATE_ALLOW_DIRTY_METADATA;
+pub(crate) const ALLOW_DIRTY_DATA: i32 = ProjectedFileSystem::PRJ_UPDATE_ALLOW_DIRTY_DATA;
+pub(crate) const ALLOW_TOMBSTONE: i32 = ProjectedFileSystem::PRJ_UPDATE_ALLOW_TOMBSTONE;
+pub(crate) const ALLOW_READ_ONLY: i32 = ProjectedFileSystem::PRJ_UPDATE_ALLOW_READ_ONLY;
+pub(crate) const CAUSE_DIRTY_DATA: i32 = ProjectedFileSystem::PRJ_UPDATE_FAILURE_CAUSE_DIRTY_DATA;
+pub(crate) const CAUSE_TOMBSTONE: i32 = ProjectedFileSystem::PRJ_UPDATE_FAILURE_CAUSE_TOMBSTONE;
+
+/// Handles that keep every other process from opening the entries a move replaces, held
+/// from the moment the move is found possible until the entries are gone.
+///
+/// `ProjFS` reports an open after the fact and cannot refuse it, and it replaces a file
+/// under a handle that shares deletion: the reader would go on reading the old revision.
+/// A handle with delete access that shares only deletion is what stops that. It cannot be
+/// opened while any other handle can read or write the file, no handle that can is opened
+/// while it is held, and `ProjFS` can still remove the entry beneath it.
+pub(crate) struct Held(#[allow(dead_code)] Vec<File>);
+
+fn fence_entry(path: &Path) -> std::io::Result<File> {
+    std::fs::OpenOptions::new()
+        .access_mode(Win32::Storage::FileSystem::DELETE)
+        .share_mode(Win32::Storage::FileSystem::FILE_SHARE_DELETE)
+        .custom_flags(
+            Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS
+                | Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+        .open(path)
+}
+
+/// Whether some handle to the file can write it, or keeps everyone else from reading it:
+/// either way its content cannot be recorded now. Opening it for reading while refusing to
+/// share it with writers fails exactly then.
+fn open_for_writing(path: &Path) -> bool {
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(
+            Win32::Storage::FileSystem::FILE_SHARE_READ
+                | Win32::Storage::FileSystem::FILE_SHARE_DELETE,
+        )
+        .custom_flags(Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path);
+    match opened {
+        Ok(_) => false,
+        // Closed and deleted since it was reported open.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+/// What `ProjFS` holds on disk at `path`; `None` when nothing is there.
+fn on_disk_state(path: &Path) -> Result<Option<FileState>, String> {
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut state = 0;
+    // Safety: Win32 API call with a valid, null-terminated path
+    let result = unsafe { ProjectedFileSystem::PrjGetOnDiskFileState(wide.as_ptr(), &mut state) };
+    if result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND {
+        return Ok(None);
+    }
+    if result != 0 {
+        return Err(format!(
+            "Cannot tell what {} is on disk: {}",
+            path.display(),
+            Win32Error::from(result)
+        ));
+    }
+    if state & ProjectedFileSystem::PRJ_FILE_STATE_TOMBSTONE != 0 {
+        return Ok(None);
+    }
+    // An entry of a directory that was created here has no state of its own.
+    if state == 0 || state & ProjectedFileSystem::PRJ_FILE_STATE_FULL != 0 {
+        return Ok(Some(FileState::Full));
+    }
+    if state & ProjectedFileSystem::PRJ_FILE_STATE_DIRTY_PLACEHOLDER != 0 {
+        return Ok(Some(FileState::DirtyPlaceholder));
+    }
+    Ok(Some(FileState::Placeholder))
+}
+
+/// Everything beneath `root` that is on disk, with its state. Run while the provider's own
+/// enumerations project nothing. A directory created here that the workspace's filters
+/// exclude is not entered: nothing of the projection can be inside it.
+fn walk_disk(
+    root: &Path,
+    repository: &RepositoryContext,
+    filter_mode: FilterMode,
+) -> Result<Vec<OnDisk>, String> {
+    let mut found = Vec::new();
+    let mut pending = vec![String::new()];
+    while let Some(directory) = pending.pop() {
+        let absolute = if directory.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&directory)
+        };
+        let failed = |err: std::io::Error| format!("Cannot list {}: {err}", absolute.display());
+        for entry in std::fs::read_dir(&absolute).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            // A name that is not valid Unicode cannot be a workspace path.
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let path = join_path(&directory, &name);
+            if is_internal_path(&path) {
+                continue;
+            }
+            let is_directory = entry.file_type().map_err(failed)?.is_dir();
+            let Some(state) = on_disk_state(&entry.path())? else {
+                continue;
+            };
+            if is_directory {
+                let excluded = state == FileState::Full
+                    && RelativePath::new_from_initial_path(&path)
+                        .is_ok_and(|path| repository.filter.excludes(&path, true, filter_mode));
+                if excluded {
+                    continue;
+                }
+                pending.push(path.clone());
+            }
+            found.push(OnDisk {
+                path,
+                directory: is_directory,
+                state,
+            });
+        }
+    }
+    Ok(found)
 }
 
 struct EnumerationEntry {
@@ -188,6 +465,9 @@ pub fn serve(
     if repository.try_write_token().is_none() {
         return Err("ProjectedFS workspace requires a writable owner context".to_string());
     }
+    // The files of the workspace are written by other programs while this process records
+    // them: it reads a file only while none of them holds it open for writing.
+    lore_storage::defragment::exclude_writers();
 
     let file_log = if let Ok(value) = std::env::var("LORE_VIRTUAL_FILE_LOG") {
         if value == "1" && prefetch.is_none() {
@@ -318,16 +598,37 @@ pub fn serve(
         CancelCommandCallback: None,
     };
 
-    // Subscribe only to changes; a read or metadata query does not dirty the workspace.
+    // Changes dirty the workspace. Opens and closes are counted: a command must know which
+    // files other processes hold. Neither the store beneath the dot directory nor a git
+    // repository's own directory at the root is part of the workspace, and git reads and
+    // writes its directory far too often to be told of each time.
     let notification_root: Vec<u16> = vec![0];
-    let mut notification_mappings = [ProjectedFileSystem::PRJ_NOTIFICATION_MAPPING {
-        NotificationBitMask: ProjectedFileSystem::PRJ_NOTIFY_NEW_FILE_CREATED
-            | ProjectedFileSystem::PRJ_NOTIFY_FILE_OVERWRITTEN
-            | ProjectedFileSystem::PRJ_NOTIFY_FILE_RENAMED
-            | ProjectedFileSystem::PRJ_NOTIFY_FILE_HANDLE_CLOSED_FILE_MODIFIED
-            | ProjectedFileSystem::PRJ_NOTIFY_FILE_HANDLE_CLOSED_FILE_DELETED,
-        NotificationRoot: notification_root.as_ptr(),
-    }];
+    let internal_root: Vec<u16> = crate::repository::RepositoryFormat::detect(&mountpoint)
+        .dot_dir()
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let git_root: Vec<u16> = DOT_GIT.encode_utf16().chain(Some(0)).collect();
+    let mut notification_mappings = [
+        ProjectedFileSystem::PRJ_NOTIFICATION_MAPPING {
+            NotificationBitMask: ProjectedFileSystem::PRJ_NOTIFY_FILE_OPENED
+                | ProjectedFileSystem::PRJ_NOTIFY_NEW_FILE_CREATED
+                | ProjectedFileSystem::PRJ_NOTIFY_FILE_OVERWRITTEN
+                | ProjectedFileSystem::PRJ_NOTIFY_FILE_RENAMED
+                | ProjectedFileSystem::PRJ_NOTIFY_FILE_HANDLE_CLOSED_NO_MODIFICATION
+                | ProjectedFileSystem::PRJ_NOTIFY_FILE_HANDLE_CLOSED_FILE_MODIFIED
+                | ProjectedFileSystem::PRJ_NOTIFY_FILE_HANDLE_CLOSED_FILE_DELETED,
+            NotificationRoot: notification_root.as_ptr(),
+        },
+        ProjectedFileSystem::PRJ_NOTIFICATION_MAPPING {
+            NotificationBitMask: ProjectedFileSystem::PRJ_NOTIFY_SUPPRESS_NOTIFICATIONS,
+            NotificationRoot: internal_root.as_ptr(),
+        },
+        ProjectedFileSystem::PRJ_NOTIFICATION_MAPPING {
+            NotificationBitMask: ProjectedFileSystem::PRJ_NOTIFY_SUPPRESS_NOTIFICATIONS,
+            NotificationRoot: git_root.as_ptr(),
+        },
+    ];
 
     let capped_core_count = std::cmp::min(
         32,
@@ -386,6 +687,13 @@ pub fn serve(
         file_log,
         pending: Arc::default(),
         hidden,
+        shared: Arc::new(MountState {
+            epoch: RwLock::new(()),
+            transition: Mutex::new(Transition::Idle),
+            moved: Condvar::new(),
+            opens: Mutex::default(),
+            disk_only: AtomicUsize::new(0),
+        }),
     };
 
     // Safety: Win32 API call, all passed in raw pointers are valid
@@ -424,11 +732,39 @@ pub fn serve(
     let gate = Arc::new(tokio::sync::Mutex::new(()));
     let provider = Arc::new(Provider {
         instance,
+        instance_id: instance_context.instance_info.InstanceID,
         repository: repository.clone(),
+        root: mountpoint.clone(),
+        record: id_path.with_file_name(CACHED_REVISION),
+        recorded: Mutex::new(None),
         layers: instance_context.layers.clone(),
         hidden: instance_context.hidden.clone(),
         pending: instance_context.pending.clone(),
+        shared: instance_context.shared.clone(),
     });
+
+    // What is on disk was made for the revision on record. If that is not the revision the
+    // workspace is at (a move that did not end, anchors moved while nothing served the
+    // mount, a mountpoint older than the record), a placeholder may stand for content the
+    // workspace has left. Nothing is served, and no command answered, before that is put
+    // right.
+    let repair = {
+        let provider = provider.clone();
+        let execution = instance_context.execution.clone();
+        std::thread::spawn(move || {
+            runtime().block_on(LORE_CONTEXT.scope(execution, provider.vouch()))
+        })
+        .join()
+        .unwrap_or_else(|_| Err("the check panicked".to_string()))
+    };
+    if let Err(err) = repair {
+        unsafe { ProjectedFileSystem::PrjStopVirtualizing(instance.0) };
+        return Err(format!(
+            "The mountpoint holds files of another revision than the workspace is at, and \
+             they could not be replaced: {err}. Close the programs that use its files and \
+             mount it again"
+        ));
+    }
     let owner = match served::open(served::Owner {
         repository: repository.clone(),
         mountpoint: mountpoint.clone(),
@@ -493,7 +829,7 @@ pub fn serve(
     let poller_result = poller.join();
     // StopVirtualizing waits for outstanding callbacks; no paths can be enqueued afterwards.
     unsafe { ProjectedFileSystem::PrjStopVirtualizing(instance.0) };
-    if !provider.pending.lock().is_empty() {
+    if provider.shared.failure().is_none() && !provider.pending.lock().is_empty() {
         // Catch any final writes that raced StopVirtualizing after the live shutdown flush.
         let execution = instance_context.execution.clone();
         std::thread::spawn(move || {
@@ -578,21 +914,45 @@ struct InstanceHandle(ProjectedFileSystem::PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT)
 unsafe impl Send for InstanceHandle {}
 unsafe impl Sync for InstanceHandle {}
 
-struct Provider {
+/// The file in the dot directory that records the revision the placeholders on disk were
+/// made for. While a move replaces them it says so instead, from before the first one is
+/// replaced until the mount serves the revision it moved to.
+const CACHED_REVISION: &str = "projfs-revision";
+
+/// Open-for-write paths named in a command refusal; the rest are only counted.
+const MAX_REPORTED_OPEN: usize = 3;
+
+pub struct Provider {
     instance: InstanceHandle,
+    instance_id: windows_sys::core::GUID,
     repository: Arc<RepositoryContext>,
+    root: PathBuf,
+    record: PathBuf,
+    /// The revision on record, when this process wrote or verified it.
+    recorded: Mutex<Option<Hash>>,
     layers: Arc<Mutex<Arc<Vec<VirtualLayer>>>>,
     hidden: Arc<Mutex<HashSet<String>>>,
     pending: Arc<Mutex<HashSet<String>>>,
+    shared: Arc<MountState>,
 }
 
 impl Provider {
     // Classify the final filesystem state, not each handle transition. In particular a create
     // followed by a close remains an add, a reverted add disappears, and a directory rename
     // covers both subtrees. dirty_relative_paths stats only notified paths; it never reads
-    // clean projected file contents.
-    async fn drain(&self) -> Result<(), String> {
-        let pending = std::mem::take(&mut *self.pending.lock());
+    // clean projected file contents. A path in `defer` stays pending: its file is still open
+    // for writing, and what it holds is recorded once it is closed.
+    async fn drain(&self, defer: &[String]) -> Result<(), String> {
+        let mut pending = std::mem::take(&mut *self.pending.lock());
+        let deferred: Vec<String> = pending
+            .iter()
+            .filter(|path| defer.iter().any(|open| open.eq_ignore_ascii_case(path)))
+            .cloned()
+            .collect();
+        for path in &deferred {
+            pending.remove(path);
+        }
+        self.pending.lock().extend(deferred);
         if pending.is_empty() {
             return Ok(());
         }
@@ -617,31 +977,540 @@ impl Provider {
     /// Record the changes still pending and make the staged state durable: the last thing
     /// a mount does once no further notification can arrive.
     async fn flush(&self) -> Result<(), String> {
-        self.drain().await?;
+        self.drain(&[]).await?;
         self.repository
             .flush(true)
             .await
             .map_err(|err| err.to_string())
     }
 
-    async fn reconcile(&self) -> Result<(), String> {
-        reconcile_to_anchor(
-            self.instance,
-            &self.layers,
-            &self.hidden,
+    /// The files other processes hold open that one of them can write.
+    fn writers(&self) -> Vec<String> {
+        let open: Vec<String> = self
+            .shared
+            .opens
+            .lock()
+            .values()
+            .filter(|open| !open.directory)
+            .map(|open| open.path.clone())
+            .collect();
+        let mut writers: Vec<String> = open
+            .into_iter()
+            .filter(|path| open_for_writing(&self.root.join(path)))
+            .collect();
+        writers.sort_unstable();
+        writers
+    }
+
+    /// The workspace paths of the files and directories other processes hold open.
+    pub(crate) fn open_paths(&self) -> Vec<String> {
+        self.shared
+            .opens
+            .lock()
+            .values()
+            .map(|open| open.path.clone())
+            .collect()
+    }
+
+    /// Changes made through the mount that are not in the staged state yet.
+    pub(crate) fn unrecorded(&self) -> Vec<String> {
+        self.pending.lock().iter().cloned().collect()
+    }
+
+    /// The workspace is about to move to another revision. From here until the command
+    /// ends, a request of another process for a path `changes` names waits, and is then
+    /// answered from the revision the workspace moved to. Requests that found the mount
+    /// idle have been answered when this returns.
+    pub(crate) fn begin_move(&self, changes: Changes) -> Result<(), String> {
+        let _epoch = self.shared.epoch.write();
+        let mut transition = self.shared.transition.lock();
+        match &*transition {
+            Transition::Idle => {}
+            Transition::Moving(_) => {
+                return Err("the mount is already moving to another revision".into());
+            }
+            Transition::Failed(reason) => return Err(reason.clone()),
+        }
+        *transition = Transition::Moving(changes);
+        Ok(())
+    }
+
+    /// End the move under way, if there is one. A failure is kept: the mount answers no
+    /// other process and runs no command until it is mounted again.
+    fn end_move(&self, result: Result<(), String>) -> Result<(), String> {
+        let mut transition = self.shared.transition.lock();
+        match &result {
+            Ok(()) => {
+                if matches!(*transition, Transition::Moving(_)) {
+                    *transition = Transition::Idle;
+                }
+            }
+            Err(reason) => {
+                if !matches!(*transition, Transition::Failed(_)) {
+                    *transition = Transition::Failed(format!(
+                        "The mount no longer knows that what is on disk is of the revision \
+                         the workspace is at ({reason}); unmount it and mount it again"
+                    ));
+                }
+            }
+        }
+        self.shared.moved.notify_all();
+        result
+    }
+
+    /// Everything of the workspace that is on disk, with its state.
+    pub(crate) async fn on_disk(&self, filter_mode: FilterMode) -> Result<Vec<OnDisk>, String> {
+        struct DiskOnly(Arc<MountState>);
+        impl Drop for DiskOnly {
+            fn drop(&mut self) {
+                self.0.disk_only.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let root = self.root.clone();
+        let repository = self.repository.clone();
+        let shared = self.shared.clone();
+        lore_base::lore_spawn_blocking!(move || {
+            shared.disk_only.fetch_add(1, Ordering::SeqCst);
+            let _disk_only = DiskOnly(shared);
+            walk_disk(&root, &repository, filter_mode)
+        })
+        .await
+        .map_err(|err| format!("Listing the mount failed: {err}"))?
+    }
+
+    /// Keep every other process from opening the entries at `paths` until the returned
+    /// handles are dropped. Fails, naming the entry, when one of them is open now.
+    pub(crate) fn fence<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a str>,
+    ) -> Result<Held, (String, std::io::Error)> {
+        let mut handles = Vec::new();
+        for path in paths {
+            match fence_entry(&self.root.join(path)) {
+                Ok(handle) => handles.push(handle),
+                // Gone since it was listed: nothing left to replace.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err((path.to_owned(), err)),
+            }
+        }
+        Ok(Held(handles))
+    }
+
+    /// Record that a move away from `revision` is replacing what is on disk.
+    pub(crate) fn mark_move(&self, revision: Hash) -> Result<(), String> {
+        *self.recorded.lock() = None;
+        self.write_record(&format!("moving from {revision}"))
+            .map_err(|err| format!("Cannot record the move in {}: {err}", self.record.display()))
+    }
+
+    fn write_record(&self, content: &str) -> std::io::Result<()> {
+        let mut record = std::fs::File::create(&self.record)?;
+        record.write_all(content.as_bytes())?;
+        record.sync_all()
+    }
+
+    /// Record that what is on disk was made for the revision now projected.
+    fn record_revision(&self) {
+        let revision = self.layers.lock()[0].state.revision();
+        let mut recorded = self.recorded.lock();
+        if *recorded == Some(revision) {
+            return;
+        }
+        match self.write_record(&revision.to_string()) {
+            Ok(()) => *recorded = Some(revision),
+            // The next mount then replaces every placeholder: slower, never wrong.
+            Err(err) => lore_error!("Failed to write {}: {err}", self.record.display()),
+        }
+    }
+
+    /// Make sure, before anything is served, that the placeholders on disk were made for
+    /// the revision projected, or replace them.
+    async fn vouch(&self) -> Result<(), String> {
+        let revision = self.layers.lock()[0].state.revision();
+        let on_record = std::fs::read_to_string(&self.record).unwrap_or_default();
+        if on_record.trim() == revision.to_string() {
+            *self.recorded.lock() = Some(revision);
+            return Ok(());
+        }
+        let everything: Changes = Arc::new(|_| Box::pin(async { true }));
+        self.begin_move(everything)?;
+        let repaired = self.drop_placeholders().await;
+        self.end_move(repaired)?;
+        self.record_revision();
+        Ok(())
+    }
+
+    /// Remove what is on disk at a workspace path, as far as `allow` goes: with no flag
+    /// only an untouched placeholder, which leaves the path to be projected again. Nothing
+    /// is created for a path that has nothing on disk.
+    pub(crate) fn remove(&self, relative: &str, allow: i32) -> Removed {
+        let mut wide: Vec<u16> = relative.replace('/', "\\").encode_utf16().collect();
+        wide.push(0);
+        let mut cause = ProjectedFileSystem::PRJ_UPDATE_FAILURE_CAUSE_NONE;
+        // Safety: Win32 API call; the instance and path are valid
+        let result = unsafe {
+            ProjectedFileSystem::PrjDeleteFile(self.instance.0, wide.as_ptr(), allow, &mut cause)
+        };
+        match result {
+            0 => Removed::Deleted,
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Removed::Absent,
+            ERROR_DIR_NOT_EMPTY => Removed::NotEmpty,
+            ERROR_VIRTUALIZATION_INVALID_OPERATION
+                if cause != ProjectedFileSystem::PRJ_UPDATE_FAILURE_CAUSE_NONE =>
+            {
+                Removed::Local(cause)
+            }
+            _ => Removed::Failed(Win32Error::from(result).to_string()),
+        }
+    }
+
+    /// Make a placeholder a file in its own right, with its content on disk. One that was
+    /// renamed still fetches its content under the name it was created with, which the
+    /// next revision may no longer hold.
+    pub(crate) fn materialize(&self, relative: &str) -> Result<(), String> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.root.join(relative))
+            .map(|_| ())
+            .map_err(|err| format!("Cannot bring the content of {relative} to disk: {err}"))
+    }
+
+    /// Have a directory that was created here show what the projection holds at its path.
+    pub(crate) fn project_into(&self, relative: &str) -> Result<(), String> {
+        let wide = |path: &Path| -> Vec<u16> {
+            path.as_os_str().encode_wide().chain(Some(0)).collect()
+        };
+        let version = ProjectedFileSystem::PRJ_PLACEHOLDER_VERSION_INFO::default();
+        // Safety: Win32 API call; the paths are null-terminated and the pointers valid
+        let result = unsafe {
+            ProjectedFileSystem::PrjMarkDirectoryAsPlaceholder(
+                wide(&self.root).as_ptr(),
+                wide(&self.root.join(relative.replace('/', "\\"))).as_ptr(),
+                &version,
+                &self.instance_id,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "Cannot project into the directory {relative}: {}",
+                Win32Error::from(result)
+            ))
+        }
+    }
+
+    /// Remove from disk what stands for content the workspace is no longer at, at the
+    /// paths that differ between `old` and the revision now projected: an untouched
+    /// placeholder, a deletion mark nothing tracks any more, a directory the revision no
+    /// longer has. Local content stays. Anything that cannot be removed is an error: it
+    /// would be served as the new revision's.
+    async fn replace_stale(&self, old: Arc<State>, new: Arc<State>) -> Result<(), String> {
+        let changes = crate::state::diff_collect(
             self.repository.clone(),
+            old,
+            self.repository.clone(),
+            new,
+            None,
+            FilterMode::empty(),
         )
         .await
+        .map_err(|err| err.to_string())?;
+        let mut paths: Vec<String> = Vec::with_capacity(changes.len());
+        for change in &changes {
+            paths.push(change.path.as_str().to_owned());
+            if change.action == FileAction::Move
+                && let Some(from) = change.from_path.as_ref()
+            {
+                paths.push(from.as_str().to_owned());
+            }
+        }
+        // Entries before the directories that hold them.
+        paths.sort_unstable_by(|a, b| b.cmp(a));
+        paths.dedup();
+
+        let layers = self.layers.lock().clone();
+        // After a move, an entry that cannot be removed would be served as the new revision's:
+        // an error. After a commit, what is at the paths it recorded is what it recorded
+        // there (a file written here, a placeholder renamed to the path) or the mark of a
+        // deletion it recorded: nothing stale, and nothing to fail the mount for.
+        let moving = matches!(*self.shared.transition.lock(), Transition::Moving(_));
+        let failed = |path: &str, reason: &str| -> Result<(), String> {
+            let message = format!(
+                "{path} is still on disk as the revision the workspace left had it ({reason})"
+            );
+            if moving {
+                return Err(message);
+            }
+            lore_debug!("Reconcile: {message}");
+            Ok(())
+        };
+        let mut directories: Vec<&str> = Vec::new();
+        for path in &paths {
+            let mut parent = path.as_str();
+            while let Some((ancestor, _)) = parent.rsplit_once('/') {
+                directories.push(ancestor);
+                parent = ancestor;
+            }
+            match self.remove(path, ALLOW_NONE) {
+                Removed::Absent => {}
+                Removed::Deleted => {
+                    // Whoever opened it holds the old revision's file.
+                    if moving && self.shared.is_open(path) {
+                        failed(path, "it was opened while the workspace moved")?;
+                    }
+                }
+                Removed::Local(cause) if cause & CAUSE_TOMBSTONE != 0 => {
+                    // A deletion that is still tracked hides what the revision has there.
+                    let tracked = self.hidden.lock().contains(path)
+                        && core::resolve(&layers, path).await.is_some();
+                    if !tracked
+                        && let Removed::Failed(reason) =
+                            self.remove(path, ALLOW_TOMBSTONE).describe()
+                    {
+                        failed(path, &reason)?;
+                    }
+                }
+                // Local content: it is compared with the revision like any other edit.
+                Removed::Local(cause) if cause & CAUSE_DIRTY_DATA != 0 => {}
+                Removed::Local(_) => {
+                    // A placeholder whose timestamps were changed: a file's content is
+                    // still the old revision's. A directory is replaced below.
+                    let is_directory = std::fs::symlink_metadata(self.root.join(path))
+                        .is_ok_and(|metadata| metadata.is_dir());
+                    if !is_directory
+                        && let Removed::Failed(reason) =
+                            self.remove(path, ALLOW_DIRTY_METADATA).describe()
+                    {
+                        failed(path, &reason)?;
+                    }
+                }
+                // A directory is replaced below, once what it held is gone.
+                Removed::NotEmpty => directories.push(path.as_str()),
+                Removed::Failed(reason) => failed(path, &reason)?,
+            }
+        }
+
+        // Directories the revision no longer has, the deepest first. One that still holds
+        // local files stays, unless the revision has a file at its path.
+        directories.sort_unstable_by(|a, b| b.cmp(a));
+        directories.dedup();
+        for directory in directories {
+            let resolved = core::try_resolve(&layers, directory)
+                .await
+                .map_err(|err| err.to_string())?;
+            if resolved
+                .as_ref()
+                .is_some_and(|node| node.kind() == EntryKind::Directory)
+            {
+                continue;
+            }
+            match self.remove(directory, ALLOW_DIRTY_METADATA | ALLOW_TOMBSTONE) {
+                Removed::Absent | Removed::Deleted => {}
+                Removed::NotEmpty | Removed::Local(_) if resolved.is_none() => {}
+                Removed::NotEmpty | Removed::Local(_) => {
+                    failed(directory, "a directory with local files in it")?;
+                }
+                Removed::Failed(reason) => failed(directory, &reason)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Bring the projection and what is on disk up to date with the anchors.
+    async fn reconcile(&self) -> Result<(), String> {
+        let (current, _staged, _branch) =
+            State::deserialize_current_and_staged(self.repository.clone())
+                .await
+                .map_err(|err| err.to_string())?;
+        let new_revision = current.revision();
+        let old_state = self.layers.lock()[0].state.clone();
+        // An unset anchor means "no persisted revision", never "reconcile to empty".
+        let advance = !new_revision.is_zero() && old_state.revision() != new_revision;
+
+        // Deletions staged against the anchor stay hidden from the projection, and so do
+        // the ones made through the mount that are not recorded yet.
+        let deleted: HashSet<String> = core::staged_delete_paths(self.repository.clone())
+            .await
+            .into_iter()
+            .collect();
+        let replace_hidden = || {
+            let pending = self.pending.lock();
+            let mut hidden = self.hidden.lock();
+            hidden.retain(|path| pending.contains(path));
+            hidden.extend(deleted.iter().cloned());
+        };
+        if !advance {
+            replace_hidden();
+            return Ok(());
+        }
+
+        // The projection is replaced only once every callback answering from the old one
+        // has replied: what such an answer left on disk is found below.
+        {
+            let _epoch = self.shared.epoch.write();
+            let mut guard = self.layers.lock();
+            let mut updated = (**guard).clone();
+            if let Some(base) = updated.first_mut() {
+                base.state = current.clone();
+            }
+            *guard = Arc::new(updated);
+        }
+        replace_hidden();
+        self.replace_stale(old_state, current).await?;
+        lore_info!("VFS mount reconciled to revision {new_revision}");
+        Ok(())
+    }
+
+    /// Drop every placeholder that caches a file of the projection, so that each is created
+    /// again from the revision the workspace is at. Local content stays as it is, and so
+    /// does a placeholder that was renamed: it is a local file, at a path the revision does
+    /// not have or one a tracked change covers.
+    async fn drop_placeholders(&self) -> Result<(), String> {
+        let mut disk = self.on_disk(FilterMode::Full).await?;
+        // Entries before the directories that hold them.
+        disk.sort_unstable_by(|a, b| b.path.cmp(&a.path));
+        let layers = self.layers.lock().clone();
+        let mut tracked: HashSet<String> = HashSet::new();
+        if let Ok((_current, Some(staged), _branch)) =
+            State::deserialize_current_and_staged(self.repository.clone()).await
+        {
+            let paths = staged
+                .collect_dirty_paths(
+                    self.repository.clone(),
+                    crate::node::ROOT_NODE,
+                    crate::util::path::RelativePathBuf::default(),
+                )
+                .await
+                .map_err(|err| err.to_string())?;
+            tracked.extend(paths.iter().map(|path| path.as_lowercase_str().to_owned()));
+        }
+        let is_tracked = |path: &str| {
+            let lower = path.to_lowercase();
+            let mut path = lower.as_str();
+            loop {
+                if tracked.contains(path) {
+                    return true;
+                }
+                match path.rsplit_once('/') {
+                    Some((parent, _)) => path = parent,
+                    None => return false,
+                }
+            }
+        };
+        for entry in &disk {
+            if entry.state == FileState::Full {
+                continue;
+            }
+            let removed = if entry.directory {
+                let resolved = core::try_resolve(&layers, &entry.path)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if resolved.is_some_and(|node| node.kind() == EntryKind::Directory) {
+                    continue;
+                }
+                self.remove(&entry.path, ALLOW_DIRTY_METADATA | ALLOW_TOMBSTONE)
+            } else {
+                let resolved = core::try_resolve(&layers, &entry.path)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if !resolved.is_some_and(|node| node.kind() == EntryKind::File)
+                    || is_tracked(&entry.path)
+                {
+                    continue;
+                }
+                self.remove(&entry.path, ALLOW_DIRTY_METADATA | ALLOW_READ_ONLY)
+            };
+            match removed {
+                Removed::Absent | Removed::Deleted => {}
+                // A directory the revision does not have, holding local files.
+                Removed::NotEmpty if entry.directory => {}
+                other => {
+                    return Err(format!(
+                        "{} could not be replaced ({})",
+                        entry.path,
+                        other.describe().reason()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Bring the mount up to date after a command, or once the anchors moved without one.
+    async fn settle(&self) -> Result<(), String> {
+        let reconciled = self
+            .reconcile()
+            .await
+            .map_err(|err| format!("Cannot reconcile ProjectedFS projection: {err}"));
+        self.end_move(reconciled)?;
+        self.record_revision();
+        Ok(())
+    }
+}
+
+impl Removed {
+    /// A refusal for local content, told as a failure.
+    fn describe(self) -> Removed {
+        match self {
+            Removed::Local(cause) => Removed::Failed(format!(
+                "it holds local changes ProjFS will not discard (cause {cause:#x})"
+            )),
+            Removed::NotEmpty => Removed::Failed("the directory is not empty".into()),
+            other => other,
+        }
+    }
+
+    fn reason(self) -> String {
+        match self {
+            Removed::Failed(reason) => reason,
+            other => format!("{other:?}"),
+        }
     }
 }
 
 impl served::Provider for Provider {
-    fn before(&self, _fence: served::Fence) -> BoxFuture<'_, Result<(), served::Refusal>> {
-        Box::pin(async { self.drain().await.map_err(served::Refusal::Unknown) })
+    fn before(&self, fence: served::Fence) -> BoxFuture<'_, Result<(), served::Refusal>> {
+        Box::pin(async move {
+            if let Some(reason) = self.shared.failure() {
+                return Err(served::Refusal::Unknown(reason));
+            }
+            // A file still open for writing can change after it is hashed. A command that
+            // reports or records the working tree is refused; one that moves the workspace
+            // learns which open files stand in its way once it knows where it is going.
+            let writers = self.writers();
+            if fence == served::Fence::Recorded && !writers.is_empty() {
+                let more = writers.len().saturating_sub(MAX_REPORTED_OPEN);
+                let mut listed = writers[..writers.len() - more].join(", ");
+                if more > 0 {
+                    listed.push_str(&format!(" and {more} more"));
+                }
+                return Err(served::Refusal::Writers(format!(
+                    "The mounted workspace has files open for writing ({listed}); close them \
+                     and retry"
+                )));
+            }
+            self.drain(&writers).await.map_err(served::Refusal::Unknown)
+        })
+    }
+
+    fn transitions(&self) -> bool {
+        true
     }
 
     fn after(&self) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(self.reconcile())
+        Box::pin(self.settle())
+    }
+
+    fn abandon(&self) {
+        let _ = self.end_move(Err(
+            "a repository command ended before the mount was brought up to date".into(),
+        ));
+    }
+
+    fn projection(&self) -> Option<&Provider> {
+        Some(self)
     }
 }
 
@@ -666,153 +1535,18 @@ fn spawn_reconcile_poller(
             }
             runtime().block_on(LORE_CONTEXT.scope(execution.clone(), async {
                 let _guard = gate.lock().await;
-                if let Err(err) = provider.drain().await {
+                if provider.shared.failure().is_some() {
+                    return;
+                }
+                let writers = provider.writers();
+                if let Err(err) = provider.drain(&writers).await {
                     lore_error!("Failed to record ProjectedFS edits: {err}");
-                } else if let Err(err) = provider.reconcile().await {
+                } else if let Err(err) = provider.settle().await {
                     lore_error!("Failed to reconcile ProjectedFS: {err}");
                 }
             }));
         }
     })
-}
-
-/// Reload the served revision from the branch anchor if it has advanced. Because ProjFS caches
-/// placeholder metadata on disk (unlike FUSE, which serves every request live), the revision
-/// diff is walked afterwards to update or remove stale placeholders. Updates and deletes use
-/// `PRJ_UPDATE_NONE`, so a locally modified (dirty) file always keeps its local content and
-/// stays dirty — the same "overlay wins" behavior as the FUSE backend — and the divergence
-/// surfaces through the normal commit/merge path.
-async fn reconcile_to_anchor(
-    instance: InstanceHandle,
-    layers: &Arc<Mutex<Arc<Vec<VirtualLayer>>>>,
-    hidden: &Arc<Mutex<HashSet<String>>>,
-    repository: Arc<RepositoryContext>,
-) -> Result<(), String> {
-    let (current, _staged, _branch) = State::deserialize_current_and_staged(repository.clone())
-        .await
-        .map_err(|err| err.to_string())?;
-    let new_revision = current.revision();
-    if new_revision.is_zero() {
-        // An unset anchor means "no persisted revision", never "reconcile to empty".
-        return Ok(());
-    }
-    let old_state = {
-        let guard = layers.lock();
-        let old = guard[0].state.clone();
-        if old.revision() == new_revision {
-            return Ok(());
-        }
-        old
-    };
-
-    // Swap the base layer's state to the new revision (keeping any extra layers).
-    {
-        let mut guard = layers.lock();
-        let mut updated = (**guard).clone();
-        if let Some(base) = updated.first_mut() {
-            base.state = current.clone();
-        }
-        *guard = Arc::new(updated);
-    }
-
-    // Deletions staged against the new anchor stay hidden from the projection.
-    let deleted = core::staged_delete_paths(repository.clone()).await;
-    *hidden.lock() = deleted.into_iter().collect();
-
-    // Walk the changes between the previously served and the new revision, refreshing the
-    // on-disk placeholders ProjFS has already materialized.
-    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
-    let diff_repository = repository.clone();
-    let diff_old = old_state.clone();
-    let diff_new = current.clone();
-    let walker = lore_spawn!(async move {
-        crate::diff::diff_revision_paths(diff_repository, diff_old, diff_new, None, tx).await
-    });
-
-    let snapshot = layers.lock().clone();
-    while let Some(change) = rx.recv().await {
-        let Ok(change) = change else {
-            continue;
-        };
-        match change.action {
-            FileAction::Delete => {
-                update_placeholder(instance, &snapshot, change.path.as_str(), true).await;
-            }
-            FileAction::Move => {
-                if let Some(from) = change.from_path.as_ref() {
-                    update_placeholder(instance, &snapshot, from.as_str(), true).await;
-                }
-                update_placeholder(instance, &snapshot, change.path.as_str(), false).await;
-            }
-            _ => {
-                update_placeholder(instance, &snapshot, change.path.as_str(), false).await;
-            }
-        }
-    }
-    walker
-        .await
-        .map_err(|err| err.to_string())?
-        .map_err(|err| err.to_string())?;
-
-    lore_info!("VFS mount reconciled to revision {new_revision}");
-    Ok(())
-}
-
-/// Refresh a single on-disk placeholder for the new revision: update its metadata when the
-/// path still exists, remove it when the new revision deleted it. Both are no-ops for paths
-/// ProjFS has never materialized, and both leave locally modified files untouched
-/// (`PRJ_UPDATE_NONE`).
-async fn update_placeholder(
-    instance: InstanceHandle,
-    layers: &Arc<Vec<VirtualLayer>>,
-    relative: &str,
-    deleted: bool,
-) {
-    let mut wide: Vec<u16> = relative.replace('/', "\\").encode_utf16().collect();
-    wide.push(0);
-    let mut failure = ProjectedFileSystem::PRJ_UPDATE_FAILURE_CAUSE_NONE;
-
-    if deleted {
-        // Safety: Win32 API call; the instance and path are valid
-        let res = unsafe {
-            ProjectedFileSystem::PrjDeleteFile(
-                instance.0,
-                wide.as_ptr(),
-                ProjectedFileSystem::PRJ_UPDATE_NONE,
-                &mut failure,
-            )
-        };
-        if res != 0 {
-            lore_debug!(
-                "Reconcile: keeping local {relative} (delete failed: {}, cause {failure})",
-                Win32Error::from(res)
-            );
-        }
-        return;
-    }
-
-    let Some(resolved) = core::resolve(layers, relative).await else {
-        return;
-    };
-    let placeholder_info = placeholder_info_for(&resolved).await;
-
-    // Safety: Win32 API call; the instance, path, and placeholder info are valid
-    let res = unsafe {
-        ProjectedFileSystem::PrjUpdateFileIfNeeded(
-            instance.0,
-            wide.as_ptr(),
-            &placeholder_info,
-            std::mem::size_of::<ProjectedFileSystem::PRJ_PLACEHOLDER_INFO>() as u32,
-            ProjectedFileSystem::PRJ_UPDATE_NONE,
-            &mut failure,
-        )
-    };
-    if res != 0 {
-        lore_debug!(
-            "Reconcile: keeping local {relative} (update failed: {}, cause {failure})",
-            Win32Error::from(res)
-        );
-    }
 }
 
 unsafe fn wcslen(str: *const u16) -> usize {
@@ -869,11 +1603,23 @@ fn is_internal_path(path: &str) -> bool {
         || first.eq_ignore_ascii_case(crate::repository::DOT_LORE)
 }
 
-/// Enqueue only: the initiating syscall can hold a filesystem lock that an owner command
-/// needs. In particular do not wait on the command gate or reload the staged anchor here.
+/// The directory of a git repository whose working tree shares the mountpoint.
+const DOT_GIT: &str = ".git";
+
+/// Whether a path is inside git's own directory at the root of the mountpoint: never part
+/// of the workspace, whatever the workspace's filters say.
+fn is_git_path(path: &str) -> bool {
+    path.split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(DOT_GIT))
+}
+
+/// Count and enqueue only: the initiating syscall can hold a filesystem lock that an owner
+/// command needs. In particular do not wait on the command gate or reload the staged anchor
+/// here. `ProjFS` reports nothing the provider's own process does.
 unsafe extern "system" fn notification(
     cbdata: *const ProjectedFileSystem::PRJ_CALLBACK_DATA,
-    _is_directory: bool,
+    is_directory: bool,
     notification: ProjectedFileSystem::PRJ_NOTIFICATION,
     destination_file_name: windows_sys::core::PCWSTR,
     _operation_parameters: *mut ProjectedFileSystem::PRJ_NOTIFICATION_PARAMETERS,
@@ -892,9 +1638,39 @@ unsafe extern "system" fn notification(
         }
     };
     let path = read_path(unsafe { (*cbdata).FilePathName });
+    let tracked =
+        |path: &str| !path.is_empty() && !is_internal_path(path) && !is_git_path(path);
+
+    // Every handle another process holds, from before it is given the handle until it has
+    // closed it. The root itself is never replaced.
+    let shared = &instance_context.shared;
+    match notification {
+        ProjectedFileSystem::PRJ_NOTIFICATION_FILE_OPENED
+        | ProjectedFileSystem::PRJ_NOTIFICATION_NEW_FILE_CREATED
+        | ProjectedFileSystem::PRJ_NOTIFICATION_FILE_OVERWRITTEN => {
+            if tracked(&path) {
+                shared.opened(&path, is_directory);
+            }
+        }
+        ProjectedFileSystem::PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_NO_MODIFICATION
+        | ProjectedFileSystem::PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_FILE_MODIFIED
+        | ProjectedFileSystem::PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_FILE_DELETED => {
+            if tracked(&path) {
+                shared.closed(&path);
+            }
+        }
+        ProjectedFileSystem::PRJ_NOTIFICATION_FILE_RENAMED => {
+            if tracked(&path) {
+                let destination = read_path(destination_file_name);
+                shared.renamed(&path, if tracked(&destination) { &destination } else { "" });
+            }
+        }
+        _ => {}
+    }
+
     let mut pending = instance_context.pending.lock();
     let mut queue = |path: String, deleted: bool| {
-        if path.is_empty() || is_internal_path(&path) {
+        if !tracked(&path) {
             return;
         }
         if deleted {
@@ -919,6 +1695,42 @@ unsafe extern "system" fn notification(
     }
 
     0
+}
+
+/// Hold a request until it can be answered from the revision the workspace is at, and keep
+/// the projection from being replaced while it is answered.
+///
+/// The owner's own requests are always answered: a command reads the workspace it is
+/// moving. What they leave on disk of the revision being left is removed once the
+/// projection has been replaced.
+fn admit<'a>(
+    context: &'a InstanceContext,
+    cbdata: *const ProjectedFileSystem::PRJ_CALLBACK_DATA,
+    path: &str,
+) -> Result<RwLockReadGuard<'a, ()>, i32> {
+    // Safety: Guaranteed by ProjectedFS API to be valid
+    if unsafe { (*cbdata).TriggeringProcessId } == std::process::id() {
+        return Ok(context.shared.epoch.read_recursive());
+    }
+    loop {
+        let epoch = context.shared.epoch.read();
+        let changes = match &*context.shared.transition.lock() {
+            Transition::Idle => return Ok(epoch),
+            Transition::Failed(_) => return Err(ERROR_VIRTUALIZATION_UNAVAILABLE),
+            Transition::Moving(changes) => changes.clone(),
+        };
+        let changed = runtime().block_on(
+            LORE_CONTEXT.scope(context.execution.clone(), changes(path.replace('\\', "/"))),
+        );
+        if !changed {
+            return Ok(epoch);
+        }
+        drop(epoch);
+        let mut transition = context.shared.transition.lock();
+        while matches!(*transition, Transition::Moving(_)) {
+            context.shared.moved.wait(&mut transition);
+        }
+    }
 }
 
 unsafe extern "system" fn start_directory_enumeration(
@@ -971,6 +1783,9 @@ unsafe extern "system" fn get_directory_enumeration(
     let Some(mut enum_instance) = instance_context.entry_map.get_mut(&context) else {
         return 0;
     };
+    // A listing names what a directory holds and leaves nothing on disk: it is answered
+    // during a move too, from the projection as it is.
+    let _epoch = instance_context.shared.epoch.read_recursive();
 
     match runtime().block_on(
         LORE_CONTEXT.scope(instance_context.execution.clone(), unsafe {
@@ -1069,9 +1884,17 @@ async unsafe fn get_directory_enumeration_async(
             }
         }
 
+        // While the owner lists what is on disk, its own enumerations project nothing.
+        // Safety: Guaranteed by ProjectedFS API to be valid
+        let disk_only = instance_context.shared.disk_only.load(Ordering::SeqCst) != 0
+            && cbdata.TriggeringProcessId == std::process::id();
+        let projected = if disk_only {
+            Vec::new()
+        } else {
+            core::enumerate(&layers, relative_path.as_str()).await
+        };
         // TODO(vri): UCS-19230 - Links: Handle link nodes in ProjFS directory enumeration and find
-        enum_instance.file = core::enumerate(&layers, relative_path.as_str())
-            .await
+        enum_instance.file = projected
             .into_iter()
             .filter(|entry| {
                 // Entries with a staged delete stay hidden from the projection.
@@ -1200,9 +2023,13 @@ async unsafe fn get_directory_enumeration_async(
 }
 
 const ERROR_FILE_NOT_FOUND: i32 = 0x80070002u32 as i32;
+const ERROR_PATH_NOT_FOUND: i32 = 0x80070003u32 as i32;
 const ERROR_OUTOFMEMORY: i32 = 0x8007000eu32 as i32;
 const ERROR_READ_FAULT: i32 = 0x8007001eu32 as i32;
 const ERROR_INSUFFICIENT_BUFFER: i32 = 0x8007007au32 as i32;
+const ERROR_DIR_NOT_EMPTY: i32 = 0x80070091u32 as i32;
+const ERROR_VIRTUALIZATION_UNAVAILABLE: i32 = 0x80070171u32 as i32;
+const ERROR_VIRTUALIZATION_INVALID_OPERATION: i32 = 0x80070181u32 as i32;
 
 unsafe extern "system" fn get_placeholder_info(
     cbdata: *const ProjectedFileSystem::PRJ_CALLBACK_DATA,
@@ -1213,6 +2040,10 @@ unsafe extern "system" fn get_placeholder_info(
     let path: &[u16] =
         unsafe { slice::from_raw_parts((*cbdata).FilePathName, wcslen((*cbdata).FilePathName)) };
     let path = String::from_utf16_lossy(path);
+    let _epoch = match admit(instance_context, cbdata, &path) {
+        Ok(epoch) => epoch,
+        Err(code) => return code,
+    };
 
     match runtime().block_on(
         LORE_CONTEXT.scope(instance_context.execution.clone(), unsafe {
@@ -1305,6 +2136,10 @@ unsafe extern "system" fn query_file_name(
     let path: &[u16] =
         unsafe { slice::from_raw_parts((*cbdata).FilePathName, wcslen((*cbdata).FilePathName)) };
     let path = String::from_utf16_lossy(path);
+    let _epoch = match admit(instance_context, cbdata, &path) {
+        Ok(epoch) => epoch,
+        Err(code) => return code,
+    };
     let layers = instance_context.current_layers();
     let Ok(relative_path) = RelativePath::new_from_initial_path(&path) else {
         return ERROR_FILE_NOT_FOUND;
@@ -1337,6 +2172,10 @@ unsafe extern "system" fn get_file_data(
     let path: &[u16] =
         unsafe { slice::from_raw_parts((*cbdata).FilePathName, wcslen((*cbdata).FilePathName)) };
     let path = String::from_utf16_lossy(path);
+    let _epoch = match admit(instance_context, cbdata, &path) {
+        Ok(epoch) => epoch,
+        Err(code) => return code,
+    };
     let Ok(relative_path) = RelativePath::new_from_initial_path(&path) else {
         return ERROR_FILE_NOT_FOUND;
     };
@@ -1575,4 +2414,91 @@ async fn prefetch_files(
         file_count.load(std::sync::atomic::Ordering::Relaxed),
         format_bytes_to_string(file_size.load(std::sync::atomic::Ordering::Relaxed))
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared() -> MountState {
+        MountState {
+            epoch: RwLock::new(()),
+            transition: Mutex::new(Transition::Idle),
+            moved: Condvar::new(),
+            opens: Mutex::default(),
+            disk_only: AtomicUsize::new(0),
+        }
+    }
+
+    fn open(shared: &MountState) -> Vec<(String, usize)> {
+        let mut open: Vec<(String, usize)> = shared
+            .opens
+            .lock()
+            .values()
+            .map(|open| (open.path.clone(), open.handles))
+            .collect();
+        open.sort();
+        open
+    }
+
+    // Every handle counts, whatever case its opener spelled the path in, and a file is open
+    // until the last one is closed.
+    #[test]
+    fn handles_are_counted_until_the_last_one_is_closed() {
+        let shared = shared();
+        shared.opened("assets/a.bin", false);
+        shared.opened("Assets/A.BIN", false);
+        shared.opened("assets", true);
+        assert_eq!(
+            open(&shared),
+            [("assets".to_owned(), 1), ("assets/a.bin".to_owned(), 2)]
+        );
+        assert!(shared.is_open("ASSETS/a.bin"));
+        shared.closed("assets/A.bin");
+        assert!(shared.is_open("assets/a.bin"));
+        shared.closed("assets/a.bin");
+        assert!(!shared.is_open("assets/a.bin"));
+        // A handle older than the mount: its close is the first the provider hears of it.
+        shared.closed("assets/a.bin");
+        shared.closed("never/opened.bin");
+        assert_eq!(open(&shared), [("assets".to_owned(), 1)]);
+    }
+
+    // A handle follows its file through a rename, and so does every handle beneath a
+    // renamed directory: their closes are reported under the new names.
+    #[test]
+    fn a_rename_takes_the_open_handles_along() {
+        let shared = shared();
+        shared.opened("old.bin", false);
+        shared.opened("dir/inner.bin", false);
+        shared.opened("dir/sub/deep.bin", false);
+        shared.opened("directory.bin", false);
+        shared.opened("new.bin", false);
+        shared.renamed("old.bin", "new.bin");
+        shared.renamed("dir", "moved/dir");
+        assert_eq!(
+            open(&shared),
+            [
+                ("directory.bin".to_owned(), 1),
+                ("moved/dir/inner.bin".to_owned(), 1),
+                ("moved/dir/sub/deep.bin".to_owned(), 1),
+                ("new.bin".to_owned(), 2),
+            ]
+        );
+        shared.closed("new.bin");
+        shared.closed("new.bin");
+        shared.closed("moved/dir/inner.bin");
+        // Renamed out of the mount: nothing more is heard of it.
+        shared.renamed("moved/dir", "");
+        assert_eq!(open(&shared), [("directory.bin".to_owned(), 1)]);
+    }
+
+    // A failed move is kept: the mount vouches for nothing until it is mounted again.
+    #[test]
+    fn a_failure_is_kept() {
+        let shared = shared();
+        assert!(shared.failure().is_none());
+        *shared.transition.lock() = Transition::Failed("stale".into());
+        assert_eq!(shared.failure().as_deref(), Some("stale"));
+    }
 }

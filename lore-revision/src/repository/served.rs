@@ -60,6 +60,12 @@ pub trait Provider: Send + Sync + 'static {
     /// The command did not get as far as [`Provider::after`]: what the mount serves is no
     /// longer known to match the anchors.
     fn abandon(&self) {}
+    /// The `ProjFS` provider, which alone knows what of the workspace is on disk and how to
+    /// replace it: a move of the workspace it serves is made with it.
+    #[cfg(all(target_family = "windows", feature = "vfs"))]
+    fn projection(&self) -> Option<&crate::projfs::serve::Provider> {
+        None
+    }
 }
 
 tokio::task_local! {

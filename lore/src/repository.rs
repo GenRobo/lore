@@ -1156,12 +1156,19 @@ async fn mount_impl(
             "--backing is not used on Windows: ProjFS materializes writes in the mountpoint itself",
         ));
     }
-    // ProjFS cannot reject writes to its mountpoint, and a ProjFS mount answers repository
-    // commands from other processes. Refuse rather than serve a writable workspace, with a
-    // writable command endpoint, to someone who asked for neither.
+    // ProjFS lets its provider refuse a deletion, a rename, a hard link and the first write
+    // to a placeholder, each before it happens. A new file or directory it reports only
+    // once it exists, and an error returned then undoes nothing; a write to a file that
+    // already holds local content it does not report until the handle is closed. A mount
+    // that refused the first four and let the rest through would be read-only in name
+    // (GenRobo/GRID#3650), with a command endpoint that says it records nothing. Refuse
+    // the flag rather than serve that.
     if args.read_only {
         return Err(RepositoryError::internal(
-            "--read-only is not supported on Windows: ProjFS cannot reject writes to the mountpoint",
+            "--read-only is not supported on Windows: ProjFS cannot refuse the creation of a \
+             file or directory in the mountpoint (it reports one only after the fact), nor a \
+             write to a file that already holds local content, so the mount could not be \
+             kept read-only. Mount without --read-only",
         ));
     }
     std::fs::create_dir_all(&args.mountpoint).map_err(|err| {

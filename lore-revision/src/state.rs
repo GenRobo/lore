@@ -4990,7 +4990,7 @@ async fn compare_single_file_against_state(
         #[cfg(all(windows, feature = "vfs"))]
         if !force_hash_check
             && file_metadata.len() == from_node.size
-            && repository.working_root_binding() == Some(true)
+            && repository.working_root_binding().is_some()
             && crate::projfs::serve::is_clean_placeholder(
                 &file_path.to_absolute_path(repository.require_path()?),
             )

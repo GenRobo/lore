@@ -2593,6 +2593,7 @@ dependencies = [
  "lore-base",
  "lore-error-set",
  "lore-revision",
+ "memmap2",
  "parking_lot",
  "serde",
  "serde_json",

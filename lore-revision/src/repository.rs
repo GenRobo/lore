@@ -526,6 +526,11 @@ pub enum WorkingRoot {
     /// holds only the files written through the mount; the provider marks every deletion
     /// in the staged state when it happens, so those marks, not absence, mean "deleted".
     ServedOverlay,
+    /// The mountpoint of a mount, as seen by the process that serves it there (`ProjFS`). The
+    /// whole projection is visible, as for [`WorkingRoot::Live`], but only part of it is on
+    /// disk, and that part caches the revision the workspace is at: moving to another
+    /// revision replaces the cache instead of writing the incoming files.
+    ServedProjection,
 }
 
 pub struct RepositoryContext {
@@ -709,7 +714,14 @@ impl RepositoryContext {
     /// [`RepositoryContext::with_working_root`]); `None` for ordinary workspaces. `false`
     /// means the tree is partial: a file absent from it is not a deleted file.
     pub fn working_root_binding(&self) -> Option<bool> {
-        self.working_root.map(|root| root == WorkingRoot::Live)
+        self.working_root
+            .map(|root| matches!(root, WorkingRoot::Live | WorkingRoot::ServedProjection))
+    }
+
+    /// Whether the working tree is the mountpoint of a projection this process is serving
+    /// (see [`WorkingRoot::ServedProjection`]).
+    pub fn serves_projection(&self) -> bool {
+        self.working_root == Some(WorkingRoot::ServedProjection)
     }
 
     /// Whether the working tree is the sparse overlay of a mount this process is serving
@@ -749,7 +761,7 @@ impl RepositoryContext {
         view.working_root = Some(if sparse {
             WorkingRoot::ServedOverlay
         } else {
-            WorkingRoot::Live
+            WorkingRoot::ServedProjection
         });
         view.write_token = self.write_token.as_ref().map(RepositoryWriteToken::share);
         view
@@ -2304,6 +2316,18 @@ pub async fn load_and_connect_with_token(
                 }
             }
         }
+        // A repository that was mounted in place is its own mountpoint. Once `ProjFS` has
+        // made the directory a virtualization root it holds only part of the workspace,
+        // whether or not a provider is serving the rest: a file missing from it is not a
+        // deleted file, and nothing may be written beneath it as into an ordinary checkout.
+        _ if projected_in_place(&dot_path) => {
+            let live = mount_is_live(path);
+            lore_debug!(
+                "Working tree is a mountpoint in place (mount {})",
+                if live { "live" } else { "not served" }
+            );
+            repository.with_working_root(path.to_path_buf(), live)
+        }
         _ => repository,
     };
 
@@ -2627,6 +2651,28 @@ pub fn mount_is_live(mountpoint: &Path) -> bool {
     }
 }
 
+/// Whether a mount in place made the repository directory itself a `ProjFS` virtualization
+/// root: the provider leaves its instance id in the dot directory when it marks the root.
+fn projected_in_place(dot_path: &Path) -> bool {
+    #[cfg(all(target_family = "windows", feature = "vfs"))]
+    {
+        return dot_path.join(crate::projfs::serve::DOT_PROJFSID).is_file();
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = dot_path;
+        false
+    }
+}
+
+/// Whether reading a file failed because it is a `ProjFS` placeholder with no content on
+/// disk, or a file `ProjFS` holds nothing of, in a mountpoint nothing serves.
+fn projection_unavailable(err: &io::Error) -> bool {
+    /// `ERROR_FILE_SYSTEM_VIRTUALIZATION_UNAVAILABLE`
+    const VIRTUALIZATION_UNAVAILABLE: i32 = 369;
+    cfg!(target_family = "windows") && err.raw_os_error() == Some(VIRTUALIZATION_UNAVAILABLE)
+}
+
 /// Whether `mountpoint` appears in the process's mount table as a FUSE mount.
 #[cfg(all(target_os = "linux", feature = "vfs"))]
 fn linux_fuse_mounted(mountpoint: &Path) -> bool {
@@ -2679,6 +2725,11 @@ pub async fn workspace_filter(
                     .map_err(|err| unreadable(&err));
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            // A mountpoint nothing serves cannot say what the projection holds there: the
+            // revision does, below.
+            Err(err)
+                if projection_unavailable(&err)
+                    && repository.working_root_binding() == Some(false) => {}
             Err(err) => return Err(unreadable(&err)),
         }
     }

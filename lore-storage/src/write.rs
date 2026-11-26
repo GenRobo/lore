@@ -781,7 +781,7 @@ pub async fn hash_file(
         return Ok(Hash::new_zeroed());
     }
     if file_size <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
-        let data = tokio::fs::read(path).await.map_err(|e| {
+        let data = crate::defragment::read_file(path).await.map_err(|e| {
             StorageError::internal_with_context(e, &format!("read file: {}", path.display()))
         })?;
         return Ok(Hash::hash_buffer(data.as_slice()));

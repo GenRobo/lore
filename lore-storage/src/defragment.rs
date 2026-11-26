@@ -1099,6 +1099,63 @@ fn reserve_blocks(_file: &tokio::fs::File, _size: usize) -> Result<(), std::io::
     Ok(())
 }
 
+/// Whether a working-tree file is read only while no process holds it open for writing.
+static EXCLUDE_WRITERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From here on, read a working-tree file only while no process holds it open for writing,
+/// and keep it from being opened for writing until it is read. A process that serves a
+/// workspace to other programs asks for this: what it hashes or stores of a file is then
+/// what the file held at one moment, never part of a write. A file that is open for writing
+/// fails to open, as it does for any reader that does not share it with writers.
+///
+/// Windows only: there the sharing mode of an open is enforced by the system.
+pub fn exclude_writers() {
+    EXCLUDE_WRITERS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn open_for_read(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::File::options();
+    options.create(false).truncate(false).read(true).write(false);
+    #[cfg(target_family = "windows")]
+    if EXCLUDE_WRITERS.load(std::sync::atomic::Ordering::Relaxed) {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    }
+    options.open(path)
+}
+
+/// Read a whole working-tree file into memory.
+pub(crate) async fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !EXCLUDE_WRITERS.load(std::sync::atomic::Ordering::Relaxed) {
+        return tokio::fs::read(path).await;
+    }
+    let path = path.to_path_buf();
+    lore_base::lore_spawn_blocking!(move || -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+
+        let mut data = Vec::new();
+        open_for_read(&path)?.read_to_end(&mut data)?;
+        Ok(data)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// A mapping of a file, with the handle it was made from: the file stays open, on the terms
+/// it was opened on, for as long as its content is read through the mapping.
+struct Mapped {
+    mmap: Mmap,
+    _file: std::fs::File,
+}
+
+impl AsRef<[u8]> for Mapped {
+    fn as_ref(&self) -> &[u8] {
+        &self.mmap
+    }
+}
+
 /// Open a file for reading and return its content as [`Bytes`] along with a flag
 /// indicating whether the buffer is a live memory mapping.
 ///
@@ -1112,12 +1169,7 @@ pub async fn open_mmap_read(path: impl AsRef<Path>) -> Result<(Bytes, bool), std
     lore_base::lore_spawn_blocking!(move || -> std::io::Result<(Bytes, bool)> {
         use std::io::Read;
 
-        let mut file = std::fs::File::options()
-            .create(false)
-            .truncate(false)
-            .read(true)
-            .write(false)
-            .open(&path)?;
+        let mut file = open_for_read(&path)?;
 
         let size = file.metadata()?.len();
 
@@ -1132,7 +1184,7 @@ pub async fn open_mmap_read(path: impl AsRef<Path>) -> Result<(Bytes, bool), std
             Ok((buf.freeze(), false))
         } else {
             let mmap = unsafe { Mmap::map(&file)? };
-            Ok((Bytes::from_owner(mmap), true))
+            Ok((Bytes::from_owner(Mapped { mmap, _file: file }), true))
         }
     })
     .await

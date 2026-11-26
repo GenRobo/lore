@@ -10,6 +10,8 @@ pub mod restore;
 pub mod revert;
 pub mod sync;
 pub(crate) mod sync_lazy;
+#[cfg(all(target_family = "windows", feature = "vfs"))]
+pub(crate) mod sync_projected;
 
 use std::str::FromStr;
 use std::sync::Arc;

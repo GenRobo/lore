@@ -34,6 +34,7 @@ vfs = ["lore/vfs"]
 
 [dev-dependencies]
 blake3 = { workspace = true }
+memmap2 = { workspace = true }
 tempfile = "3"
 
 [build-dependencies]
