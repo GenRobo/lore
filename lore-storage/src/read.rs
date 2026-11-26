@@ -150,6 +150,10 @@ impl Drop for RemoteFetchGuard {
 /// reset by a QUIC reconnect; the storage layer mapping turns this into
 /// `StorageError::NotConnected`, which we recover from by invalidating the
 /// cached session and retrying with a fresh `session_start`).
+///
+/// A login that has expired or is missing is neither: asking again changes nothing until
+/// the user logs in, so it fails the fetch at once, as `NotAuthenticated`. A caller with a
+/// deadline (see `lore_transport::deadline`) is not made to wait for a retry past it.
 async fn remote_get_retry(
     session: &StorageSession,
     address: Address,
@@ -171,14 +175,18 @@ async fn remote_get_retry(
         match result {
             Ok((fragment, payload)) => return Ok((fragment, payload)),
             Err(ref e) if e.is_slow_down() => {
-                if !retry.wait().await {
+                if lore_transport::deadline::expired() || !retry.wait().await {
                     return Err(StorageError::from(SlowDown));
                 }
+            }
+            Err(err) if err.is_not_authenticated() => {
+                return Err(StorageError::from(crate::errors::NotAuthenticated));
             }
             Err(err) => {
                 let storage_err = crate::error::protocol_error_to_storage(err, address);
                 if matches!(storage_err, StorageError::NotConnected(_))
                     && stale_session_retries < MAX_STALE_SESSION_RETRIES
+                    && !lore_transport::deadline::expired()
                 {
                     stale_session_retries += 1;
                     session.invalidate().await;

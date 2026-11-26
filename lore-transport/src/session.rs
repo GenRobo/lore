@@ -370,14 +370,19 @@ impl StorageConnector {
         // Slow path: start one session per connection in parallel. No lock held.
         let started = Arc::new(Mutex::new(Vec::with_capacity(self.connections.len())));
         let mut tasks = JoinSet::new();
+        // The sessions are started for this caller: its deadline, if it has one, is theirs.
+        let deadline = crate::deadline::current();
         for storage in self.connections.iter().cloned() {
             let correlation_id = correlation_id.to_string();
             let started = started.clone();
-            lore_spawn!(tasks, async move {
-                let session_id = storage.session_start(repository, &correlation_id).await?;
-                started.lock().push((storage, session_id));
-                Ok::<_, ProtocolError>(())
-            });
+            lore_spawn!(
+                tasks,
+                crate::deadline::scope_with(deadline, async move {
+                    let session_id = storage.session_start(repository, &correlation_id).await?;
+                    started.lock().push((storage, session_id));
+                    Ok::<_, ProtocolError>(())
+                })
+            );
         }
         lore_drain_tasks!(
             tasks,

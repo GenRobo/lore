@@ -48,7 +48,7 @@ use super::QuicOpCode;
 use super::TIME_THRESHOLD;
 use super::command_header::CommandHeader;
 use super::response_reader::ResponseReader;
-use crate::connection::RECONNECT_MAX_ATTEMPTS;
+use crate::connection::reconnect_max_attempts;
 use crate::connection::RECONNECT_MAX_DELAY;
 use crate::connection::RECONNECT_START_DELAY;
 use crate::error::ProtocolError;
@@ -73,6 +73,42 @@ const IDLE_TIMEOUT_MS: u32 = 30000;
 const KEEP_ALIVE_MS: u64 = 500;
 const HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 pub const DEFAULT_EXPECTED_RTT_MS: u64 = 100;
+
+/// How long a caller with a deadline (see [`crate::deadline`]) lets the peer stay silent
+/// while it waits for an answer, before it gives the connection up as lost: this long, or a
+/// third of the time the caller has when that is less, and a second at least. With a
+/// keep-alive every [`KEEP_ALIVE_MS`] a peer that is there is heard from many times over in
+/// that time. A caller without a deadline waits for the idle timeout, as before.
+const SILENT_PEER_SECS: u64 = 5;
+
+/// How long one handshake may take: no more than what is left of the caller's deadline, if
+/// it has one (see [`crate::deadline`]).
+fn handshake_timeout() -> Duration {
+    let limit = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+    crate::deadline::remaining().map_or(limit, |left| left.min(limit))
+}
+
+/// Remotes that a caller with a deadline (see [`crate::deadline`]) gave up waiting for, and
+/// that nothing has connected to since. The first such caller makes reconnect attempts until
+/// its deadline. While the remote stays away each later one makes a single attempt, so that
+/// a long outage fails every request quickly and one attempt finds the remote when it is back.
+static AWAY: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+fn is_away(remote_url: &str) -> bool {
+    AWAY.lock().iter().any(|away| away == remote_url)
+}
+
+fn set_away(remote_url: &str, away: bool) {
+    let mut remotes = AWAY.lock();
+    let listed = remotes.iter().position(|listed| listed == remote_url);
+    match (away, listed) {
+        (true, None) => remotes.push(remote_url.to_string()),
+        (false, Some(listed)) => {
+            remotes.swap_remove(listed);
+        }
+        _ => {}
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ClientCerts {
@@ -277,13 +313,13 @@ pub trait ServiceClient: Send + Sync {
     fn transport_config(&self) -> TransportConfig;
 
     /// Renews the session `session_id` names after the server reported its token expired, and
-    /// returns the session id to send the command again under, or `None` to fail it. Only
-    /// clients with renewable sessions override this.
+    /// returns the session id to send the command again under, or the error to fail it with.
+    /// Only clients with renewable sessions override this.
     fn renew_session(
         &self,
         _session_id: u32,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Option<u32>> + Send + '_>> {
-        Box::pin(std::future::ready(None))
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<u32, QuicClientError>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(QuicClientError::NotAuthorized)))
     }
 
     /// Whether this client uses the v4 protocol (12-byte headers with `session_id`).
@@ -331,6 +367,12 @@ pub struct QuicConnection {
     pub epoch: AtomicU32,
     max_reconnects: Option<u32>,
     reconnect_guard: Semaphore,
+    /// How many times a caller with a deadline gave up reconnecting. A caller that waited
+    /// for those attempts shares their failure instead of making the same attempts again.
+    abandoned: AtomicU32,
+    /// The epoch whose loss was last logged: said once for each connection lost, not for
+    /// each caller that finds it still lost.
+    lost_epoch: AtomicU32,
     counter: AtomicU32,
     non_priority_counter: AtomicU32,
     pub stream_count: AtomicU32,
@@ -357,6 +399,8 @@ impl QuicConnection {
             epoch: AtomicU32::new(1),
             max_reconnects: None,
             reconnect_guard: Semaphore::new(1),
+            abandoned: AtomicU32::new(0),
+            lost_epoch: AtomicU32::new(0),
             counter: AtomicU32::new(0),
             non_priority_counter: AtomicU32::new(0),
             stream_count: AtomicU32::new(0),
@@ -418,6 +462,22 @@ impl QuicConnection {
 
     pub async fn connection_stats(&self) -> ConnectionStats {
         self.connection.read().await.connection.stats().into()
+    }
+
+    /// How many datagrams the peer has been heard to send: with keep-alives every
+    /// [`KEEP_ALIVE_MS`], it grows for as long as the peer is there.
+    async fn datagrams_received(&self) -> u64 {
+        self.connection.read().await.connection.stats().udp_rx.datagrams
+    }
+
+    /// Close the connection as lost, without waiting for the idle timeout to find it so.
+    /// Every command pending on it fails as terminated, and the next one reconnects.
+    async fn give_up_as_lost(&self) {
+        self.connection
+            .read()
+            .await
+            .connection
+            .close(0u32.into(), b"peer silent");
     }
 }
 
@@ -515,8 +575,10 @@ where
                 // Fall through to reconnect
                 false
             }
-            // a non retryable connection error - so just mark as disconnected immediately
-            Err(QuicClientError::CrytpoError) => {
+            // a non retryable connection error - so just mark as disconnected immediately.
+            // Likewise a caller whose deadline passed before the answer came: the connection
+            // is not known to be lost, so nothing is reconnected on its behalf.
+            Err(QuicClientError::CrytpoError | QuicClientError::Unanswered) => {
                 return Err(service_client
                     .map_send_error(request_type, SendWithReconnectError::Disconnected));
             }
@@ -545,11 +607,12 @@ where
 
         // Renewing outside the match keeps the send's result out of the future's state.
         if renew {
-            let Some(renewed) = service_client.renew_session(session_id).await else {
-                return Err(service_client.map_send_error(
-                    request_type,
-                    SendWithReconnectError::ClientError(QuicClientError::NotAuthorized),
-                ));
+            let renewed = match service_client.renew_session(session_id).await {
+                Ok(renewed) => renewed,
+                Err(err) => {
+                    return Err(service_client
+                        .map_send_error(request_type, SendWithReconnectError::ClientError(err)));
+                }
             };
             return resend_after_renewal::<ServiceClientType, LEN, HIGH_PRIORITY>(
                 service_client,
@@ -571,8 +634,14 @@ where
         .await
         .is_err()
         {
-            return Err(service_client
-                .map_send_error(request_type, SendWithReconnectError::ReconnectFailed));
+            // A caller with a deadline gives up without giving the connection up: only
+            // attempts that were exhausted leave the epoch at zero.
+            let failure = if service_client.quic().epoch.load(Ordering::Relaxed) == 0 {
+                SendWithReconnectError::ReconnectFailed
+            } else {
+                SendWithReconnectError::Disconnected
+            };
+            return Err(service_client.map_send_error(request_type, failure));
         }
     }
 }
@@ -817,14 +886,16 @@ pub async fn connect(
             Ok(mut endpoint) => {
                 endpoint.set_default_client_config(client_config.clone());
                 match endpoint.connect(remote_addr, server_name) {
+                    // A caller with a deadline has no more than what is left of it.
                     Ok(connecting) => match tokio::time::timeout(
-                        Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+                        handshake_timeout(),
                         connecting,
                     )
                     .await
                     {
                         Ok(Ok(connection)) => {
                             lore_debug!("Success QUIC connecting to {remote_addr}");
+                            set_away(remote_url, false);
                             return Ok(connection);
                         }
                         Ok(Err(err)) => {
@@ -863,7 +934,12 @@ where
     AuthErrorType: std::error::Error + Send + Sync,
 {
     let remote_url = &config.remote_url;
-    let Ok(_permit) = connection.reconnect_guard.acquire().await else {
+    // A caller with a deadline (see `crate::deadline`) waits for a reconnect in progress, and
+    // makes attempts of its own, only until then.
+    let deadline = crate::deadline::current();
+    let abandoned = connection.abandoned.load(Ordering::Relaxed);
+    let Some(Ok(_permit)) = crate::deadline::wait(connection.reconnect_guard.acquire()).await
+    else {
         return Err(ReconnectError::from(Disconnected));
     };
 
@@ -876,23 +952,32 @@ where
         // Something else reconnected
         return Ok(());
     }
+    if deadline.is_some_and(|deadline| {
+        Instant::now() >= deadline || connection.abandoned.load(Ordering::Relaxed) != abandoned
+    }) {
+        // Out of time, or the attempts this caller waited behind were given up: it shares
+        // their failure, and the connection is left for the next caller to reconnect.
+        return Err(ReconnectError::from(Disconnected));
+    }
 
     let elapsed = connection.created.elapsed().as_millis() as u64;
     {
         let quinn = connection.connection.read().await;
         let connection_id = quinn.connection.stable_id();
-        lore_warn!(
-            "QUIC lost connection {connection_id} to {remote_url} after {:.2}s: {:?} (last send: {:.2}s, last recv: {:.2}s)",
-            elapsed as f64 / 1000.0,
-            quinn.connection.close_reason(),
-            (elapsed - connection.last_send.load(Ordering::Relaxed)) as f64 / 1000.0,
-            (elapsed - connection.last_recv.load(Ordering::Relaxed)) as f64 / 1000.0
-        );
+        if connection.lost_epoch.swap(epoch_current, Ordering::Relaxed) != epoch_current {
+            lore_warn!(
+                "QUIC lost connection {connection_id} to {remote_url} after {:.2}s: {:?} (last send: {:.2}s, last recv: {:.2}s)",
+                elapsed as f64 / 1000.0,
+                quinn.connection.close_reason(),
+                (elapsed - connection.last_send.load(Ordering::Relaxed)) as f64 / 1000.0,
+                (elapsed - connection.last_recv.load(Ordering::Relaxed)) as f64 / 1000.0
+            );
 
-        lore_debug!(
-            "QUIC connection {connection_id} stats: {:?}",
-            quinn.connection.stats()
-        );
+            lore_debug!(
+                "QUIC connection {connection_id} stats: {:?}",
+                quinn.connection.stats()
+            );
+        }
 
         quinn.connection.close(0u32.into(), b"lost connection");
     }
@@ -909,17 +994,18 @@ where
     }
 
     let mut retry_count = 1;
-    let mut retry = crate::util::retry(
-        RECONNECT_START_DELAY,
-        RECONNECT_MAX_DELAY,
-        RECONNECT_MAX_ATTEMPTS,
-    );
+    let max_attempts = reconnect_max_attempts();
+    let mut retry = crate::util::retry(RECONNECT_START_DELAY, RECONNECT_MAX_DELAY, max_attempts);
+    let away = deadline.is_some() && is_away(remote_url);
 
     loop {
-        lore_info!(
-            "Reconnecting to {} attempt {retry_count} / {RECONNECT_MAX_ATTEMPTS}",
-            remote_url
-        );
+        if deadline.is_some() {
+            lore_info!(
+                "Reconnecting to {remote_url} attempt {retry_count}, for a request with a deadline"
+            );
+        } else {
+            lore_info!("Reconnecting to {remote_url} attempt {retry_count} / {max_attempts}");
+        }
 
         let start = Instant::now();
 
@@ -973,15 +1059,8 @@ where
                         | QuicClientError::SlowDown,
                     ) => {
                         lore_debug!("Reconnect authorization failed, retry");
-                        if !retry.wait().await {
-                            lore_debug!("Reconnect attempts exhausted, giving up");
-                            {
-                                let connection = connection.connection.write().await;
-                                connection.connection.close(0u32.into(), b"failed connect");
-                            }
-                            // Indicate that any pending commands entering this flow should give up
-                            connection.epoch.store(0, Ordering::Relaxed);
-                            return Err(ReconnectError::from(Disconnected));
+                        if let Err(gave_up) = next_attempt(&mut retry, deadline, away).await {
+                            return Err(give_up(&connection, remote_url, gave_up).await);
                         }
                     }
                     Err(err) => {
@@ -1001,15 +1080,8 @@ where
             }
             Err(err) => {
                 lore_debug!("Reconnect attempt failed: {err}");
-                if !retry.wait().await {
-                    lore_debug!("Reconnect attempts exhausted, giving up");
-                    {
-                        let connection = connection.connection.write().await;
-                        connection.connection.close(0u32.into(), b"failed connect");
-                    }
-                    // Indicate that any pending commands entering this flow should give up
-                    connection.epoch.store(0, Ordering::Relaxed);
-                    return Err(ReconnectError::from(Disconnected));
+                if let Err(gave_up) = next_attempt(&mut retry, deadline, away).await {
+                    return Err(give_up(&connection, remote_url, gave_up).await);
                 }
             }
         }
@@ -1020,6 +1092,65 @@ where
     lore_info!("Reconnected to {}", remote_url);
 
     Ok(())
+}
+
+/// Why a caller stops trying to reconnect.
+enum GaveUp {
+    /// The reconnect attempts are spent: the connection is given up for good.
+    Exhausted,
+    /// The caller's deadline does not allow another attempt: the connection is left as it
+    /// is, for the next caller to reconnect.
+    Deadline,
+}
+
+/// Before another reconnect attempt: wait out the backoff, or say why there is no other
+/// attempt. A caller with a deadline stops at its deadline or with the last attempt,
+/// whichever comes first, and after one attempt when the remote was `away` already.
+async fn next_attempt(
+    retry: &mut crate::util::Retry,
+    deadline: Option<Instant>,
+    away: bool,
+) -> Result<(), GaveUp> {
+    let Some(deadline) = deadline else {
+        return if retry.wait().await {
+            Ok(())
+        } else {
+            Err(GaveUp::Exhausted)
+        };
+    };
+    if away {
+        return Err(GaveUp::Deadline);
+    }
+    match tokio::time::timeout_at(deadline.into(), retry.wait()).await {
+        Ok(true) if Instant::now() < deadline => Ok(()),
+        _ => Err(GaveUp::Deadline),
+    }
+}
+
+async fn give_up(
+    connection: &QuicConnection,
+    remote_url: &str,
+    gave_up: GaveUp,
+) -> ReconnectError {
+    match gave_up {
+        GaveUp::Exhausted => {
+            lore_debug!("Reconnect attempts exhausted, giving up");
+            {
+                let connection = connection.connection.write().await;
+                connection.connection.close(0u32.into(), b"failed connect");
+            }
+            // Indicate that any pending commands entering this flow should give up
+            connection.epoch.store(0, Ordering::Relaxed);
+        }
+        GaveUp::Deadline => {
+            lore_info!(
+                "{remote_url} did not answer in the time a request had: the next request tries again"
+            );
+            set_away(remote_url, true);
+            connection.abandoned.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    ReconnectError::from(Disconnected)
 }
 
 async fn add_stream(connection: Arc<QuicConnection>) -> Result<u32, QuicClientError> {
@@ -1235,8 +1366,56 @@ pub async fn send_command<const HIGH_PRIORITY: bool>(
         })?;
     }
 
-    rx.await.map_err(|err| {
+    let answer = match crate::deadline::current() {
+        None => rx.await,
+        // The rare case, boxed: its timer must not grow the future of every command.
+        Some(deadline) => return Box::pin(answer_by(connection, rx, deadline)).await,
+    };
+    answer.map_err(|err| {
         lore_warn!("{}: {err}", QuicClientError::Read);
         QuicClientError::Read
     })?
+}
+
+/// Wait for the answer to a command until the caller's `deadline`. The command stays sent:
+/// only the wait for its answer is given up, and the reader drops an answer that still comes.
+///
+/// A caller with a deadline does not wait out the idle timeout on a peer that has gone
+/// silent (see [`SILENT_PEER_SECS`]): it gives the connection up as lost, which fails this
+/// command and every other one pending on it as the idle timeout would, and leaves the
+/// caller the rest of its time to reconnect. A server that was restarted is reached this
+/// way within the time of the request that finds the old connection silent.
+async fn answer_by(
+    connection: Arc<QuicConnection>,
+    mut rx: oneshot::Receiver<Result<Bytes, QuicClientError>>,
+    deadline: Instant,
+) -> Result<Bytes, QuicClientError> {
+    let silence = (deadline.saturating_duration_since(Instant::now()) / 3).clamp(
+        Duration::from_secs(1),
+        Duration::from_secs(SILENT_PEER_SECS),
+    );
+    let mut heard = connection.datagrams_received().await;
+    let mut heard_at = Instant::now();
+    loop {
+        let check = (heard_at + silence).min(deadline);
+        if let Ok(answer) = tokio::time::timeout_at(check.into(), &mut rx).await {
+            return answer.map_err(|err| {
+                lore_warn!("{}: {err}", QuicClientError::Read);
+                QuicClientError::Read
+            })?;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(QuicClientError::Unanswered);
+        }
+        let received = connection.datagrams_received().await;
+        if received != heard {
+            heard = received;
+            heard_at = now;
+            continue;
+        }
+        lore_debug!("QUIC peer silent for {silence:?}: giving the connection up as lost");
+        connection.give_up_as_lost().await;
+        return Err(QuicClientError::Terminated);
+    }
 }

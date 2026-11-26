@@ -264,6 +264,21 @@ pub async fn reset_tokens() -> Result<(), TokenStoreError> {
     Ok(())
 }
 
+/// Replace this process's copy of the token map with what `tokens.toml` holds now.
+///
+/// The map is read from the file once and then kept in memory, so a token another process
+/// stores later (`lore auth login`, while this process serves a mount) is not seen until the
+/// map is read again. Nothing is lost by reading it again: every change this process makes
+/// is written to the file under the store lock. The copy in memory is kept when the file
+/// cannot be read.
+pub async fn reload_tokens() -> Result<(), TokenStoreError> {
+    let token_map = token_map();
+    let mut store = token_map.lock().await;
+    let guard = lock_token_map().await?;
+    reload_token_map(&guard, &mut store);
+    Ok(())
+}
+
 /// Open options for the store files. On Windows the share mode admits
 /// concurrent readers but denies other writers for as long as the file is
 /// open, excluding even processes that do not take the store lock.

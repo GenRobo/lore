@@ -56,7 +56,7 @@ use crate::connection::CALL_RETRY_MAX_ATTEMPTS;
 use crate::connection::CALL_RETRY_MAX_DELAY;
 use crate::connection::CALL_RETRY_START_DELAY;
 use crate::connection::Connection;
-use crate::connection::RECONNECT_MAX_ATTEMPTS;
+use crate::connection::reconnect_max_attempts;
 use crate::connection::RECONNECT_MAX_DELAY;
 use crate::connection::RECONNECT_START_DELAY;
 use crate::error::ProtocolError;
@@ -448,7 +448,9 @@ type UserIdentity = String;
 type ResourceId = String;
 
 pub struct GRPCConnection {
-    connection: Weak<Connection>,
+    /// The connections whose services call through this channel: the same channel serves
+    /// every `Connection` to one remote, whichever opened it first.
+    connections: parking_lot::Mutex<Vec<Weak<Connection>>>,
     remote_url: Url,
     channel: parking_lot::RwLock<Channel>,
     auth: DashMap<(AuthUrl, UserIdentity, ResourceId), GRPCAuthRef>,
@@ -469,6 +471,19 @@ pub struct CallRetry {
 impl GRPCConnection {
     pub fn channel(&self) -> Channel {
         self.channel.read().clone()
+    }
+
+    /// Note that the services of `connection` call through this channel, so that it is
+    /// marked stale with the others when the channel is given up for good.
+    fn used_by(&self, connection: Weak<Connection>) {
+        if connection.strong_count() == 0 {
+            return;
+        }
+        let mut connections = self.connections.lock();
+        connections.retain(|known| known.strong_count() > 0);
+        if !connections.iter().any(|known| known.ptr_eq(&connection)) {
+            connections.push(connection);
+        }
     }
 
     /// Retry state for a new call.
@@ -573,18 +588,16 @@ impl GRPCConnection {
         }
 
         let mut retry_count = 1;
-        let mut retry = crate::util::retry(
-            RECONNECT_START_DELAY,
-            RECONNECT_MAX_DELAY,
-            RECONNECT_MAX_ATTEMPTS,
-        );
+        let max_attempts = reconnect_max_attempts();
+        let mut retry =
+            crate::util::retry(RECONNECT_START_DELAY, RECONNECT_MAX_DELAY, max_attempts);
 
         loop {
             lore_info!(
                 "Reconnecting to {} attempt {} / {}",
                 self.remote_url,
                 retry_count,
-                RECONNECT_MAX_ATTEMPTS
+                max_attempts
             );
 
             let start = Instant::now();
@@ -614,8 +627,10 @@ impl GRPCConnection {
                         lore_debug!("Reconnect attempts exhausted, giving up");
                         // Indicate that any pending commands entering this flow should give up
                         self.reconnect.store(0, Ordering::Relaxed);
-                        if let Some(connection) = self.connection.upgrade() {
-                            connection.stale.store(true, Ordering::Relaxed);
+                        for connection in self.connections.lock().iter() {
+                            if let Some(connection) = connection.upgrade() {
+                                connection.stale.store(true, Ordering::Relaxed);
+                            }
                         }
                         return Err(err);
                     }
@@ -798,11 +813,12 @@ pub async fn connect(
     let map_lock = lock_connection(&remote).await;
     let connection_lock = if reuse {
         let lock = map_lock.write().await;
-        if let Some(connection) = lock.upgrade()
-            && connection.reconnect.load(Ordering::Relaxed) > 0
+        if let Some(channel) = lock.upgrade()
+            && channel.reconnect.load(Ordering::Relaxed) > 0
         {
             lore_trace!("gRPC reusing previous connection: {remote}");
-            return Ok(connection);
+            channel.used_by(connection);
+            return Ok(channel);
         }
         lore_trace!("gRPC found no previous valid connection: {remote}");
         Some(lock)
@@ -821,14 +837,16 @@ pub async fn connect(
         start.elapsed().as_millis()
     );
 
+    let user = connection;
     let connection = Arc::new(GRPCConnection {
-        connection,
+        connections: parking_lot::Mutex::new(Vec::new()),
         remote_url: remote,
         channel: parking_lot::RwLock::new(channel),
         auth: DashMap::new(),
         reconnect: AtomicU32::new(1),
         reconnector: Semaphore::new(1),
     });
+    connection.used_by(user);
 
     if let Some(mut lock) = connection_lock {
         *lock = Arc::downgrade(&connection);

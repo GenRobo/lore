@@ -37,8 +37,28 @@ pub static DEFAULT_PROTOCOL: &str = "lores";
 pub static RECONNECT_START_DELAY: u64 = 1_000;
 /// Maximum wait time between reconnect attempts, in milliseconds
 pub static RECONNECT_MAX_DELAY: u64 = 30_000;
-/// Maximum reconnect attempts before giving up
+/// Maximum reconnect attempts before giving up, unless [`RECONNECT_MAX_ATTEMPTS_ENV`] says
+/// otherwise: see [`reconnect_max_attempts`]
 pub static RECONNECT_MAX_ATTEMPTS: usize = 10;
+/// Environment variable that overrides [`RECONNECT_MAX_ATTEMPTS`] for the process: how many
+/// times a lost connection (QUIC or gRPC) waits and connects again before it is given up.
+/// The waits double from one second to thirty, so the default of 10 gives a transfer about
+/// three minutes, and the handshakes, to see its server again. A test of what follows an
+/// outage that outlasts the attempts sets a small number instead of waiting those minutes.
+pub const RECONNECT_MAX_ATTEMPTS_ENV: &str = "LORE_RECONNECT_MAX_ATTEMPTS";
+
+/// Reconnect attempts before a lost connection is given up: [`RECONNECT_MAX_ATTEMPTS`], or
+/// what [`RECONNECT_MAX_ATTEMPTS_ENV`] held when it was first asked for.
+pub fn reconnect_max_attempts() -> usize {
+    static ATTEMPTS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var(RECONNECT_MAX_ATTEMPTS_ENV)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(RECONNECT_MAX_ATTEMPTS)
+    });
+    *ATTEMPTS
+}
+
 /// First wait before a call retries after the server or connection answered it as unavailable,
 /// in milliseconds
 pub static CALL_RETRY_START_DELAY: u64 = 250;
@@ -228,14 +248,14 @@ async fn connect_impl(
             identity = resolved;
 
             if identity.is_empty() {
-                let has_identities =
-                    lore_credential::token_store::load_identities(auth_url.as_str())
-                        .await
-                        .is_ok_and(|ids| !ids.is_empty());
-                if has_identities {
-                    return Err(ProtocolError::from(lore_base::error::NotAuthorized));
-                }
-                return Err(ProtocolError::from(lore_base::error::NotAuthenticated));
+                // No stored login could be exchanged. With one that has not expired, the
+                // grant is what is missing; with none, or only expired ones, the login is.
+                return Err(
+                    match auth::exchange::login_problem(&auth_url, &remote_domain, "").await {
+                        None => ProtocolError::from(lore_base::error::NotAuthorized),
+                        Some(_) => ProtocolError::from(lore_base::error::NotAuthenticated),
+                    },
+                );
             }
         } else {
             lore_credential::token_store::load_user_token(
@@ -705,6 +725,29 @@ impl Connection {
             .ok_or_else(|| ProtocolError::internal("not connected"))
     }
 
+    /// Why the login this connection was made with cannot be exchanged for an authorization
+    /// now, as far as this client can tell: see [`auth::exchange::login_problem`].
+    pub async fn login_problem(&self) -> Option<auth::exchange::LoginProblem> {
+        let remote_domain = lore_credential::domain_from_url_or_url(&self.remote_url);
+        auth::exchange::login_problem(&self.auth_url, &remote_domain, &self.identity).await
+    }
+
+    /// The error for a storage service that could not be set up for `err`. When the login
+    /// has expired or is missing, that is the reason whatever the auth service answered: it
+    /// is logged with the command that renews it, and the error is `NotAuthenticated`.
+    async fn storage_error(&self, err: ProtocolError) -> ProtocolError {
+        if err.is_disconnected() {
+            return err;
+        }
+        match self.login_problem().await {
+            Some(problem) => {
+                auth::exchange::report_login_problem(problem, self.remote_url.as_str());
+                ProtocolError::from(lore_base::error::NotAuthenticated)
+            }
+            None => err,
+        }
+    }
+
     /// Returns a raw storage connection from the pool via round-robin.
     pub async fn storage(self: &Arc<Self>) -> Result<Arc<dyn Storage>, ProtocolError> {
         self.ensure_storage_connected().await?;
@@ -728,7 +771,29 @@ impl Connection {
         repository: RepositoryId,
         correlation_id: &str,
     ) -> Result<Arc<StorageSession>, ProtocolError> {
+        if let Err(err) = self.ensure_storage_connected().await {
+            return Err(self.storage_error(err).await);
+        }
+        self.pooled_session(repository, correlation_id).await
+    }
+
+    /// As [`Connection::session`], for a caller that starts the session ahead of need and
+    /// does not report its failure: a login that cannot be used is said by the command that
+    /// then needs the server, not by every command that opens the repository.
+    pub async fn warm_session(
+        self: &Arc<Self>,
+        repository: RepositoryId,
+        correlation_id: &str,
+    ) -> Result<Arc<StorageSession>, ProtocolError> {
         self.ensure_storage_connected().await?;
+        self.pooled_session(repository, correlation_id).await
+    }
+
+    async fn pooled_session(
+        self: &Arc<Self>,
+        repository: RepositoryId,
+        correlation_id: &str,
+    ) -> Result<Arc<StorageSession>, ProtocolError> {
         let connector = self.storage_connector()?;
         let (session, pool) = connector
             .session(repository, correlation_id, self.clone())

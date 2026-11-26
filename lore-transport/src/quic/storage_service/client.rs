@@ -54,7 +54,9 @@ use super::super::storage_service::Command;
 use super::super::storage_service::MAX_CHUNK_SIZE;
 use super::super::storage_service::auth::StorageClientAuth;
 use crate::auth::exchange::auth_exchange;
+use crate::auth::exchange::login_problem;
 use crate::auth::exchange::renew_authorization;
+use crate::auth::exchange::report_login_problem;
 use crate::connection::Connection;
 use crate::error::ProtocolError;
 use crate::quic::client::CongestionAlgorithm;
@@ -186,6 +188,24 @@ impl StorageClient {
         (token, resolved)
     }
 
+    /// The error for an exchange that yielded no authorization for `identity`. When the login
+    /// has expired or is missing, that is the whole reason and only the user changes it: it
+    /// is logged with the command that does, and the error is `NotAuthenticated`. A login
+    /// that is live was refused for what it grants, and the error is `NotAuthorized`.
+    async fn refused(&self, identity: &str) -> ProtocolError {
+        match login_problem(&self.auth_url, &self.recipient_domain, identity).await {
+            Some(problem) => {
+                let remote_url = self.connection.upgrade().map_or_else(
+                    || self.remote_url.clone(),
+                    |connection| connection.remote_url.to_string(),
+                );
+                report_login_problem(problem, &remote_url);
+                ProtocolError::from(NotAuthenticated)
+            }
+            None => ProtocolError::from(NotAuthorized),
+        }
+    }
+
     /// Authorize a server session for `repository` with `token`, returning its server id.
     async fn authorize_start(
         &self,
@@ -244,13 +264,18 @@ impl StorageClient {
             return Ok(current);
         }
         if renewal.is_some_and(|failed| failed >= asked) {
-            return Err(ProtocolError::from(NotAuthorized));
+            return Err(self.refused(&session.identity).await);
         }
         let (token, renewed) = match self.reauthorize(session).await {
             Ok(renewed) => renewed,
             Err(err) => {
                 *renewal = Some(Instant::now());
-                return Err(err);
+                // No authorization came of it: tell a login to renew from a grant to ask for.
+                return Err(if err.is_not_authorized() {
+                    self.refused(&session.identity).await
+                } else {
+                    err
+                });
             }
         };
         *session.token.lock() = token;
@@ -438,8 +463,11 @@ impl ServiceClient for StorageClient {
                 QuicClientError::NotAuthorized | QuicClientError::SessionExpired => {
                     ProtocolError::from(NotAuthorized)
                 }
-                // Distinct so `copy` can renew its source sessions; nothing else sees it.
-                QuicClientError::SourceSessionExpired => ProtocolError::from(NotAuthenticated),
+                // Distinct so `copy` can renew its source sessions. The other command that
+                // sees it is one whose session cannot be renewed for want of a login.
+                QuicClientError::SourceSessionExpired | QuicClientError::LoginExpired => {
+                    ProtocolError::from(NotAuthenticated)
+                }
                 QuicClientError::NotFound => ProtocolError::from(NotFound),
                 QuicClientError::Oversized => ProtocolError::from(Oversized {
                     context: format!(
@@ -472,22 +500,24 @@ impl ServiceClient for StorageClient {
     fn renew_session(
         &self,
         session_id: u32,
-    ) -> Pin<Box<dyn Future<Output = Option<u32>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<u32, QuicClientError>> + Send + '_>> {
         Box::pin(async move {
             let session = self
                 .server_sessions
                 .get(&session_id)
-                .map(|entry| entry.value().clone())?;
-            match self.renew(&session, session_id).await {
-                Ok(renewed) => Some(renewed),
-                Err(err) => {
-                    lore_debug!(
-                        "Storage session for {} not renewed: {err}",
-                        session.repository
-                    );
-                    None
+                .map(|entry| entry.value().clone())
+                .ok_or(QuicClientError::NotAuthorized)?;
+            self.renew(&session, session_id).await.map_err(|err| {
+                lore_debug!(
+                    "Storage session for {} not renewed: {err}",
+                    session.repository
+                );
+                if err.is_not_authenticated() {
+                    QuicClientError::LoginExpired
+                } else {
+                    QuicClientError::NotAuthorized
                 }
-            }
+            })
         })
     }
 }
@@ -501,6 +531,14 @@ impl Storage for StorageClient {
     ) -> Result<u32, ProtocolError> {
         // Fetch auth token via token exchange (cached if already exchanged)
         let (token, identity) = self.exchange(&self.identity, repository).await;
+        // Without a token the server refuses the session. For want of a login, say so here:
+        // the server's answer would not tell an expired login from a grant that is missing.
+        if token.is_empty() && !self.auth_url.is_empty() {
+            let refused = self.refused(&self.identity).await;
+            if refused.is_not_authenticated() {
+                return Err(refused);
+            }
+        }
         let server_id = self
             .authorize_start(repository, correlation_id, &token)
             .await?;

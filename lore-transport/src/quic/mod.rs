@@ -91,6 +91,13 @@ pub enum QuicClientError {
     SessionExpired,
     #[error("Copy source session expired")]
     SourceSessionExpired,
+    /// The login the session was authorized with has expired or is gone: only the user
+    /// logging in again renews the session.
+    #[error("Login expired")]
+    LoginExpired,
+    /// The caller's deadline passed before the server answered (see [`crate::deadline`]).
+    #[error("No answer from the server before the caller's deadline")]
+    Unanswered,
 }
 
 #[derive(Debug)]

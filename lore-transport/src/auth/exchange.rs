@@ -65,6 +65,125 @@ pub fn is_expired(expires: u64) -> bool {
     current_time >= expires
 }
 
+/// What stands between a stored login and a token exchange, as far as this client can tell
+/// without asking the auth service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginProblem {
+    /// A login is stored, and its token has expired.
+    Expired,
+    /// No login is stored that may be sent to the remote.
+    Missing,
+}
+
+impl LoginProblem {
+    /// What to tell the user, with the command that fixes it for the server at `remote_url`.
+    pub fn describe(self, remote_url: &str) -> String {
+        match self {
+            LoginProblem::Expired => format!(
+                "The login for {remote_url} has expired: log in again with `lore auth login \
+                 {remote_url}`"
+            ),
+            LoginProblem::Missing => format!(
+                "There is no login for {remote_url}: log in with `lore auth login {remote_url}`"
+            ),
+        }
+    }
+}
+
+/// The login token stored for `identity` at `auth_url` that `domain` may be sent, or why
+/// there is none to exchange.
+///
+/// A token that is missing or has expired in this process's copy of the credential store is
+/// looked for in the store again first: `lore auth login` in another process may have
+/// replaced it since this process read the store. A process that outlives its login (one
+/// serving a mount) picks the new login up this way, for the same identity and domain.
+async fn stored_login(auth_url: &str, identity: &str, domain: &str) -> Result<String, LoginProblem> {
+    let mut reloaded = false;
+    loop {
+        let problem = match token_store::load_user_token(
+            auth_url,
+            identity,
+            tokens_only_for_recipient_domain(domain.to_string()),
+        )
+        .await
+        {
+            Ok(token) => {
+                let expired = lore_credential::user_info_from_token(token.clone())
+                    .is_some_and(|info| is_expired(info.expires));
+                if !expired {
+                    return Ok(token);
+                }
+                LoginProblem::Expired
+            }
+            Err(_) => LoginProblem::Missing,
+        };
+        if reloaded || token_store::reload_tokens().await.is_err() {
+            return Err(problem);
+        }
+        reloaded = true;
+    }
+}
+
+/// Why no login stored for `auth_url` can be exchanged for an authorization on
+/// `remote_domain`: that of `identity`, or with none given, any of them. `None` when a login
+/// is stored and has not expired: an exchange that is refused all the same is refused for
+/// what the login grants, which logging in again does not change. Looks in the credential
+/// store again first, as [`stored_login`] does.
+pub async fn login_problem(
+    auth_url: &str,
+    remote_domain: &str,
+    identity: &str,
+) -> Option<LoginProblem> {
+    if auth_url.is_empty() {
+        return None;
+    }
+    if !identity.is_empty() {
+        return stored_login(auth_url, identity, remote_domain).await.err();
+    }
+    let mut problem = LoginProblem::Missing;
+    for entry in stored_identities(auth_url).await {
+        match stored_login(auth_url, &entry, remote_domain).await {
+            Ok(_) => return None,
+            Err(LoginProblem::Expired) => problem = LoginProblem::Expired,
+            Err(LoginProblem::Missing) => {}
+        }
+    }
+    Some(problem)
+}
+
+/// The identities with a login stored for `auth_url`, looking in the credential store again
+/// when this process knows of none.
+async fn stored_identities(auth_url: &str) -> Vec<String> {
+    let identities = token_store::load_identities(auth_url)
+        .await
+        .unwrap_or_default();
+    if !identities.is_empty() || token_store::reload_tokens().await.is_err() {
+        return identities;
+    }
+    token_store::load_identities(auth_url)
+        .await
+        .unwrap_or_default()
+}
+
+/// Log `problem` with the login for the server at `remote_url` as an error, naming the
+/// command that fixes it. A login that is refused fails every session and connection sharing
+/// it at the same moment: the same message is logged once a second at most.
+pub fn report_login_problem(problem: LoginProblem, remote_url: &str) {
+    static LAST: parking_lot::Mutex<Option<(String, Instant)>> = parking_lot::Mutex::new(None);
+    let message = problem.describe(remote_url);
+    {
+        let mut last = LAST.lock();
+        if last
+            .as_ref()
+            .is_some_and(|(said, at)| *said == message && at.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        *last = Some((message.clone(), Instant::now()));
+    }
+    lore_base::lore_error!("{message}");
+}
+
 /// Longest a renewal may take, exchanges included, so a stalled broker fails the renewal
 /// instead of holding up the stream or session that waits on it.
 pub const RENEW_TIMEOUT: Duration = Duration::from_secs(20);
@@ -204,8 +323,11 @@ pub async fn exchange(
         lore_trace!("No stored authz token found for {cache_key:?}");
     }
 
-    // Load authn token for the auth service domain
+    // Load authn token for the auth service domain. One that has expired is looked for in the
+    // credential store again first (see `stored_login`); what the store then holds goes to
+    // the auth service either way, which has the last word on it.
     lore_trace!("Authorizing using authn identity: {identity}");
+    let _ = stored_login(auth_url.as_str(), identity, &auth_domain).await;
     let Some(auth_service_only_token) = lore_credential::user_info(
         auth_url.as_str(),
         identity,
@@ -366,6 +488,7 @@ pub async fn exchange_custom_resource(
     }
 
     lore_trace!("Authorizing using authn identity: {identity}");
+    let _ = stored_login(auth_url.as_str(), identity, &auth_domain).await;
     let Some(auth_service_only_token) = lore_credential::user_info(
         auth_url.as_str(),
         identity,
@@ -459,10 +582,11 @@ pub async fn auth_exchange(
     }
 
     // No identity given, resolve one from available identities
-    let Ok(identities) = token_store::load_identities(auth_url).await else {
+    let identities = stored_identities(auth_url).await;
+    if identities.is_empty() {
         lore_debug!("No identities found for {auth_url}");
         return (String::new(), String::new(), String::new());
-    };
+    }
 
     if repository.is_zero() {
         // No resource, pick first identity with a valid authn token
@@ -494,24 +618,18 @@ async fn auth_exchange_for_identity(
     identity: &str,
     repository: RepositoryId,
 ) -> (String, String, String) {
-    let Ok(authentication_token) = token_store::load_user_token(
-        auth_url,
-        identity,
-        tokens_only_for_recipient_domain(remote_domain.to_string()),
-    )
-    .await
-    else {
-        lore_debug!("Auth exchange failed, no user authentication token found for {identity}");
-        return (String::new(), String::new(), String::new());
+    // Reject missing and expired authn tokens
+    let authentication_token = match stored_login(auth_url, identity, remote_domain).await {
+        Ok(token) => token,
+        Err(LoginProblem::Missing) => {
+            lore_debug!("Auth exchange failed, no user authentication token found for {identity}");
+            return (String::new(), String::new(), String::new());
+        }
+        Err(LoginProblem::Expired) => {
+            lore_debug!("Skipping identity {identity}, authn token is expired");
+            return (String::new(), String::new(), String::new());
+        }
     };
-
-    // Reject expired authn tokens
-    if let Some(info) = lore_credential::user_info_from_token(authentication_token.clone())
-        && is_expired(info.expires)
-    {
-        lore_debug!("Skipping identity {identity}, authn token is expired");
-        return (String::new(), String::new(), String::new());
-    }
 
     // This will return the cached authz token if it is still valid,
     // or perform an authz exchange if needed
@@ -621,23 +739,17 @@ async fn auth_exchange_custom_resource_for_identity(
     identity: &str,
     resource_id: &str,
 ) -> (String, String, String) {
-    let Ok(authentication_token) = token_store::load_user_token(
-        auth_url,
-        identity,
-        tokens_only_for_recipient_domain(remote_domain.to_string()),
-    )
-    .await
-    else {
-        lore_debug!("Auth exchange failed, no user authentication token found for {identity}");
-        return (String::new(), String::new(), String::new());
+    let authentication_token = match stored_login(auth_url, identity, remote_domain).await {
+        Ok(token) => token,
+        Err(LoginProblem::Missing) => {
+            lore_debug!("Auth exchange failed, no user authentication token found for {identity}");
+            return (String::new(), String::new(), String::new());
+        }
+        Err(LoginProblem::Expired) => {
+            lore_debug!("Skipping identity {identity}, authn token is expired");
+            return (String::new(), String::new(), String::new());
+        }
     };
-
-    if let Some(info) = lore_credential::user_info_from_token(authentication_token.clone())
-        && is_expired(info.expires)
-    {
-        lore_debug!("Skipping identity {identity}, authn token is expired");
-        return (String::new(), String::new(), String::new());
-    }
 
     let authorization_token =
         exchange_custom_resource(auth_url, identity, resource_id, remote_domain.to_string())
