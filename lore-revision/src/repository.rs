@@ -688,6 +688,30 @@ impl RepositoryContext {
         }
     }
 
+    /// The workspace path a user named, for a command that takes paths of the workspace
+    /// and runs where nothing serves its mount. `root` is the working tree. A path is
+    /// first taken as one inside it, as in an ordinary checkout. The working tree of an
+    /// unserved lazy workspace is its backing overlay, where nobody stands: there the
+    /// path is then taken as one beneath the recorded mountpoint, where the user saw the
+    /// file, or beneath the repository directory, where the command is run.
+    pub fn workspace_path(&self, root: &Path, user_path: &str) -> Result<RelativePath, PathError> {
+        let inside = RelativePath::new_from_user_path(root, user_path);
+        if inside.is_ok() || self.working_root != Some(WorkingRoot::Unserved) {
+            return inside;
+        }
+        let Ok(metadata) = self.require_metadata_path() else {
+            return inside;
+        };
+        let mountpoint = read_mount_binding(&metadata.join(self.format.dot_dir()))
+            .map(|binding| binding.mountpoint);
+        mountpoint
+            .as_deref()
+            .into_iter()
+            .chain([metadata])
+            .find_map(|base| RelativePath::new_from_user_path(base, user_path).ok())
+            .map_or(inside, Ok)
+    }
+
     /// The git working tree covering a lazy workspace whose files are on disk at `root`. That
     /// is a question about where the workspace is shown, the recorded mountpoint, and not
     /// about where its overlay is kept (see [`crate::git::detect_lazy`]). A sparse tree that

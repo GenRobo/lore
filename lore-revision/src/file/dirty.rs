@@ -162,7 +162,7 @@ pub(crate) async fn dirty_relative_paths(
 
     // Staged states should have no revision number
     state.set_revision_number(0);
-    state.set_parent_self(current_revision);
+    state.build_on(current_revision);
 
     // If this is the first modification of the state (cloned from current), reset other parent
     if state.revision() == current_revision {
@@ -283,7 +283,7 @@ pub async fn dirty_explicit(
 
     // Persist the staged anchor, mirroring `dirty_relative_paths`.
     state.set_revision_number(0);
-    state.set_parent_self(current_revision);
+    state.build_on(current_revision);
     if state.revision() == current_revision {
         state.set_parent_other(Hash::default());
         state.set_metadata_hash(Hash::default());
@@ -1045,7 +1045,7 @@ pub async fn dirty_move(
 
     // Persist
     state.set_revision_number(0);
-    state.set_parent_self(current_revision);
+    state.build_on(current_revision);
     if state.revision() == current_revision {
         state.set_parent_other(Hash::default());
         state.set_metadata_hash(Hash::default());
@@ -1128,7 +1128,7 @@ pub async fn dirty_copy(
 
     // Persist
     state.set_revision_number(0);
-    state.set_parent_self(current_revision);
+    state.build_on(current_revision);
     if state.revision() == current_revision {
         state.set_parent_other(Hash::default());
         state.set_metadata_hash(Hash::default());

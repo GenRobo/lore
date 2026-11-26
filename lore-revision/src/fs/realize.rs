@@ -20,6 +20,7 @@ use crate::change::NodeChangeState;
 use crate::dependency;
 use crate::error::LoreErrorExt;
 use crate::errors::LocalModifications;
+use crate::errors::NotSupported;
 use crate::errors::WriteRequired;
 use crate::event;
 use crate::filter::FilterMode;
@@ -1284,6 +1285,191 @@ async fn realize_changes_with(
     Ok(())
 }
 
+/// Stage the directories the paths in conflict lie in.
+async fn stage_conflict_parents(
+    repository: &Arc<RepositoryContext>,
+    state_stage: &Arc<State>,
+    conflicts: &[(NodeChange, NodeChange)],
+) -> Result<(), SyncError> {
+    // Collect all the paths we're realizing files into and ensure they exist
+    // They can be removed in case they were deleted but resolved as keep
+    let mut parent_paths: Vec<RelativePath> = Vec::with_capacity(conflicts.len());
+    for (change_from, change_to) in conflicts.iter() {
+        if let Some(parent) = change_to.path.parent() {
+            parent_paths.push(
+                RelativePath::new_from_initial_path(parent).expect("parent is valid from above"),
+            );
+        }
+        // Also ensure parent directories for source change path exist
+        // (needed for divergent move conflicts where paths differ)
+        if change_from.path != change_to.path
+            && let Some(parent) = change_from.path.parent()
+        {
+            parent_paths.push(
+                RelativePath::new_from_initial_path(parent).expect("parent is valid from above"),
+            );
+        }
+    }
+
+    // Deduplicate paths to avoid staging the same path twice
+    for stage_path in expand_path_ancestors(parent_paths) {
+        let node = Node {
+            flags: NodeFlags::StagedMerge.bits(),
+            ..Default::default()
+        };
+        stage::stage_single_node(
+            repository.clone(),
+            state_stage.clone(),
+            stage_path,
+            node,
+            Arc::default(),
+            None, // TODO(vri): UCS-17955 - Merging and conflict resolution for links
+            FilterMode::View,
+        )
+        .await
+        .forward::<SyncError>("Failed to stage change")?;
+    }
+    Ok(())
+}
+
+/// The node a path both sides changed is staged as: the target side's, or the source side's
+/// where the target side deleted the path.
+async fn conflict_node(
+    change_from: &NodeChange,
+    change_to: &NodeChange,
+) -> Result<Node, SyncError> {
+    if change_to.to.node.is_valid_node_id() {
+        change_to
+            .to
+            .state
+            .node(change_to.to.repository.clone(), change_to.to.node)
+            .await
+            .forward::<SyncError>("Failed to resolve node in merge revisions")
+    } else if change_from.to.node.is_valid_node_id() {
+        change_from
+            .to
+            .state
+            .node(change_from.to.repository.clone(), change_from.to.node)
+            .await
+            .forward::<SyncError>("Failed to resolve node in merge revisions")
+    } else {
+        // Should not happen
+        lore_error!("Unexpected merge conflict of deleted file in both incoming revisions");
+        Err(SyncError::internal("Invalid change data"))
+    }
+}
+
+/// Stage `node` at the path of a change both sides made, marked as merged and, unless the
+/// two sides were combined, as in conflict.
+async fn stage_conflict_node(
+    repository: &Arc<RepositoryContext>,
+    state_stage: &Arc<State>,
+    change_to: &NodeChange,
+    mut node: Node,
+    conflict: bool,
+    resolved: bool,
+    merge_type: MergeType,
+) -> Result<(), SyncError> {
+    node.flags = NodeFlags::from_bits_truncate(node.flags)
+        .bitand(NodeFlags::File | NodeFlags::Link)
+        .bits();
+
+    node.flags |= NodeFlags::StagedMerge;
+    if conflict {
+        node.flags |= NodeFlags::StagedMergeConflict;
+    }
+    if resolved {
+        node.flags |= NodeFlags::StagedMergeResolved;
+    }
+    if change_to.action == change::FileAction::Move {
+        node.flags &= !NodeFlags::StagedAdd;
+        node.flags |= NodeFlags::StagedMove;
+    }
+
+    lore_trace!(
+        "Staging conflict node in target state with flags {:x}",
+        node.flags
+    );
+
+    stage::stage_single_node(
+        repository.clone(),
+        state_stage.clone(),
+        change_to.path.clone(),
+        node,
+        Arc::default(),
+        None, // TODO(vri): UCS-17955 - Merging and conflict resolution for links
+        FilterMode::View,
+    )
+    .await
+    .forward::<SyncError>("Failed to stage change")?;
+
+    if conflict {
+        match merge_type {
+            MergeType::CherryPick => state_stage.set_cherry_pick_conflict(),
+            MergeType::BranchMerge => state_stage.set_merge_conflict(),
+            MergeType::Revert => state_stage.set_revert_conflict(),
+            MergeType::None => return Err(SyncError::internal("Invalid change data")),
+        }
+    }
+    Ok(())
+}
+
+/// Stage the paths both sides of a merge changed, as [`realize_conflicts`] does, without
+/// reading or writing a file: for a working tree that holds only part of the workspace.
+///
+/// Every such path is staged in conflict, as the target side has it. Nothing is combined: a
+/// text file both sides edited is not merged line by line, since that takes the content of
+/// both, and no sidecar files are written. Refused, before anything is staged, where the two
+/// sides conflict over different paths (one side moved the file, or made it a directory):
+/// settling those takes a working tree that holds both.
+pub async fn stage_conflicts(
+    repository: Arc<RepositoryContext>,
+    state_stage: Arc<State>,
+    conflicts: Arc<Vec<(NodeChange, NodeChange)>>,
+    stats: Arc<SyncRealizeStats>,
+    merge_type: MergeType,
+) -> Result<(), SyncError> {
+    if let Some((change_from, change_to)) = conflicts
+        .iter()
+        .find(|(change_from, change_to)| change_from.path != change_to.path)
+    {
+        return Err(NotSupported {
+            operation: format!(
+                "merging in a lazy workspace when the two sides conflict over different paths \
+                 ({} in the incoming revision, {} in the current one: a file that was moved, \
+                 or replaced by a directory). Nothing was changed. Merge in a full checkout \
+                 of the branch (`lore clone`), push, and sync this workspace",
+                change_from.path, change_to.path
+            ),
+        }
+        .into());
+    }
+
+    stage_conflict_parents(&repository, &state_stage, &conflicts).await?;
+    for (change_from, change_to) in conflicts.iter() {
+        let node = conflict_node(change_from, change_to).await?;
+        stage_conflict_node(
+            &repository,
+            &state_stage,
+            change_to,
+            node,
+            true,
+            false,
+            merge_type,
+        )
+        .await?;
+        stats.complete.file_conflict.fetch_add(1, Ordering::Relaxed);
+        event::LoreEvent::RevisionSyncFile(LoreRevisionSyncFileEventData::new(
+            change_to, node.size, true, /* is file */
+        ))
+        .send();
+    }
+
+    event::LoreEvent::RevisionSyncProgress(LoreRevisionSyncProgressEventData::new(&stats)).send();
+
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn realize_conflicts(
     repository: Arc<RepositoryContext>,
@@ -1300,46 +1486,7 @@ pub async fn realize_conflicts(
     let _ticker = progress_ticker(stats.clone());
 
     if let Some(state_stage) = state_stage.as_ref() {
-        // Collect all the paths we're realizing files into and ensure they exist
-        // They can be removed in case they were deleted but resolved as keep
-        let mut parent_paths: Vec<RelativePath> = Vec::with_capacity(conflicts.len());
-        for (change_from, change_to) in conflicts.iter() {
-            if let Some(parent) = change_to.path.parent() {
-                parent_paths.push(
-                    RelativePath::new_from_initial_path(parent)
-                        .expect("parent is valid from above"),
-                );
-            }
-            // Also ensure parent directories for source change path exist
-            // (needed for divergent move conflicts where paths differ)
-            if change_from.path != change_to.path
-                && let Some(parent) = change_from.path.parent()
-            {
-                parent_paths.push(
-                    RelativePath::new_from_initial_path(parent)
-                        .expect("parent is valid from above"),
-                );
-            }
-        }
-
-        // Deduplicate paths to avoid staging the same path twice
-        for stage_path in expand_path_ancestors(parent_paths) {
-            let node = Node {
-                flags: NodeFlags::StagedMerge.bits(),
-                ..Default::default()
-            };
-            stage::stage_single_node(
-                repository.clone(),
-                state_stage.clone(),
-                stage_path,
-                node,
-                Arc::default(),
-                None, // TODO(vri): UCS-17955 - Merging and conflict resolution for links
-                FilterMode::View,
-            )
-            .await
-            .forward::<SyncError>("Failed to stage change")?;
-        }
+        stage_conflict_parents(&repository, state_stage, &conflicts).await?;
     }
 
     lore_debug!("Realize {} conflicts", conflicts.len());
@@ -2410,25 +2557,7 @@ async fn realize_file_merge(
         }
 
         if let Some(state_stage) = state_stage.clone() {
-            let mut node = if change_to.to.node.is_valid_node_id() {
-                change_to
-                    .to
-                    .state
-                    .node(change_to.to.repository.clone(), change_to.to.node)
-                    .await
-                    .forward::<SyncError>("Failed to resolve node in merge revisions")?
-            } else if change_from.to.node.is_valid_node_id() {
-                change_from
-                    .to
-                    .state
-                    .node(change_from.to.repository.clone(), change_from.to.node)
-                    .await
-                    .forward::<SyncError>("Failed to resolve node in merge revisions")?
-            } else {
-                // Should not happen
-                lore_error!("Unexpected merge conflict of deleted file in both incoming revisions");
-                return Err(SyncError::internal("Invalid change data"));
-            };
+            let mut node = conflict_node(&change_from, &change_to).await?;
             if conflict && !change_to.to.node.is_valid_node_id() {
                 node.flags |= NodeFlags::StagedDelete;
 
@@ -2437,47 +2566,16 @@ async fn realize_file_merge(
                     .await?;
             }
 
-            node.flags = NodeFlags::from_bits_truncate(node.flags)
-                .bitand(NodeFlags::File | NodeFlags::Link)
-                .bits();
-
-            node.flags |= NodeFlags::StagedMerge;
-            if conflict {
-                node.flags |= NodeFlags::StagedMergeConflict;
-            }
-            if resolved {
-                node.flags |= NodeFlags::StagedMergeResolved;
-            }
-            if change_to.action == change::FileAction::Move {
-                node.flags &= !NodeFlags::StagedAdd;
-                node.flags |= NodeFlags::StagedMove;
-            }
-
-            lore_trace!(
-                "Staging conflict node in target state with flags {:x}",
-                node.flags
-            );
-
-            stage::stage_single_node(
-                repository.clone(),
-                state_stage.clone(),
-                change_to.path.clone(),
+            stage_conflict_node(
+                &repository,
+                &state_stage,
+                &change_to,
                 node,
-                Arc::default(),
-                None, // TODO(vri): UCS-17955 - Merging and conflict resolution for links
-                FilterMode::View,
+                conflict,
+                resolved,
+                merge_type,
             )
-            .await
-            .forward::<SyncError>("Failed to stage change")?;
-
-            if conflict {
-                match merge_type {
-                    MergeType::CherryPick => state_stage.set_cherry_pick_conflict(),
-                    MergeType::BranchMerge => state_stage.set_merge_conflict(),
-                    MergeType::Revert => state_stage.set_revert_conflict(),
-                    MergeType::None => return Err(SyncError::internal("Invalid change data")),
-                }
-            }
+            .await?;
         }
     } else if change_from.path.overlaps(&change_to.path) {
         // A conflict on paths that are NOT equal.

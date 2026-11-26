@@ -54,6 +54,7 @@ use crate::repository::TEMP_FILE_EXTENSION;
 use crate::repository::THEIRS_SUFFIX;
 use crate::revision::sync;
 use crate::revision::sync::SyncRealizeStats;
+use crate::revision::sync_lazy;
 use crate::state;
 use crate::state::State;
 use crate::state::StateNodeChildrenWithNameIterator;
@@ -2267,6 +2268,35 @@ pub(crate) fn collect_staged_merge_files(
     })
 }
 
+/// Remove what the overlay of a lazy workspace holds at a path whose content the staged
+/// state is about to define. An entry that cannot be removed fails the command: it would go
+/// on being served, and be committed, in place of what is staged.
+async fn discard_overlay_entry(
+    repository: &RepositoryContext,
+    relative_path: &RelativePath,
+) -> Result<(), StageError> {
+    let absolute_path = relative_path.to_absolute_path(repository.require_path()?);
+    let removed = match tokio::fs::symlink_metadata(&absolute_path).await {
+        Ok(metadata) if metadata.is_dir() => tokio::fs::remove_dir_all(&absolute_path).await,
+        Ok(_) => tokio::fs::remove_file(&absolute_path).await,
+        Err(err) => Err(err),
+    };
+    match removed {
+        Err(err)
+            if !matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Err(StageError::internal_with_context(
+                err,
+                &format!("Failed to remove the overlay entry {relative_path}"),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(crate) async fn stage_from_parent_revision(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -2301,7 +2331,7 @@ pub(crate) async fn stage_from_parent_revision(
     let mut link_paths: Vec<LoreString> = Vec::new();
     for path in paths.as_slice().iter() {
         let Ok(relative_path) =
-            RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
+            repository.workspace_path(repository.require_path()?, path.as_str())
         else {
             // Invalid path — leave to the existing branch to emit the ignore
             // event and warn.
@@ -2380,7 +2410,7 @@ pub(crate) async fn stage_from_parent_revision(
     let mut resolved_paths = Vec::new();
     for path in paths.as_slice().iter() {
         let Ok(relative_path) =
-            RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
+            repository.workspace_path(repository.require_path()?, path.as_str())
         else {
             emit_path_ignore(path.as_str()).await;
             lore_debug!("Ignoring invalid path: {path}");
@@ -2440,6 +2470,32 @@ pub(crate) async fn stage_from_parent_revision(
             return Err(StageError::internal(
                 "Links not yet implemented, cannot perform actions in other repositories",
             ));
+        }
+    }
+
+    // In a sparse overlay a side is taken by its node in the tree, not by writing its file.
+    // What the mount serves at each of these paths changes with it: a file that is open
+    // there would be read across the change, so it fails the command before anything is
+    // staged.
+    let lazy = !state.is_cherry_pick()
+        && !state.is_revert()
+        && sync_lazy::is_sparse_overlay(&repository);
+    if lazy && repository.serves_sparse_overlay() {
+        let open: std::collections::HashSet<String> = sync_lazy::open_through_mount()
+            .forward::<StageError>("Cannot resolve the merge")?
+            .into_iter()
+            .collect();
+        let blocking: Vec<String> = resolved_paths
+            .iter()
+            .filter(|path| open.contains(path.as_str()))
+            .map(|path| path.as_str().to_owned())
+            .collect();
+        if !blocking.is_empty() {
+            return Err(sync_lazy::open_files_refusal(
+                blocking,
+                "with the side the merge is resolved to",
+            ))
+            .forward::<StageError>("Cannot resolve the merge");
         }
     }
 
@@ -2568,6 +2624,9 @@ pub(crate) async fn stage_from_parent_revision(
             }
 
             if !target_node_link.is_valid() {
+                if lazy {
+                    discard_overlay_entry(&repository, &relative_path).await?;
+                }
                 // At this point it's known that the node exist in the merged revision and it's known
                 // that it's a staged merge. If the path does not exist in the target state, the merge
                 // involves a deleted file. Bring the filesystem up-to-date and stage the delete.
@@ -2693,7 +2752,34 @@ pub(crate) async fn stage_from_parent_revision(
                 node
             );
 
-            if node.is_file() {
+            if node.is_file() && lazy {
+                // The chosen side is taken by its node, as it stands in that revision: the
+                // mount projects it and the commit records it, and no content is fetched.
+                // An overlay entry would be served and committed in its place.
+                discard_overlay_entry(&repository, &relative_path).await?;
+                let mut chosen = node;
+                chosen.flags = NodeFlags::from_bits_truncate(node.flags)
+                    .bitand(NodeFlags::File | NodeFlags::Link)
+                    .bits()
+                    | final_flags.bits();
+                stage_single_node(
+                    repository.clone(),
+                    state.clone(),
+                    relative_path.clone(),
+                    chosen,
+                    stats.clone(),
+                    None, // TODO(vri): UCS-17955 - Merging and conflict resolution for links
+                    FilterMode::Full,
+                )
+                .await?;
+
+                if !had_conflict_files {
+                    sync::unlink_merge_mine_theirs_base(
+                        relative_path.to_absolute_path(repository.require_path()?),
+                    )
+                    .await;
+                }
+            } else if node.is_file() {
                 sync::realize_file(
                     repository.clone(),
                     &relative_path,

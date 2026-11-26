@@ -627,23 +627,28 @@ pub async fn sync(
             .await
             .is_err()
         {
-            if lazy {
-                return Err(sync_lazy::merge_refusal());
-            }
             lore_info!("Remote and local branch have diverged, performing merge",);
             let merge_options = merge::MergeStartOptions {
                 message: String::new(),
                 no_commit: false,
                 scope: merge::MergeScope::MainOnly,
             };
-            let revision_staged = Box::pin(merge::merge_start(
+            let merged = Box::pin(merge::merge_start(
                 repository.clone(),
                 token,
                 current_branch,
                 merge_options,
             ))
-            .await
-            .internal("Synchronizing with local changes failed to merge with remote revision")?;
+            .await;
+            // A lazy workspace refuses a merge by naming the local files that stand in its
+            // way: that refusal is the user's to read, not an internal failure.
+            let revision_staged = if lazy {
+                merged.forward::<SyncError>("Failed to merge the remote revision")?
+            } else {
+                merged.internal(
+                    "Synchronizing with local changes failed to merge with remote revision",
+                )?
+            };
 
             let state_staged = State::deserialize(repository.clone(), revision_staged)
                 .await
@@ -1102,6 +1107,18 @@ pub async fn realize_conflicts(
         .await
     })
     .await?
+}
+
+/// Stage the conflicts of a merge on the tree alone; see
+/// [`crate::fs::realize::stage_conflicts`].
+pub async fn stage_conflicts(
+    repository: Arc<RepositoryContext>,
+    state_stage: Arc<State>,
+    conflicts: Arc<Vec<(NodeChange, NodeChange)>>,
+    stats: Arc<SyncRealizeStats>,
+    merge_type: MergeType,
+) -> Result<(), SyncError> {
+    crate::fs::realize::stage_conflicts(repository, state_stage, conflicts, stats, merge_type).await
 }
 
 pub async fn realize_file(

@@ -1594,6 +1594,22 @@ impl State {
         lock.flags |= StateFlags::Dirty;
     }
 
+    /// Record `current`, the revision the workspace is at, as the one this staged state
+    /// builds on, for a change tracked or staged into it.
+    ///
+    /// The staged merge of a branch with its own remote already builds on it, as its second
+    /// parent: the remote revision is the first one there, so that the remote history stays
+    /// the main line. Making `current` the first parent as well would commit a merge with no
+    /// remote parent at all.
+    pub fn build_on(&self, current: Hash) {
+        let mut lock = self.data.write();
+        if lock.flags & StateFlags::Merge != 0 && lock.parent[1] == current {
+            return;
+        }
+        lock.parent[0] = current;
+        lock.flags |= StateFlags::Dirty;
+    }
+
     pub fn set_parent_other(&self, signature: Hash) {
         let mut lock = self.data.write();
         lock.parent[1] = signature;

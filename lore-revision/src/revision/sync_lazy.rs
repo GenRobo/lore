@@ -38,6 +38,15 @@
 //! [`transition`] validates and reconciles the overlay; the caller advances the anchors only
 //! after it has returned, and then calls [`LazyTracking::apply`] to re-base the surviving dirty
 //! tracking onto the new revision.
+//!
+//! A merge is such a transition too, to a tree that is in no revision yet: the staged state
+//! the merge builds, which holds the incoming side's nodes wherever only that side changed a
+//! path. No content is fetched for it. [`merge`] reconciles the overlay with that tree before
+//! the merge is recorded, and [`unmerge`] with the current revision when a merge is aborted.
+//! While a merge is staged the mount projects the staged tree instead of the current
+//! revision. A path both sides changed stays as this side has it until it is resolved, so
+//! what backs it must be this side's content: a local change there fails the merge, as does
+//! one at a path the incoming side changed.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -83,6 +92,14 @@ pub(crate) fn is_overlay(repository: &RepositoryContext) -> bool {
         || is_unmounted_overlay(repository)
 }
 
+/// Whether the working tree of `repository` is a sparse overlay: the backing overlay of a
+/// mount, served by this process or by nothing. A merge there is made on the tree alone and
+/// served by projection, see [`merge`]; a file the merge brings in has no overlay entry, and
+/// what the staged state holds for it is its content.
+pub(crate) fn is_sparse_overlay(repository: &RepositoryContext) -> bool {
+    repository.serves_sparse_overlay() || is_unmounted_overlay(repository)
+}
+
 /// Whether the working tree of `repository` is the recorded backing overlay of a virtual mount
 /// that is not being served — the one unserved binding a revision transition can handle.
 ///
@@ -112,15 +129,11 @@ fn is_unmounted_overlay(repository: &RepositoryContext) -> bool {
     )
 }
 
-/// Decide how a sync treats the working tree: `Ok(false)` for a materialized tree (an ordinary
-/// workspace, or a mount another process serves), `Ok(true)` for a workspace that takes the
-/// lazy transition: an unmounted overlay, or the mount this process serves. Everything a lazy
-/// transition cannot do without materializing content is refused here, before the sync
-/// resolves or changes anything.
-pub(crate) async fn prepare(
-    repository: &Arc<RepositoryContext>,
-    options: &SyncOptions,
-) -> Result<bool, SyncError> {
+/// Whether the working tree is one a lazy transition reconciles: `Ok(false)` for a
+/// materialized tree (an ordinary workspace, or a mount another process serves), `Ok(true)`
+/// for an unmounted overlay or the mount this process serves. A partial tree that is neither
+/// is refused.
+fn binding(repository: &RepositoryContext) -> Result<bool, SyncError> {
     let served = repository.serves_sparse_overlay() || repository.serves_projection();
     if !served && repository.working_root_binding() != Some(false) {
         return Ok(false);
@@ -146,6 +159,42 @@ pub(crate) async fn prepare(
         }
         .into());
     }
+    Ok(true)
+}
+
+/// A layer is realized into a materialized working tree, which a lazy workspace has not.
+async fn refuse_layers(
+    repository: &Arc<RepositoryContext>,
+    operation: &str,
+) -> Result<(), SyncError> {
+    let layers = layer::list(repository.clone())
+        .await
+        .forward::<SyncError>("Failed to list the layers of a lazy workspace")?;
+    if layers.is_empty() {
+        return Ok(());
+    }
+    Err(NotSupported {
+        operation: format!(
+            "{operation} the lazy workspace at {}: the repository has layers, \
+             and a layer can only be synchronized into a materialized working tree",
+            repository.path_for_display()
+        ),
+    }
+    .into())
+}
+
+/// Decide how a sync treats the working tree: `Ok(false)` for a materialized tree (an ordinary
+/// workspace, or a mount another process serves), `Ok(true)` for a workspace that takes the
+/// lazy transition: an unmounted overlay, or the mount this process serves. Everything a lazy
+/// transition cannot do without materializing content is refused here, before the sync
+/// resolves or changes anything.
+pub(crate) async fn prepare(
+    repository: &Arc<RepositoryContext>,
+    options: &SyncOptions,
+) -> Result<bool, SyncError> {
+    if !binding(repository)? {
+        return Ok(false);
+    }
     if !options.root_files.is_empty() {
         return Err(NotSupported {
             operation: "a dependency-selective sync (--root-file) of a lazy workspace: a sync \
@@ -155,35 +204,32 @@ pub(crate) async fn prepare(
         }
         .into());
     }
-    let layers = layer::list(repository.clone())
-        .await
-        .forward::<SyncError>("Failed to list the layers of a lazy workspace")?;
-    if !layers.is_empty() {
-        return Err(NotSupported {
-            operation: format!(
-                "synchronizing the lazy workspace at {}: the repository has layers, \
-                 and a layer can only be synchronized into a materialized working tree",
-                repository.path_for_display()
-            ),
-        }
-        .into());
-    }
+    refuse_layers(repository, "synchronizing").await?;
     Ok(true)
 }
 
-/// The refusal for a sync that would have to merge diverged local and remote history: a merge
-/// realizes both sides and their conflicts in the working tree, which a lazy workspace does
-/// not have.
-pub(crate) fn merge_refusal() -> SyncError {
-    NotSupported {
-        operation: "a lazy workspace cannot merge, and the local branch has diverged from its \
-                    remote (a merge needs a fully materialized working tree). Publish the local \
-                    commits on another branch (`lore branch create <name>`, then `lore push`), \
-                    or drop them with `lore branch reset <revision>` or `lore sync --reset \
-                    --force`"
-            .into(),
+/// Decide how a merge treats the working tree, as [`prepare`] does for a sync: `Ok(true)`
+/// for a workspace whose merge is made on the tree alone and reconciled with the overlay.
+///
+/// A `ProjFS` mount is refused. Its mountpoint holds the placeholders of the revision it
+/// serves, and its provider projects that revision only: it has no means yet to serve the
+/// tree of a merge that is staged but not committed.
+pub(crate) async fn prepare_merge(repository: &Arc<RepositoryContext>) -> Result<bool, SyncError> {
+    if !binding(repository)? {
+        return Ok(false);
     }
-    .into()
+    if repository.serves_projection() {
+        return Err(NotSupported {
+            operation: "a merge through a ProjFS mount: the mount serves the revision the \
+                        workspace is at and cannot serve a merge that is staged but not yet \
+                        committed. Unmount, merge in a full checkout of the branch (`lore \
+                        clone`), push, and sync this workspace"
+                .into(),
+        }
+        .into());
+    }
+    refuse_layers(repository, "merging in").await?;
+    Ok(true)
 }
 
 /// Dirty tracking that outlives a lazy transition. The staged anchor records it relative to
@@ -214,6 +260,11 @@ impl LazyTracking {
     /// The changes that survive, counted.
     pub(super) fn kept(&self) -> usize {
         self.edits.len() + self.deletes.len()
+    }
+
+    /// Every path whose tracking survives.
+    pub(crate) fn paths(&self) -> Vec<RelativePath> {
+        self.edits.iter().chain(&self.deletes).cloned().collect()
     }
 
     /// Write the surviving tracking against the revision the workspace still stands at.
@@ -344,7 +395,8 @@ impl Tracked {
 }
 
 /// Resolve a workspace path in a revision, following links into the repository that holds the
-/// node. Only "no such node" means absent; any other failure is an error.
+/// node. Only "no such node" means absent; any other failure is an error. In a staged state a
+/// node marked for deletion is absent as well: it stays in the tree until the commit.
 pub(super) async fn lookup(
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
@@ -368,6 +420,9 @@ pub(super) async fn lookup(
         .node(repository.clone(), link.node)
         .await
         .forward::<SyncError>("Failed to load a node")?;
+    if node.is_staged_delete() {
+        return Ok(None);
+    }
     Ok(Some(Tracked { repository, node }))
 }
 
@@ -563,6 +618,17 @@ pub(super) enum Precedence {
     Local,
 }
 
+/// What a lazy workspace is reconciled for, which decides how a refusal is worded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// A move to another revision (`sync`, `branch switch`).
+    Move,
+    /// A merge is being staged.
+    Merge,
+    /// A staged merge is being aborted.
+    Unmerge,
+}
+
 /// For a workspace that is being served: fail when a file open through the mount is one the
 /// transition changes, deletes or (`discarded`) removes from the overlay. Called before
 /// anything is changed; from here until the command ends the provider opens no file.
@@ -571,14 +637,12 @@ async fn refuse_open_files(
     state_current: &Arc<State>,
     state_target: &Arc<State>,
     discarded: &HashSet<&str>,
+    purpose: Purpose,
 ) -> Result<(), SyncError> {
     if !repository.serves_sparse_overlay() {
         return Ok(());
     }
-    let open = served::serving()
-        .ok_or_else(|| "this command is not running for a served mount".to_string())
-        .and_then(|provider| provider.begin_transition())
-        .map_err(|reason| SyncError::from(NotSupported { operation: reason }))?;
+    let open = open_through_mount()?;
     let mut blocking = Vec::new();
     for path in open {
         let changed = discarded.contains(path.as_str())
@@ -593,7 +657,22 @@ async fn refuse_open_files(
     if blocking.is_empty() {
         return Ok(());
     }
-    Err(open_files_error(blocking))
+    Err(match purpose {
+        Purpose::Move => open_files_error(blocking),
+        Purpose::Merge => open_files_refusal(blocking, "with the merge"),
+        Purpose::Unmerge => open_files_refusal(blocking, "when the merge is aborted"),
+    })
+}
+
+/// Tell the provider serving this workspace that what it serves is about to change, and
+/// return the workspace paths of the files open through the mount. From here until the
+/// command ends the provider opens no file, and once it has ended the kernel holds nothing
+/// it cached of a file that is not in the list.
+pub(crate) fn open_through_mount() -> Result<Vec<String>, SyncError> {
+    served::serving()
+        .ok_or_else(|| "this command is not running for a served mount".to_string())
+        .and_then(|provider| provider.begin_transition())
+        .map_err(|reason| SyncError::from(NotSupported { operation: reason }))
 }
 
 /// Every local file would count as the workspace's own, to be compared with the incoming
@@ -608,12 +687,18 @@ pub(super) fn git_unavailable() -> SyncError {
     .into()
 }
 
-pub(super) fn open_files_error(mut blocking: Vec<String>) -> SyncError {
+pub(super) fn open_files_error(blocking: Vec<String>) -> SyncError {
+    open_files_refusal(blocking, "with the incoming revision")
+}
+
+/// The refusal naming the open files that stand in the way of a change to what the mount
+/// serves; `when` completes "would change ...".
+pub(crate) fn open_files_refusal(mut blocking: Vec<String>, when: &str) -> SyncError {
     blocking.sort_unstable();
     blocking.dedup();
     let named = blocking.len().min(MAX_REPORTED_CONFLICTS);
     let mut reason = format!(
-        "Files open through the mount would change with the incoming revision: {}",
+        "Files open through the mount would change {when}: {}",
         blocking[..named].join(", ")
     );
     if blocking.len() > named {
@@ -624,18 +709,25 @@ pub(super) fn open_files_error(mut blocking: Vec<String>) -> SyncError {
 }
 
 pub(super) fn conflict_error(conflicts: &[String]) -> SyncError {
+    conflict_refusal(
+        conflicts,
+        "the incoming revision",
+        "Commit the local changes first, discard them with `lore sync --reset`, or keep them \
+         over the incoming revision with `lore sync --forward-changes`",
+    )
+}
+
+fn conflict_refusal(conflicts: &[String], with: &str, advice: &str) -> SyncError {
     let named = conflicts.len().min(MAX_REPORTED_CONFLICTS);
     let mut reason = format!(
-        "Local changes in this lazy workspace conflict with the incoming revision: {}",
+        "Local changes in this lazy workspace conflict with {with}: {}",
         conflicts[..named].join(", ")
     );
     if conflicts.len() > named {
         reason.push_str(&format!(" and {} more", conflicts.len() - named));
     }
-    reason.push_str(
-        ". Nothing was changed. Commit the local changes first, discard them with `lore sync \
-         --reset`, or keep them over the incoming revision with `lore sync --forward-changes`",
-    );
+    reason.push_str(". Nothing was changed. ");
+    reason.push_str(advice);
     InvalidArguments { reason }.into()
 }
 
@@ -654,15 +746,90 @@ pub(crate) async fn transition(
     state_target: Arc<State>,
     options: &SyncOptions,
 ) -> Result<LazyTracking, SyncError> {
-    let (force, dry_run) = {
-        let context = execution_context();
-        let globals = context.globals();
-        (globals.force(), globals.dry_run())
-    };
+    let force = execution_context().globals().force();
+    reconcile(
+        &repository,
+        &state_current,
+        &state_target,
+        options,
+        Precedence::of(force, options),
+        &[],
+        Purpose::Move,
+    )
+    .await
+}
+
+/// Reconcile the overlay of a lazy workspace with the tree a merge is about to stage.
+///
+/// `state_merged` is that tree: the current revision's, with the incoming side's node at every
+/// path only that side changed. `contested` are the paths both sides changed. They hold this
+/// side's node until they are resolved, so the transition leaves them alone; what the overlay
+/// holds there has to be this side's content, since the mount serves it as such and a commit
+/// of the merge records it.
+///
+/// Fails, before anything is changed, on a local change the merge collides with, and under a
+/// live mount on an open file the merge would change. Returns the dirty tracking that
+/// survives, to be carried to the commit of the merge. The caller records the merge only
+/// after this has returned.
+pub(crate) async fn merge(
+    repository: &Arc<RepositoryContext>,
+    _token: &RepositoryWriteToken,
+    state_current: &Arc<State>,
+    state_merged: &Arc<State>,
+    contested: &[RelativePath],
+) -> Result<LazyTracking, SyncError> {
+    reconcile(
+        repository,
+        state_current,
+        state_merged,
+        &SyncOptions::default(),
+        Precedence::Neither,
+        contested,
+        Purpose::Merge,
+    )
+    .await
+}
+
+/// Take a lazy workspace from the tree of a staged merge, `state_merged`, back to the
+/// current revision, and drop the staged state.
+///
+/// The overlay entries that came of the merge go: a file written over a merged path would
+/// otherwise stand as a local change of the revision the workspace returns to. Changes made
+/// through the mount at paths the merge left alone stay, and are tracked again against the
+/// current revision. Under a live mount an open file the abort would change fails it before
+/// anything is changed.
+pub(crate) async fn unmerge(
+    repository: &Arc<RepositoryContext>,
+    state_merged: &Arc<State>,
+    state_current: &Arc<State>,
+) -> Result<(), SyncError> {
+    reconcile(
+        repository,
+        state_merged,
+        state_current,
+        &SyncOptions::default(),
+        Precedence::Incoming,
+        &[],
+        Purpose::Unmerge,
+    )
+    .await
+    .map(|_tracking| ())
+}
+
+async fn reconcile(
+    repository: &Arc<RepositoryContext>,
+    state_current: &Arc<State>,
+    state_target: &Arc<State>,
+    options: &SyncOptions,
+    precedence: Precedence,
+    contested: &[RelativePath],
+    purpose: Purpose,
+) -> Result<LazyTracking, SyncError> {
+    let dry_run = execution_context().globals().dry_run();
 
     let root = repository.require_path()?.to_path_buf();
-    let overlay = Overlay::scan(&repository, &root, options.filter_mode).await?;
-    let staged = crate::instance::load_staged_revision(&repository)
+    let overlay = Overlay::scan(repository, &root, options.filter_mode).await?;
+    let staged = crate::instance::load_staged_revision(repository)
         .await
         .forward::<SyncError>("Failed to load the staged anchor")?;
 
@@ -675,7 +842,7 @@ pub(crate) async fn transition(
     } else {
         HashSet::new()
     };
-    refuse_open_files(&repository, &state_current, &state_target, &discarded).await?;
+    refuse_open_files(repository, state_current, state_target, &discarded, purpose).await?;
 
     if options.reset {
         lore_info!(
@@ -688,7 +855,7 @@ pub(crate) async fn transition(
             // Tracking goes first: a recorded change whose overlay file is gone would read as
             // a deletion, should the reset be cut short between the two.
             if staged.is_some() {
-                crate::instance::delete_staged_anchor(&repository)
+                crate::instance::delete_staged_anchor(repository)
                     .await
                     .forward::<SyncError>("Failed to discard the staged anchor")?;
             }
@@ -697,29 +864,61 @@ pub(crate) async fn transition(
         return Ok(LazyTracking::untouched());
     }
 
-    let plan = plan(
-        &repository,
+    let mut plan = plan(
+        repository,
         &root,
         &overlay,
         staged,
-        &state_current,
-        &state_target,
+        state_current,
+        state_target,
         options,
-        Precedence::of(force, options),
+        precedence,
+    )
+    .await?;
+    contest(
+        repository,
+        &root,
+        &overlay,
+        state_current,
+        contested,
+        &mut plan,
     )
     .await?;
     if !plan.conflicts.is_empty() {
-        return Err(conflict_error(&plan.conflicts));
+        return Err(match purpose {
+            Purpose::Move | Purpose::Unmerge => conflict_error(&plan.conflicts),
+            Purpose::Merge => conflict_refusal(
+                &plan.conflicts,
+                "the merge",
+                "Commit the local changes or discard them, then merge again",
+            ),
+        });
     }
 
-    lore_info!(
-        "Lazy workspace: nothing is materialized. Overlay files superseded by revision {2}: \
-         {0} of {1}; tracked local changes kept: {3}",
-        plan.remove.len(),
-        overlay.files.len(),
-        state_target.revision_number(),
-        plan.tracking.kept()
-    );
+    match purpose {
+        Purpose::Move => lore_info!(
+            "Lazy workspace: nothing is materialized. Overlay files superseded by revision \
+             {2}: {0} of {1}; tracked local changes kept: {3}",
+            plan.remove.len(),
+            overlay.files.len(),
+            state_target.revision_number(),
+            plan.tracking.kept()
+        ),
+        Purpose::Merge => lore_info!(
+            "Lazy workspace: nothing is materialized. Overlay files superseded by the merge: \
+             {} of {}; tracked local changes kept: {}",
+            plan.remove.len(),
+            overlay.files.len(),
+            plan.tracking.kept()
+        ),
+        Purpose::Unmerge => lore_info!(
+            "Lazy workspace: overlay files of the aborted merge removed: {} of {}; tracked \
+             local changes kept: {}",
+            plan.remove.len(),
+            overlay.files.len(),
+            plan.tracking.kept()
+        ),
+    }
     if dry_run {
         return Ok(LazyTracking::untouched());
     }
@@ -727,8 +926,11 @@ pub(crate) async fn transition(
     // Tracking of a path that is about to lose its overlay file goes first: a recorded change
     // with no file behind it would read as a deletion to the next stage, should the transition
     // be cut short before the anchors move. The survivors are written against the revision the
-    // workspace still stands at, and once more by the caller against the one it moves to.
-    if plan.lapsed {
+    // workspace still stands at, and once more by the caller against the one it moves to. An
+    // aborted merge has no later step: the staged state goes here, with the merge in it.
+    if purpose == Purpose::Unmerge {
+        plan.tracking.rewrite(repository.clone()).await?;
+    } else if plan.lapsed {
         plan.tracking.rewrite(repository.clone()).await?;
     }
     for path in plan.remove {
@@ -741,6 +943,63 @@ pub(crate) async fn transition(
     }
 
     Ok(plan.tracking)
+}
+
+/// Add to the conflicts of `plan` every local change at a path a merge leaves in conflict.
+/// The merged tree holds this side's node there, so the plan saw nothing incoming and kept
+/// whatever the overlay holds; anything but this side's own content is a local change the
+/// merge would silently take for it.
+async fn contest(
+    repository: &Arc<RepositoryContext>,
+    root: &Path,
+    overlay: &Overlay,
+    state_current: &Arc<State>,
+    contested: &[RelativePath],
+    plan: &mut Plan<'_>,
+) -> Result<(), SyncError> {
+    if contested.is_empty() {
+        return Ok(());
+    }
+    let tracked: HashSet<&str> = plan
+        .tracking
+        .edits
+        .iter()
+        .chain(&plan.tracking.deletes)
+        .map(RelativePath::as_lowercase_str)
+        .collect();
+    let mut found = Vec::new();
+    for path in contested {
+        // Already named: a local file where only the incoming side has one.
+        let prefix = format!("{path} (");
+        if plan
+            .conflicts
+            .iter()
+            .any(|conflict| conflict.starts_with(&prefix))
+        {
+            continue;
+        }
+        let local = match overlay.holds(root, path).await? {
+            Some(true) => true,
+            Some(false) => {
+                let absolute = path.to_absolute_path(root);
+                let metadata = tokio::fs::symlink_metadata(&absolute)
+                    .await
+                    .internal_with(|| format!("Failed to inspect the overlay entry {path}"))?;
+                match lookup(repository, state_current, path.as_str()).await? {
+                    Some(mine) => !mine.held_by(&absolute, &metadata).await?,
+                    None => true,
+                }
+            }
+            None => tracked.contains(path.as_lowercase_str()),
+        };
+        if local {
+            found.push(format!(
+                "{path} (changed locally, and in conflict between the merged revisions)"
+            ));
+        }
+    }
+    plan.conflicts.append(&mut found);
+    Ok(())
 }
 
 impl Precedence {
@@ -994,20 +1253,27 @@ pub(super) async fn plan<'a>(
 
 #[cfg(test)]
 mod tests {
-    // The refusal of a diverged lazy workspace has to name both ways out, since `lore sync`
-    // itself (the usual answer to "diverged") is the command being refused.
+    // A refused merge has to say which files stand in its way, that nothing was changed, and
+    // what to do: the files are in an overlay the user never looks at.
     #[test]
-    fn merge_refusal_names_both_ways_out() {
-        let message = super::merge_refusal().to_string();
-        assert!(message.contains("cannot merge"), "{message}");
-        assert!(message.contains("`lore branch create <name>`"), "{message}");
+    fn a_refused_merge_names_the_files_and_the_way_out() {
+        let conflicts = ["a.bin (modified locally and in the incoming revision)".to_string()];
+        let message = super::conflict_refusal(
+            &conflicts,
+            "the merge",
+            "Commit the local changes or discard them, then merge again",
+        )
+        .to_string();
+        assert!(message.contains("conflict with the merge: a.bin"), "{message}");
+        assert!(message.contains("Nothing was changed"), "{message}");
+        assert!(message.contains("merge again"), "{message}");
+
+        let open = super::open_files_refusal(vec!["b.bin".into(), "a.bin".into()], "with the merge")
+            .to_string();
         assert!(
-            message.contains("`lore branch reset <revision>`"),
-            "{message}"
+            open.contains("would change with the merge: a.bin, b.bin"),
+            "{open}"
         );
-        assert!(
-            message.contains("--reset") && message.contains("--force"),
-            "{message}"
-        );
+        assert!(open.contains("Nothing was changed"), "{open}");
     }
 }

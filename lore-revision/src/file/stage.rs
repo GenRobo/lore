@@ -435,7 +435,7 @@ pub async fn stage(
         // Staged states should have no revision number
         state.set_revision_number(0);
 
-        state.set_parent_self(current_revision);
+        state.build_on(current_revision);
 
         // If staged state is the initial stage based on current state, reset other parent. Otherwise
         // leave it as is, in case previous staged state was a merge/integrate
@@ -1079,7 +1079,7 @@ pub async fn stage_move(
     let count = LoreFileStageCountData::new(stats.clone());
     event::LoreEvent::FileStageEnd(LoreFileStageEndEventData { count }).send();
 
-    state.set_parent_self(current_revision);
+    state.build_on(current_revision);
 
     // If staged state is the initial stage based on current state, reset other parent. Otherwise
     // leave it as is, in case previous staged state was a merge/integrate

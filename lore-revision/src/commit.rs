@@ -1813,6 +1813,9 @@ async fn commit_execute(
     let mut tasks = JoinSet::new();
     let mut commit_failure = None;
 
+    // Whether a merged file may have no file in the working tree, see `commit_file`.
+    let sparse_overlay = crate::revision::sync_lazy::is_sparse_overlay(&repository);
+
     while let Some(file_to_commit) = file_rx.recv().await {
         lore_spawn!(tasks, {
             let repository = repository.clone();
@@ -1839,6 +1842,7 @@ async fn commit_execute(
                     delta,
                     stats,
                     tracker,
+                    sparse_overlay,
                 )
                 .await
             }
@@ -1894,10 +1898,20 @@ async fn commit_file(
     delta: Arc<parking_lot::RwLock<BytesMut>>,
     stats: Arc<CommitStats>,
     tracker: Arc<lore_storage::write_tracker::WriteTracker>,
+    sparse_overlay: bool,
 ) -> Result<(), CommitError> {
     let mut node = { *block.read().node(node_index) };
 
     debug_assert!(node.is_file());
+
+    // A merge in a sparse overlay staged the incoming side's node at a path only that side
+    // changed, and wrote no file: where the overlay holds none, the node is the content.
+    let projected = sparse_overlay
+        && node.is_staged_merge()
+        && matches!(
+            tokio::fs::symlink_metadata(absolute_path.as_path()).await,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        );
 
     if node.is_staged_merge_conflict() {
         // Check if it's resolved on the node level before going to disk
@@ -1908,9 +1922,10 @@ async fn commit_file(
             .into());
         }
         // Check if file has conflict markers remaining
-        if infer::infer_is_conflicted_by_path(absolute_path.as_path())
-            .await
-            .internal_with(|| format!("Failed reading file {}", relative_path.as_str()))?
+        if !projected
+            && infer::infer_is_conflicted_by_path(absolute_path.as_path())
+                .await
+                .internal_with(|| format!("Failed reading file {}", relative_path.as_str()))?
         {
             return Err(Conflict {
                 path: relative_path.as_str().to_string(),
@@ -1921,6 +1936,34 @@ async fn commit_file(
         if !execution_context().globals().dry_run() {
             sync::unlink_merge_mine_theirs_base(absolute_path.as_path()).await;
         }
+    }
+
+    if projected {
+        lore_trace!(
+            "Committing merged file node {} {} as staged, address {} flags 0x{:x}",
+            node_id,
+            relative_path.as_str(),
+            node.address,
+            node.flags
+        );
+        stats
+            .complete
+            .file_modify_count
+            .fetch_add(1, Ordering::Relaxed);
+        delta_add(delta, node_id, node.flags);
+        let block_dirtied = {
+            let mut block_writer = block.write();
+            let node = block_writer.node(node_index);
+            node.child = 0;
+            node.clear_all_change_flags();
+            block_writer.mark_dirty()
+        };
+        if block_dirtied {
+            state.block_modified(block.clone(), block_index);
+            state.mark_dirty();
+        }
+        stats.complete.file_count.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
     }
 
     lore_trace!(

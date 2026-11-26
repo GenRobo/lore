@@ -70,6 +70,7 @@ use crate::revision::revert::LoreRevertUnresolveFileEventData;
 use crate::revision::revert::LoreRevertUnresolveRevisionEventData;
 use crate::revision::sync;
 use crate::revision::sync::LoreRevisionSyncProgressEventData;
+use crate::revision::sync_lazy;
 use crate::stage;
 use crate::stage::StageError;
 use crate::state;
@@ -650,6 +651,20 @@ pub async fn merge_start(
             .await
             .forward::<MergeError>("deserializing current and staged state")?;
 
+    // A lazy workspace merges on the tree alone, which a linked repository cannot be: its
+    // files are brought to the mount path by realizing them.
+    let lazy = sync_lazy::prepare_merge(&repository)
+        .await
+        .forward::<MergeError>("Cannot merge")?;
+    if lazy && matches!(options.scope, MergeScope::Link(_)) {
+        return Err(NotSupported {
+            operation: "merging a linked repository in a lazy workspace. Merge in a full \
+                        checkout of the branch (`lore clone`), push, and sync this workspace"
+                .into(),
+        }
+        .into());
+    }
+
     match &options.scope {
         MergeScope::Link(link_path) => {
             // Link-scoped merges work on the staged state if one exists,
@@ -1112,6 +1127,17 @@ async fn merge_start_all(
 
     let eligible_links =
         enumerate_eligible_links(&repository, &state_current, branch, current_branch).await?;
+    if !eligible_links.is_empty() && sync_lazy::is_sparse_overlay(&repository) {
+        return Err(NotSupported {
+            operation: format!(
+                "merging the linked repository at {} in a lazy workspace. Merge the main \
+                 repository alone with `--ignore-links`, or merge in a full checkout of the \
+                 branch (`lore clone`), push, and sync this workspace",
+                eligible_links[0].link_path
+            ),
+        }
+        .into());
+    }
 
     let mut link_merge_entries = if let Some(ref state_staged) = state_staged_opt {
         state_staged
@@ -1774,6 +1800,31 @@ async fn refuse_type_collisions(
     )))
 }
 
+/// Refuse a merge made on the tree alone when it changes a linked repository: the files
+/// of a link are brought to its mount path by realizing them.
+fn refuse_lazy_link_changes(diff: &DiffResult) -> Result<(), MergeError> {
+    let is_link = |change: &NodeChange| {
+        change.from.flags.contains(NodeFlags::Link) || change.to.flags.contains(NodeFlags::Link)
+    };
+    let linked = diff.changes.iter().find(|change| is_link(change)).or_else(|| {
+        diff.conflicts
+            .iter()
+            .find_map(|(from, to)| [from, to].into_iter().find(|change| is_link(change)))
+    });
+    match linked {
+        None => Ok(()),
+        Some(change) => Err(NotSupported {
+            operation: format!(
+                "merging a change of the linked repository at {} in a lazy workspace. \
+                 Nothing was changed. Merge in a full checkout of the branch (`lore clone`), \
+                 push, and sync this workspace",
+                change.path
+            ),
+        }
+        .into()),
+    }
+}
+
 pub async fn apply_diff(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1835,11 +1886,27 @@ pub async fn apply_diff(
     settle_deletes_against_replacements(&mut diff);
     refuse_type_collisions(&repository, &diff, &state_base, &state_from, &state_to).await?;
 
+    // A merge in a sparse overlay is made on the tree alone: nothing is written, so there is
+    // no file to verify an incoming change against. What the overlay does hold is checked
+    // against the merged tree once it is built, before the merge is recorded.
+    let lazy = merge_type == MergeType::BranchMerge
+        && !repository.is_link()
+        && sync_lazy::is_sparse_overlay(&repository);
+    if lazy {
+        refuse_lazy_link_changes(&diff)?;
+    }
+    let (changes_to_verify, conflicts_to_verify): (&[NodeChange], &[(NodeChange, NodeChange)]) =
+        if lazy {
+            (&[], &[])
+        } else {
+            (&diff.changes, &diff.conflicts)
+        };
+
     // Queue up to a given number of parallel tasks to verify filesystem
     const MAX_TASK_COUNT: usize = 1000;
     let mut tasks = JoinSet::new();
     let mut failure = None;
-    for change in diff.changes.iter() {
+    for change in changes_to_verify.iter() {
         lore_spawn!(tasks, {
             let stats = stats.clone();
             let change = change.clone();
@@ -1895,7 +1962,7 @@ pub async fn apply_diff(
         return Err(err);
     }
 
-    for conflict in diff.conflicts.iter() {
+    for conflict in conflicts_to_verify.iter() {
         let (_, change_to) = &conflict;
         lore_spawn!(tasks, {
             let change_to = change_to.clone();
@@ -1953,7 +2020,7 @@ pub async fn apply_diff(
     // working tree. The actual on-disk realization for the link happens in
     // `stage_link_pin` -> `realize_link_pin_change`, which remaps paths to the
     // mount point before writing.
-    let skip_filesystem = repository.is_link();
+    let skip_filesystem = repository.is_link() || lazy;
 
     // Cross-link changes were filtered out earlier (right after sort) for
     // non-link contexts. For a link context the set is unfiltered and the
@@ -1974,19 +2041,31 @@ pub async fn apply_diff(
     lore_debug!("Realized non-conflict changes");
 
     let conflicts = Arc::new(diff.conflicts);
-    sync::realize_conflicts(
-        repository.clone(),
-        state_base.clone(),
-        state_from.clone(),
-        state_to.clone(),
-        Some(state_staged.clone()),
-        conflicts.clone(),
-        dry_run || skip_filesystem,
-        stats.clone(),
-        merge_type,
-    )
-    .await
-    .forward::<MergeError>("realizing conflict changes")?;
+    if lazy {
+        sync::stage_conflicts(
+            repository.clone(),
+            state_staged.clone(),
+            conflicts.clone(),
+            stats.clone(),
+            merge_type,
+        )
+        .await
+        .forward::<MergeError>("Cannot merge")?;
+    } else {
+        sync::realize_conflicts(
+            repository.clone(),
+            state_base.clone(),
+            state_from.clone(),
+            state_to.clone(),
+            Some(state_staged.clone()),
+            conflicts.clone(),
+            dry_run || skip_filesystem,
+            stats.clone(),
+            merge_type,
+        )
+        .await
+        .forward::<MergeError>("realizing conflict changes")?;
+    }
     lore_debug!("Realized conflict changes");
 
     event::LoreEvent::RevisionSyncProgress(LoreRevisionSyncProgressEventData::new(&stats)).send();
@@ -2111,6 +2190,40 @@ pub async fn apply_diff(
         .serialize(repository.clone(), token)
         .await
         .forward::<MergeError>("serializing staged state")?;
+
+    if lazy {
+        // The overlay is reconciled with the merged tree before the merge is recorded: a
+        // local change it collides with, or an open file it would change, fails it here
+        // with the workspace as it was.
+        let state_merged = state::State::deserialize(repository.clone(), signature)
+            .await
+            .forward::<MergeError>("deserializing merged state")?;
+        let contested: Vec<RelativePath> = conflicts
+            .iter()
+            .map(|(_, change_to)| change_to.path.clone())
+            .collect();
+        let tracking = sync_lazy::merge(&repository, token, &state_to, &state_merged, &contested)
+            .await
+            .forward::<MergeError>("Cannot merge")?;
+        if !dry_run {
+            // The tracking that survives, under the parents this merge is committed with:
+            // a tracked change whose overlay file the merge superseded must not be read as
+            // a deletion when the tracking is applied again.
+            let carried = tracking.paths();
+            if carried.is_empty() {
+                crate::merge_carry::delete(repository.clone()).await
+            } else {
+                crate::merge_carry::store(
+                    repository.clone(),
+                    state_to.revision(),
+                    state_from.revision(),
+                    &carried,
+                )
+                .await
+            }
+            .forward::<MergeError>("storing merge dirty-tracking carry")?;
+        }
+    }
 
     if !dry_run {
         crate::instance::store_staged_anchor(&repository, signature)
@@ -2653,6 +2766,20 @@ pub async fn merge_abort(
         }
     }
 
+    // A merge in a sparse overlay wrote no incoming file, so there is none to write back.
+    // The overlay is reconciled with the current revision instead, which drops the staged
+    // state: it goes last, after everything that can still refuse the abort.
+    if merge_type == MergeType::BranchMerge && sync_lazy::is_sparse_overlay(&repository) {
+        sync_lazy::unmerge(&repository, &state_staged, &state_current)
+            .await
+            .forward::<MergeError>("Cannot abort the merge")?;
+        event::LoreEvent::BranchMergeAbortEnd(LoreBranchMergeAbortEndEventData::default()).send();
+        if !execution_context().globals().dry_run() {
+            restore_carried_tracking(&repository).await;
+        }
+        return Ok(());
+    }
+
     let mut changes = state::diff_collect(
         repository.clone(),
         state_current.clone(),
@@ -2708,17 +2835,21 @@ pub async fn merge_abort(
 
     let _ = crate::instance::delete_staged_anchor(&repository).await;
 
-    // Aborting cancels the merge, not the user's unrelated dirty edits: restore
-    // the pre-existing dirty-only carry's tracking (its on-disk content was left
-    // untouched by the abort) before clearing the carry blob.
+    restore_carried_tracking(&repository).await;
+
+    Ok(())
+}
+
+/// Aborting cancels the merge, not the user's unrelated dirty edits: restore
+/// the pre-existing dirty-only carry's tracking (its on-disk content was left
+/// untouched by the abort) before clearing the carry blob.
+async fn restore_carried_tracking(repository: &Arc<RepositoryContext>) {
     if let Ok(Some(carry)) = crate::merge_carry::load(repository.clone()).await
         && !carry.paths.is_empty()
     {
         let _ = crate::file::dirty::dirty_relative_paths(repository.clone(), carry.paths).await;
     }
     let _ = crate::merge_carry::delete(repository.clone()).await;
-
-    Ok(())
 }
 
 pub async fn merge_restart(
@@ -2730,6 +2861,14 @@ pub async fn merge_restart(
         State::deserialize_current_and_staged(repository.clone())
             .await
             .forward::<MergeError>("deserializing current and staged state")?;
+    if sync_lazy::is_sparse_overlay(&repository) {
+        return Err(NotSupported {
+            operation: "restarting a merge in a lazy workspace: abort it (`lore branch merge \
+                        abort`) and merge again"
+                .into(),
+        }
+        .into());
+    }
     let state_staged = state_staged.unwrap_or_else(|| _state_current.clone());
 
     validate_merge_type(
@@ -2925,7 +3064,7 @@ pub async fn merge_unresolve(
 
     for path in paths.as_slice().iter() {
         let Ok(relative_path) =
-            RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
+            repository.workspace_path(repository.require_path()?, path.as_str())
         else {
             emit_path_ignore(path.as_str()).await;
             lore_debug!("Ignoring invalid path: {path}");
@@ -3190,6 +3329,41 @@ async fn resolve_single_file(
         return Ok(());
     }
 
+    // In a sparse overlay a path with no file reads as the current revision has it. Where
+    // that revision has nothing either, resolving the path as it stands would resolve it to
+    // the incoming side's file, which was never shown here.
+    if merge_type == MergeType::BranchMerge
+        && sync_lazy::is_sparse_overlay(repository)
+        && tokio::fs::symlink_metadata(&absolute_path).await.is_err()
+    {
+        let (current_revision, _branch) = crate::instance::load_current_anchor(repository)
+            .await
+            .forward::<MergeError>("loading current anchor")?;
+        let state_current = State::deserialize(repository.clone(), current_revision)
+            .await
+            .forward::<MergeError>("deserializing current state")?;
+        let mine = state_current
+            .find_node_link(repository.clone(), relative_path.as_str())
+            .await
+            .is_ok_and(|link| link.is_valid());
+        if !mine {
+            // A merge of the branch with its own remote records the remote side first.
+            let (keep, take) = if state_staged.parent_self() == current_revision {
+                ("mine", "theirs")
+            } else {
+                ("theirs", "mine")
+            };
+            return Err(InvalidArguments {
+                reason: format!(
+                    "{relative_path} was deleted on this side of the merge and changed on the \
+                     incoming one: resolve it with `lore branch merge resolve {keep}` (it \
+                     stays deleted) or `lore branch merge resolve {take}` (the incoming file)"
+                ),
+            }
+            .into());
+        }
+    }
+
     let was_modified = if node.is_staged_merge_unresolved() {
         node.flags |= NodeFlags::StagedMergeResolved;
 
@@ -3356,7 +3530,7 @@ pub async fn merge_resolve(
 
     for path in paths.as_slice().iter() {
         let Ok(relative_path) =
-            RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
+            repository.workspace_path(repository.require_path()?, path.as_str())
         else {
             emit_path_ignore(path.as_str()).await;
             lore_warn!("Ignoring invalid path: {path}");
