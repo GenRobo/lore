@@ -212,6 +212,38 @@ impl Workspace {
             .unwrap_or_else(|| panic!("no revision in:\n{output}"))
     }
 
+    /// The branch the workspace is on, as `lore status` names it.
+    fn branch(&self) -> String {
+        let status = self.ok(&self.repository, &["status"]);
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("On branch "))
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_else(|| panic!("no branch in:\n{status}"))
+            .to_owned()
+    }
+
+    /// Record everything changed through the mount as one revision; returns it.
+    fn commit(&self, message: &str) -> String {
+        self.ok(&self.repository, &["stage", "."]);
+        self.ok(&self.repository, &["commit", message]);
+        self.revision()
+    }
+
+    fn overlay_has(&self, backing: &str, path: &str) -> bool {
+        self.backing(backing).join(path).symlink_metadata().is_ok()
+    }
+
+    /// What a process that has nothing to do with this one reads through the mount.
+    fn read_afresh(&self, path: &str) -> String {
+        let output = Command::new("cat")
+            .arg(self.view.join(path))
+            .output()
+            .expect("run cat");
+        assert!(output.status.success(), "cat {path}: {}", text(&output));
+        String::from_utf8(output.stdout).expect("utf-8")
+    }
+
     fn scan(&self) -> String {
         self.ok(&self.repository, &["status", "--scan"])
     }
@@ -253,12 +285,26 @@ impl Workspace {
 
     fn unmount(&mut self) {
         let mut provider = self.provider.take().expect("mounted");
-        let status = Command::new("fusermount3")
-            .arg("-u")
-            .arg(&self.view)
-            .status()
-            .expect("fusermount3");
-        assert!(status.success(), "unmount failed");
+        // The tests run as threads of one process and each starts other processes. A child
+        // forked by another test holds this test's descriptors and mappings from its fork
+        // to its exec, and the kernel calls the mount busy for that moment.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let output = Command::new("fusermount3")
+                .arg("-u")
+                .arg(&self.view)
+                .output()
+                .expect("fusermount3");
+            if output.status.success() {
+                break;
+            }
+            let reason = text(&output);
+            assert!(
+                reason.contains("busy") && Instant::now() < deadline,
+                "unmount failed: {reason}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let status = provider.wait().expect("provider exit");
         assert!(
             status.success(),
@@ -592,8 +638,8 @@ fn the_repository_lock_is_held_from_mount_to_unmount() {
     });
 
     for round in 0..3 {
-        let sync = workspace.refused(&workspace.repository, &["sync"]);
-        assert!(sync.contains(LOCKED), "{sync}");
+        let unstage = workspace.refused(&workspace.repository, &["unstage", "edit.bin"]);
+        assert!(unstage.contains(LOCKED), "{unstage}");
         workspace.write("edit.bin", &format!("round {round}\n"));
         assert!(workspace.scan().contains("M edit.bin"));
         workspace.ok(&workspace.repository, &["stage", "."]);
@@ -602,7 +648,7 @@ fn the_repository_lock_is_held_from_mount_to_unmount() {
         assert!(branches.contains("branchListEntry"), "{branches}");
     }
     // Not admitted through the mount, whatever its options: a scan cannot stage a sparse
-    // overlay, and these commands change what the mount serves.
+    // overlay, and the owner runs none of the other commands.
     let scan = workspace.refused(&workspace.repository, &["file", "stage", "--scan", "."]);
     assert!(
         scan.contains("A scan cannot stage through a live FUSE mount"),
@@ -613,9 +659,14 @@ fn the_repository_lock_is_held_from_mount_to_unmount() {
         reset.contains("not supported through a mounted workspace"),
         "{reset}"
     );
+    let selective = workspace.refused(&workspace.repository, &["sync", "--root-file", "a"]);
+    assert!(
+        selective.contains("not supported through a mounted workspace"),
+        "{selective}"
+    );
     for command in [
-        &["sync"][..],
-        &["branch", "create", "other"],
+        &["reset", "edit.bin"][..],
+        &["branch", "archive", "main"],
         &["file", "unstage", "edit.bin"],
     ] {
         let refusal = workspace.refused(&workspace.repository, command);
@@ -637,7 +688,9 @@ fn the_repository_lock_is_held_from_mount_to_unmount() {
     workspace.unmount();
     assert_eq!(lock_is_held(&workspace.repository), Some(false));
     // With the mount gone the same command opens the repository itself.
-    assert!(!text(&workspace.run(&workspace.repository, &["sync"])).contains(LOCKED));
+    assert!(
+        !text(&workspace.run(&workspace.repository, &["unstage", "edit.bin"])).contains(LOCKED)
+    );
 }
 
 // A result is reported only once it is durable in the owner's stores: killing the owner
@@ -693,10 +746,16 @@ fn a_read_only_mount_reports_and_records_nothing() {
     assert!(history.contains(&seed), "{history}");
     // ...and nothing is recorded through it.
     for command in [
-        &["file", "stage", "edit.bin"][..],
+        &["sync"][..],
+        &["branch", "create", "other"],
+        &["branch", "switch", "main"],
+        &["file", "stage", "edit.bin"],
         &["stage", "."],
         &["commit", "from a read-only mount"],
         &["push"],
+        &["sync"],
+        &["branch", "create", "other"],
+        &["branch", "switch", "main"],
     ] {
         let refusal = workspace.refused(&workspace.repository, command);
         assert!(
@@ -704,8 +763,8 @@ fn a_read_only_mount_reports_and_records_nothing() {
             "{command:?}: {refusal}"
         );
     }
-    let sync = workspace.refused(&workspace.repository, &["sync"]);
-    assert!(sync.contains(LOCKED), "{sync}");
+    let unstage = workspace.refused(&workspace.repository, &["unstage", "edit.bin"]);
+    assert!(unstage.contains(LOCKED), "{unstage}");
     workspace.unmount();
     assert_eq!(workspace.revision(), seed, "nothing was recorded");
     assert!(workspace.scan().contains("M edit.bin"));
@@ -989,4 +1048,592 @@ fn an_owner_of_another_build_fails_the_command() {
 
     // With no endpoint the command opens the repository itself, as it always did.
     assert!(workspace.scan().contains(CLEAN));
+}
+
+/// A file of the mount mapped into this process, with no descriptor left open on it.
+struct Mapping {
+    address: *mut libc::c_void,
+    len: usize,
+}
+
+impl Mapping {
+    fn of(path: &Path, len: usize) -> Self {
+        let file = fs::File::open(path).expect("open for mapping");
+        // SAFETY: a private read-only mapping of a file this function has open; the
+        // result is checked, and unmapped exactly once in `drop`.
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(address, libc::MAP_FAILED, "mmap through the mount");
+        Self { address, len }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the mapping is `len` readable bytes until `drop`.
+        unsafe { std::slice::from_raw_parts(self.address.cast::<u8>(), self.len) }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: the address and length are those `mmap` returned.
+        unsafe { libc::munmap(self.address, self.len) };
+    }
+}
+
+// `lore sync <revision>` through the mount: backward, then forward. After each, every read
+// through the mount is of the revision the workspace moved to — of a file that was read
+// before the move, of one that never was, from this process and from a fresh one — and the
+// files that changed are not fetched into the overlay to get there.
+#[test]
+fn a_live_mount_moves_between_revisions_and_serves_each_ones_bytes() {
+    let seed = [
+        ("read.bin", "read at one\n"),
+        ("cold.bin", "cold at one\n"),
+        ("same.bin", "the same in both\n"),
+        ("gone/old.bin", "only in one\n"),
+    ];
+    let Some(mut workspace) = Workspace::seeded(&seed) else {
+        return;
+    };
+    workspace.mount("overlay", &[]);
+    let one = workspace.revision();
+    workspace.write("read.bin", "read at two, and longer than it was\n");
+    workspace.write("cold.bin", "cold at two\n");
+    workspace.write("new/added.bin", "only in two\n");
+    fs::remove_file(workspace.view.join("gone/old.bin")).expect("delete through the mount");
+    let two = workspace.commit("two");
+    assert_ne!(one, two);
+    let at_two = [
+        ("cold.bin", "cold at two\n"),
+        ("new/added.bin", "only in two\n"),
+        ("read.bin", "read at two, and longer than it was\n"),
+        ("same.bin", "the same in both\n"),
+    ];
+    assert_eq!(workspace.tree(), pairs(&at_two));
+
+    // Backward. The overlay's copies of revision two would hide revision one: they go.
+    workspace.ok(&workspace.repository, &["sync", &one]);
+    assert_eq!(workspace.revision(), one);
+    assert_eq!(workspace.read("read.bin"), "read at one\n");
+    assert_eq!(workspace.read_afresh("read.bin"), "read at one\n");
+    assert_eq!(workspace.read("gone/old.bin"), "only in one\n");
+    assert!(!workspace.view.join("new/added.bin").exists());
+    for path in ["read.bin", "cold.bin", "new/added.bin", "new"] {
+        assert!(!workspace.overlay_has("overlay", path), "{path} stayed");
+    }
+    assert!(workspace.scan().contains(CLEAN));
+
+    // Forward, with `read.bin` in the page cache from the reads above and `cold.bin` not
+    // read at this revision at all.
+    workspace.ok(&workspace.repository, &["sync", &two]);
+    assert_eq!(workspace.revision(), two);
+    assert_eq!(
+        workspace.read("read.bin"),
+        "read at two, and longer than it was\n"
+    );
+    assert_eq!(
+        workspace.read_afresh("read.bin"),
+        "read at two, and longer than it was\n"
+    );
+    assert_eq!(workspace.read("cold.bin"), "cold at two\n");
+    assert_eq!(workspace.read_afresh("cold.bin"), "cold at two\n");
+    assert!(!workspace.view.join("gone/old.bin").exists());
+    assert_eq!(workspace.tree(), pairs(&at_two));
+    assert!(workspace.scan().contains(CLEAN));
+    // Nothing was materialized to get there.
+    for (path, _) in at_two {
+        assert!(
+            !workspace.overlay_has("overlay", path),
+            "{path} was fetched"
+        );
+    }
+
+    // And back once more, now that everything was read at revision two.
+    workspace.ok(&workspace.repository, &["sync", &one]);
+    let mut at_one = pairs(&seed);
+    at_one.sort();
+    assert_eq!(workspace.tree(), at_one);
+    workspace.unmount();
+
+    // What the mount moved to is what the repository is at.
+    assert_eq!(workspace.revision(), one);
+}
+
+// `lore branch create` and `lore branch switch` through the mount, as GRID's post-checkout
+// hook runs them: the new branch is created where the workspace stands, and switching away
+// and back changes the branch, the revision and the bytes together.
+#[test]
+fn a_live_mount_creates_a_branch_and_switches_between_branches() {
+    let Some(mut workspace) = Workspace::seeded(&[
+        ("asset.bin", "asset on main\n"),
+        ("other.bin", "untouched\n"),
+    ]) else {
+        return;
+    };
+    workspace.mount("overlay", &[]);
+    let main = workspace.revision();
+    assert_eq!(workspace.branch(), "main");
+
+    workspace.ok(&workspace.repository, &["branch", "create", "feature"]);
+    assert_eq!(workspace.branch(), "feature");
+    // The hook then notes on the Lore branch which git branch it mirrors.
+    let note = ["branch", "metadata", "set", "git-branch", "feature/x"];
+    // Branch metadata lives on the server, and this test has none: the owner ran the
+    // command and it failed for that reason, not on the repository lock.
+    let noted = workspace.refused(&workspace.repository, &note);
+    assert!(noted.contains("remote connection required"), "{noted}");
+    assert!(!noted.contains(LOCKED), "{noted}");
+    assert_eq!(workspace.revision(), main);
+    assert_eq!(workspace.read("asset.bin"), "asset on main\n");
+    workspace.write("asset.bin", "asset on feature\n");
+    let feature = workspace.commit("on feature");
+    assert_ne!(feature, main);
+
+    workspace.ok(&workspace.repository, &["branch", "switch", "main"]);
+    assert_eq!(workspace.branch(), "main");
+    assert_eq!(workspace.revision(), main);
+    assert_eq!(workspace.read("asset.bin"), "asset on main\n");
+    assert_eq!(workspace.read_afresh("asset.bin"), "asset on main\n");
+    assert!(!workspace.overlay_has("overlay", "asset.bin"));
+    assert!(workspace.scan().contains(CLEAN));
+
+    // Back, naming the revision as the hook does when it has a pin.
+    workspace.ok(
+        &workspace.repository,
+        &["branch", "switch", "feature", &feature],
+    );
+    assert_eq!(workspace.branch(), "feature");
+    assert_eq!(workspace.revision(), feature);
+    assert_eq!(workspace.read("asset.bin"), "asset on feature\n");
+    assert_eq!(workspace.read_afresh("asset.bin"), "asset on feature\n");
+    assert_eq!(workspace.read("other.bin"), "untouched\n");
+
+    // A branch that does not exist moves nothing.
+    let missing = workspace.refused(&workspace.repository, &["branch", "switch", "nowhere"]);
+    assert!(!missing.contains(LOCKED), "{missing}");
+    assert_eq!(workspace.branch(), "feature");
+    assert_eq!(workspace.revision(), feature);
+
+    // Moving only the anchors would leave the mount serving the other branch's files.
+    let bare = workspace.refused(
+        &workspace.repository,
+        &["branch", "switch", "main", "--bare"],
+    );
+    assert!(
+        bare.contains("not supported through a mounted workspace"),
+        "{bare}"
+    );
+    assert_eq!(workspace.branch(), "feature");
+    workspace.unmount();
+    assert_eq!(workspace.revision(), feature);
+}
+
+// Local changes and a move: a change the incoming revision also touches refuses the move,
+// names the file, and changes nothing; every other local edit, addition and deletion is
+// there afterwards exactly as it was, and still reported as a change.
+#[test]
+fn a_move_keeps_local_changes_or_is_refused_naming_them() {
+    let Some(mut workspace) = Workspace::seeded(&[
+        ("both.bin", "both at one\n"),
+        ("mine.bin", "mine at one\n"),
+        ("theirs.bin", "theirs at one\n"),
+        ("deleted.bin", "deleted locally\n"),
+    ]) else {
+        return;
+    };
+    workspace.mount("overlay", &[]);
+    let one = workspace.revision();
+    workspace.write("both.bin", "both at two\n");
+    workspace.write("theirs.bin", "theirs at two\n");
+    let two = workspace.commit("two");
+    workspace.ok(&workspace.repository, &["sync", &one]);
+
+    workspace.write("both.bin", "both, edited here\n");
+    workspace.write("mine.bin", "mine, edited here\n");
+    workspace.write("added.bin", "added here\n");
+    fs::remove_file(workspace.view.join("deleted.bin")).expect("delete through the mount");
+    let local = [
+        ("added.bin", "added here\n"),
+        ("both.bin", "both, edited here\n"),
+        ("mine.bin", "mine, edited here\n"),
+        ("theirs.bin", "theirs at one\n"),
+    ];
+    assert_eq!(workspace.tree(), pairs(&local));
+
+    for command in [&["sync", &two][..], &["branch", "switch", "main", &two]] {
+        let refusal = workspace.refused(&workspace.repository, command);
+        assert!(
+            refusal.contains("both.bin (modified locally and in the incoming revision)"),
+            "{command:?}: {refusal}"
+        );
+        assert!(refusal.contains("Nothing was changed"), "{refusal}");
+        assert!(!refusal.contains("mine.bin"), "{refusal}");
+        assert_eq!(workspace.revision(), one);
+        assert_eq!(workspace.tree(), pairs(&local));
+    }
+
+    // Give up the one edit that collides; the others ride along.
+    workspace.write("both.bin", "both at one\n");
+    workspace.ok(&workspace.repository, &["sync", &two]);
+    assert_eq!(workspace.revision(), two);
+    assert_eq!(
+        workspace.tree(),
+        pairs(&[
+            ("added.bin", "added here\n"),
+            ("both.bin", "both at two\n"),
+            ("mine.bin", "mine, edited here\n"),
+            ("theirs.bin", "theirs at two\n"),
+        ])
+    );
+    assert_eq!(workspace.read_afresh("mine.bin"), "mine, edited here\n");
+    assert!(!workspace.overlay_has("overlay", "both.bin"));
+    let scan = workspace.scan();
+    for change in ["M mine.bin", "A added.bin", "D deleted.bin"] {
+        assert!(scan.contains(change), "{change} missing from:\n{scan}");
+    }
+    for unchanged in ["both.bin", "theirs.bin"] {
+        assert!(!scan.contains(unchanged), "{unchanged} in:\n{scan}");
+    }
+
+    // The surviving changes are recorded on top of the revision the workspace moved to.
+    let three = workspace.commit("three");
+    assert_ne!(three, two);
+    workspace.unmount();
+    workspace.mount("fresh", &[]);
+    assert_eq!(
+        workspace.tree(),
+        pairs(&[
+            ("added.bin", "added here\n"),
+            ("both.bin", "both at two\n"),
+            ("mine.bin", "mine, edited here\n"),
+            ("theirs.bin", "theirs at two\n"),
+        ])
+    );
+    workspace.unmount();
+}
+
+// A file that is open while the workspace moves would be read across two revisions. If the
+// move changes it, the move is refused and names it; a file the move leaves alone stays
+// open and readable throughout. A mapping counts for as long as it exists, with or without
+// a descriptor.
+#[test]
+fn a_move_is_refused_while_a_file_it_changes_is_open() {
+    let Some(mut workspace) = Workspace::seeded(&[
+        ("changed.bin", "changed at one\n"),
+        ("removed.bin", "removed in two\n"),
+        ("same.bin", "the same in both\n"),
+    ]) else {
+        return;
+    };
+    workspace.mount("overlay", &[]);
+    let one = workspace.revision();
+    workspace.write("changed.bin", "changed at two\n");
+    fs::remove_file(workspace.view.join("removed.bin")).expect("delete through the mount");
+    let two = workspace.commit("two");
+    workspace.ok(&workspace.repository, &["sync", &one]);
+
+    let refused = |workspace: &Workspace, named: &[&str]| {
+        let refusal = workspace.refused(&workspace.repository, &["sync", &two]);
+        assert!(
+            refusal.contains("Files open through the mount would change"),
+            "{refusal}"
+        );
+        for path in named {
+            assert!(refusal.contains(path), "{path} not named in:\n{refusal}");
+        }
+        assert!(!refusal.contains("same.bin"), "{refusal}");
+        assert!(refusal.contains("Nothing was changed"), "{refusal}");
+        assert_eq!(workspace.revision(), one);
+        assert_eq!(workspace.read("changed.bin"), "changed at one\n");
+        assert_eq!(workspace.read("removed.bin"), "removed in two\n");
+    };
+
+    // Open for reading; one of them only as far as the first byte.
+    let mut same = fs::File::open(workspace.view.join("same.bin")).expect("open");
+    let mut first = [0u8; 1];
+    same.read_exact(&mut first).expect("read");
+    let changed = fs::File::open(workspace.view.join("changed.bin")).expect("open");
+    let removed = fs::File::open(workspace.view.join("removed.bin")).expect("open");
+    refused(&workspace, &["changed.bin", "removed.bin"]);
+    drop(removed);
+    refused(&workspace, &["changed.bin"]);
+    drop(changed);
+
+    // Mapped, and the descriptor closed.
+    let mapped = Mapping::of(
+        &workspace.view.join("changed.bin"),
+        "changed at one\n".len(),
+    );
+    assert_eq!(mapped.bytes(), b"changed at one\n");
+    refused(&workspace, &["changed.bin"]);
+    assert_eq!(mapped.bytes(), b"changed at one\n");
+    drop(mapped);
+
+    // Open for writing, nothing written yet.
+    let writer = fs::OpenOptions::new()
+        .write(true)
+        .open(workspace.view.join("changed.bin"))
+        .expect("open for writing");
+    let refusal = workspace.refused(&workspace.repository, &["sync", &two]);
+    assert!(
+        refusal.contains("Files open through the mount would change")
+            && refusal.contains("changed.bin"),
+        "{refusal}"
+    );
+    drop(writer);
+    assert_eq!(workspace.revision(), one);
+
+    // Only files the move leaves alone are open now: one read, one mapped, one being
+    // written that no revision has.
+    let kept = Mapping::of(&workspace.view.join("same.bin"), "the same in both\n".len());
+    let mut note = fs::File::create(workspace.view.join("note.txt")).expect("create");
+    note.write_all(b"written before, ").expect("write");
+    workspace.ok(&workspace.repository, &["sync", &two]);
+    assert_eq!(workspace.read("changed.bin"), "changed at two\n");
+    assert!(!workspace.view.join("removed.bin").exists());
+    let mut rest = Vec::new();
+    same.read_to_end(&mut rest)
+        .expect("read on across the move");
+    assert_eq!(rest, b"he same in both\n");
+    assert_eq!(kept.bytes(), b"the same in both\n");
+    note.write_all(b"and after the move\n").expect("write");
+    drop(note);
+    assert_eq!(workspace.revision(), two);
+    assert_eq!(
+        workspace.read("note.txt"),
+        "written before, and after the move\n"
+    );
+    assert!(workspace.scan().contains("A note.txt"));
+    drop(kept);
+    drop(same);
+    workspace.unmount();
+}
+
+// The owner is killed while it moves the workspace. Whatever it had done by then, the next
+// mount serves one revision — the one the repository says it is at — with the local edit
+// intact, or says loudly that it cannot; and a move that was reported done is done.
+#[test]
+fn a_move_cut_short_leaves_one_revision_or_a_loud_refusal() {
+    const FILES: usize = 48;
+    let names: Vec<String> = (0..FILES)
+        .map(|index| format!("many/{index:02}.bin"))
+        .collect();
+    let mut seed: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "one\n")).collect();
+    seed.push(("mine.bin", "mine at one\n"));
+    let Some(mut workspace) = Workspace::seeded(&seed) else {
+        return;
+    };
+    workspace.mount("overlay", &[]);
+    let one = workspace.revision();
+    for name in &names {
+        workspace.write(name, "two\n");
+    }
+    let two = workspace.commit("two");
+    workspace.ok(&workspace.repository, &["sync", &one]);
+    workspace.write("mine.bin", "mine, edited here\n");
+    workspace.unmount();
+
+    let mut outcomes = Vec::new();
+    for delay in [0u64, 15, 30, 45, 60, 80, 100, 130, 160, 200] {
+        workspace.mount("overlay", &[]);
+        let at = workspace.revision();
+        let (target, other) = if at == one {
+            (&two, &one)
+        } else {
+            (&one, &two)
+        };
+        // Unmodified copies in the overlay, for the move to compare and remove.
+        for name in &names {
+            drop(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(workspace.view.join(name))
+                    .expect("open for writing"),
+            );
+        }
+        let mover = workspace
+            .command(&workspace.repository)
+            .args(["sync", target])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn lore sync");
+        std::thread::sleep(Duration::from_millis(delay));
+        let mut provider = workspace.provider.take().expect("mounted");
+        provider.kill().expect("kill the owner");
+        provider.wait().expect("owner exit");
+        let moved = mover.wait_with_output().expect("lore sync");
+        let _ = Command::new("fusermount3")
+            .args(["-u", "-z"])
+            .arg(&workspace.view)
+            .status();
+
+        // The repository on its own, then a fresh mount of it.
+        let landed = workspace.revision();
+        assert!(landed == *target || landed == *other, "at {landed}");
+        if moved.status.success() {
+            assert_eq!(landed, *target, "a move reported done was not");
+        }
+        workspace.mount("overlay", &[]);
+        assert_eq!(workspace.revision(), landed);
+        let content = if landed == one { "one\n" } else { "two\n" };
+        for name in &names {
+            assert_eq!(
+                workspace.read(name),
+                content,
+                "{name} after a {delay} ms cut"
+            );
+        }
+        assert_eq!(workspace.read("mine.bin"), "mine, edited here\n");
+        let scan = workspace.scan();
+        assert!(scan.contains("M mine.bin"), "{scan}");
+        assert!(!scan.contains("many/"), "{scan}");
+        workspace.unmount();
+        outcomes.push((delay, moved.status.success(), landed == *target));
+    }
+    eprintln!("cuts (delay ms, reported done, landed on target): {outcomes:?}");
+}
+
+// Readers that come and go while the workspace moves back and forth. Each of them reads one
+// revision's file from its first byte to its last, never part of one and part of the other,
+// and once a move has been reported done no reader that starts afterwards sees the revision
+// it left. A move that finds the file open is refused and tried again.
+#[test]
+fn readers_racing_a_move_see_one_revision_each() {
+    let first = "1".repeat(300_000);
+    let second = "2".repeat(450_000);
+    let Some(mut workspace) = Workspace::seeded(&[("big.bin", &first), ("small.bin", "one\n")])
+    else {
+        return;
+    };
+    workspace.mount("overlay", &[]);
+    let one = workspace.revision();
+    workspace.write("big.bin", &second);
+    workspace.write("small.bin", "two\n");
+    let two = workspace.commit("two");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let readers: Vec<_> = (0..3)
+        .map(|_| {
+            let (stop, reads) = (stop.clone(), reads.clone());
+            let path = workspace.view.join("big.bin");
+            let (first, second) = (first.clone(), second.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let content = fs::read_to_string(&path).expect("read through the mount");
+                    assert!(
+                        content == first || content == second,
+                        "a read of {} bytes starting with {:?} is neither revision's file",
+                        content.len(),
+                        &content[..content.len().min(8)]
+                    );
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        })
+        .collect();
+
+    let mut refusals = 0;
+    for round in 0..12 {
+        let (target, big, small) = if round % 2 == 0 {
+            (&one, &first, "one\n")
+        } else {
+            (&two, &second, "two\n")
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let output = workspace.run(&workspace.repository, &["sync", target]);
+            if output.status.success() {
+                break;
+            }
+            let refusal = text(&output);
+            assert!(
+                refusal.contains("Files open through the mount would change")
+                    && refusal.contains("big.bin"),
+                "{refusal}"
+            );
+            assert!(Instant::now() < deadline, "the move never got through");
+            refusals += 1;
+        }
+        // Reported done: nothing read from here on is the other revision.
+        assert_eq!(workspace.read("small.bin"), small);
+        assert_eq!(workspace.read_afresh("small.bin"), small);
+        assert!(
+            workspace.read("big.bin") == *big,
+            "round {round}: stale big.bin"
+        );
+        assert!(
+            workspace.read_afresh("big.bin") == *big,
+            "round {round}: stale big.bin"
+        );
+    }
+    stop.store(true, Ordering::Relaxed);
+    for reader in readers {
+        reader.join().expect("reader");
+    }
+    eprintln!(
+        "{} racing reads, {refusals} moves refused for an open file",
+        reads.load(Ordering::Relaxed)
+    );
+    assert!(
+        reads.load(Ordering::Relaxed) > 50,
+        "the move was barely raced"
+    );
+    workspace.unmount();
+}
+
+// `lore sync --reset` gives up every local change, as it does without a mount: the overlay
+// is emptied and the mount shows the target revision as committed. A file whose local
+// content would vanish that way is not taken from under a process that has it open.
+#[test]
+fn a_reset_discards_local_changes_but_not_under_an_open_file() {
+    let Some(mut workspace) =
+        Workspace::seeded(&[("both.bin", "both at one\n"), ("mine.bin", "mine at one\n")])
+    else {
+        return;
+    };
+    workspace.mount("overlay", &[]);
+    let one = workspace.revision();
+    workspace.write("both.bin", "both at two\n");
+    let two = workspace.commit("two");
+    workspace.ok(&workspace.repository, &["sync", &one]);
+    workspace.write("both.bin", "both, edited here\n");
+    workspace.write("mine.bin", "mine, edited here\n");
+    workspace.write("added.bin", "added here\n");
+
+    // `mine.bin` is the same in both revisions; what the reset discards is its edit.
+    let reader = fs::File::open(workspace.view.join("mine.bin")).expect("open");
+    let refusal = workspace.refused(&workspace.repository, &["sync", "--reset", &two]);
+    assert!(
+        refusal.contains("Files open through the mount would change")
+            && refusal.contains("mine.bin"),
+        "{refusal}"
+    );
+    assert_eq!(workspace.revision(), one);
+    assert_eq!(workspace.read("both.bin"), "both, edited here\n");
+    assert_eq!(workspace.read("mine.bin"), "mine, edited here\n");
+    drop(reader);
+
+    workspace.ok(&workspace.repository, &["sync", "--reset", &two]);
+    assert_eq!(workspace.revision(), two);
+    assert_eq!(
+        workspace.tree(),
+        pairs(&[("both.bin", "both at two\n"), ("mine.bin", "mine at one\n")])
+    );
+    assert_eq!(workspace.read_afresh("mine.bin"), "mine at one\n");
+    assert!(workspace.scan().contains(CLEAN));
+    for path in ["both.bin", "mine.bin", "added.bin"] {
+        assert!(!workspace.overlay_has("overlay", path), "{path} stayed");
+    }
+    workspace.unmount();
 }

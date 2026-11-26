@@ -10,17 +10,24 @@ use std::path::PathBuf;
 
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreGlobalArgs;
+use lore_revision::interface::LoreMetadataType;
 use lore_revision::interface::LoreString;
+use lore_revision::repository::served::Fence;
 use serde::Deserialize;
 
+use crate::branch::LoreBranchCreateArgs;
 use crate::branch::LoreBranchListArgs;
+use crate::branch::LoreBranchMetadataGetArgs;
+use crate::branch::LoreBranchMetadataSetArgs;
 use crate::branch::LoreBranchPushArgs;
+use crate::branch::LoreBranchSwitchArgs;
 use crate::file::LoreFileStageArgs;
 use crate::remote::command::LoreCommand;
 use crate::remote::message::MessageToServer;
 use crate::repository::LoreRepositoryStatusArgs;
 use crate::revision::LoreRevisionCommitArgs;
 use crate::revision::LoreRevisionHistoryArgs;
+use crate::revision::LoreRevisionSyncArgs;
 
 /// Whether a command of this argument type is ever sent to a mount owner. Everything else
 /// opens the repository itself, and so fails on the owner's lock while the mount lives.
@@ -32,10 +39,15 @@ pub(super) fn routable<T: 'static>() -> bool {
         || id == TypeId::of::<LoreBranchListArgs>()
         || id == TypeId::of::<LoreRevisionHistoryArgs>()
         || id == TypeId::of::<LoreBranchPushArgs>()
+        || id == TypeId::of::<LoreBranchMetadataGetArgs>()
+        || id == TypeId::of::<LoreBranchMetadataSetArgs>()
+        || id == TypeId::of::<LoreBranchCreateArgs>()
+        || id == TypeId::of::<LoreBranchSwitchArgs>()
+        || id == TypeId::of::<LoreRevisionSyncArgs>()
 }
 
 /// The same serde representation as [`MessageToServer`], restricted to the admitted
-/// commands: a general service command (raw storage, login, sync, service control) does not
+/// commands: a general service command (raw storage, login, service control) does not
 /// deserialize at all.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,16 +64,32 @@ enum Command {
     BranchList(LoreBranchListArgs),
     RevisionHistory(LoreRevisionHistoryArgs),
     BranchPush(LoreBranchPushArgs),
+    BranchMetadataGet(LoreBranchMetadataGetArgs),
+    BranchMetadataSet(LoreBranchMetadataSetArgs),
+    BranchCreate(LoreBranchCreateArgs),
+    BranchSwitch(LoreBranchSwitchArgs),
+    RevisionSync(LoreRevisionSyncArgs),
 }
 
-/// Whether a command reads or changes the working tree or the staged state, and so has to
-/// be ordered with the changes made through the mount. Listing branches, reading history
-/// and pushing committed revisions touch neither.
-pub(super) fn uses_working_tree(command: &LoreCommand) -> bool {
-    !matches!(
-        command,
-        LoreCommand::BranchList(_) | LoreCommand::RevisionHistory(_) | LoreCommand::BranchPush(_)
-    )
+/// How a command has to be ordered with the changes made through the mount: `None` when it
+/// neither reads nor changes the working tree, the staged state or the workspace's anchors.
+/// Listing branches, reading history, pushing committed revisions and reading or writing a
+/// branch's metadata touch none of them.
+pub(super) fn fence(command: &LoreCommand) -> Option<Fence> {
+    match command {
+        LoreCommand::BranchList(_)
+        | LoreCommand::RevisionHistory(_)
+        | LoreCommand::BranchPush(_)
+        | LoreCommand::BranchMetadataGet(_)
+        | LoreCommand::BranchMetadataSet(_) => None,
+        // These move the workspace's anchors and hash no file a writer could still change;
+        // the ones that change what the mount serves ask the provider which files are open
+        // once they know where they are going.
+        LoreCommand::BranchCreate(_)
+        | LoreCommand::BranchSwitch(_)
+        | LoreCommand::RevisionSync(_) => Some(Fence::Moved),
+        _ => Some(Fence::Recorded),
+    }
 }
 
 /// Refuse the options the owner cannot honour. Run by the client before it sends anything
@@ -103,7 +131,25 @@ pub(super) fn check(globals: &LoreGlobalArgs, command: &LoreCommand) -> io::Resu
         LoreCommand::BranchPush(args) => {
             (args.fast_forward_merge != 0).then_some("push with a fast-forward merge")
         }
-        LoreCommand::BranchList(_) | LoreCommand::RevisionHistory(_) => None,
+        // Moving only the anchors would leave the mount serving a revision the repository
+        // is no longer at.
+        LoreCommand::BranchSwitch(args) => (args.bare != 0).then_some("branch switch --bare"),
+        // A served workspace materializes nothing, so there is nothing to select.
+        LoreCommand::RevisionSync(args) => (!(args.root_files.is_empty()
+            && args.dependency_tags.is_empty()
+            && args.dependency_recursive == 0
+            && args.dependency_depth_limit == 0))
+            .then_some("a dependency-selective sync"),
+        // A binary value is a path the owner would read on the caller's word.
+        LoreCommand::BranchMetadataSet(args) => args
+            .formats
+            .as_slice()
+            .contains(&LoreMetadataType::Binary)
+            .then_some("branch metadata set --binary"),
+        LoreCommand::BranchList(_)
+        | LoreCommand::RevisionHistory(_)
+        | LoreCommand::BranchMetadataGet(_)
+        | LoreCommand::BranchCreate(_) => None,
         _ => Some("this command"),
     };
     match unsupported {
@@ -114,19 +160,33 @@ pub(super) fn check(globals: &LoreGlobalArgs, command: &LoreCommand) -> io::Resu
     }
 }
 
-/// What a read-only mount refuses: every command that records something. It reports the
-/// revision, the workspace state, the branches and the history, and nothing else.
-pub(super) fn permit(command: &LoreCommand, read_only: bool) -> io::Result<()> {
-    let mutation = match command {
-        LoreCommand::FileStage(_) => "stage",
-        LoreCommand::RevisionCommit(_) => "commit",
-        LoreCommand::BranchPush(_) => "push",
+/// What this mount refuses of the commands a mount can answer. A read-only mount refuses
+/// every command that records something or moves the workspace: it reports the revision,
+/// the workspace state, the branches and the history, and nothing else. A mount whose
+/// provider cannot replace what it serves (`transitions` false) refuses the commands that
+/// move the workspace to another revision.
+pub(super) fn permit(command: &LoreCommand, read_only: bool, transitions: bool) -> io::Result<()> {
+    let (mutation, transition) = match command {
+        LoreCommand::FileStage(_) => ("stage", false),
+        LoreCommand::RevisionCommit(_) => ("commit", false),
+        LoreCommand::BranchPush(_) => ("push", false),
+        LoreCommand::BranchCreate(_) => ("branch create", false),
+        LoreCommand::BranchMetadataSet(_) => ("branch metadata set", false),
+        LoreCommand::BranchSwitch(_) => ("branch switch", true),
+        LoreCommand::RevisionSync(_) => ("sync", true),
         _ => return Ok(()),
     };
     if read_only {
         return Err(io::Error::other(format!(
             "the workspace is mounted read-only: {mutation} is refused through it; remount \
              without --read-only to record changes"
+        )));
+    }
+    if transition && !transitions {
+        return Err(io::Error::other(format!(
+            "{mutation} is refused through this mount: its provider cannot yet replace the \
+             files it has projected while it serves them, so the workspace cannot move to \
+             another revision; unmount it first"
         )));
     }
     Ok(())
@@ -299,6 +359,11 @@ impl Request {
             Command::BranchList(args) => LoreCommand::BranchList(args),
             Command::RevisionHistory(args) => LoreCommand::RevisionHistory(args),
             Command::BranchPush(args) => LoreCommand::BranchPush(args),
+            Command::BranchMetadataGet(args) => LoreCommand::BranchMetadataGet(args),
+            Command::BranchMetadataSet(args) => LoreCommand::BranchMetadataSet(args),
+            Command::BranchCreate(args) => LoreCommand::BranchCreate(args),
+            Command::BranchSwitch(args) => LoreCommand::BranchSwitch(args),
+            Command::RevisionSync(args) => LoreCommand::RevisionSync(args),
         };
         check(&globals, &command)?;
         let cwd = normalized(Path::new(globals.working_directory().unwrap_or("")))?;
@@ -329,7 +394,7 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::revision::LoreRevisionSyncArgs;
+    use crate::file::LoreFileUnstageArgs;
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -403,6 +468,27 @@ mod tests {
             revision_only: 0,
             count: 0,
             paths: LoreArray::from_vec(paths.iter().map(|path| LoreString::from(*path)).collect()),
+        })
+    }
+
+    fn switch(bare: u8) -> LoreCommand {
+        LoreCommand::BranchSwitch(LoreBranchSwitchArgs {
+            branch: LoreString::from("other"),
+            revision: LoreString::default(),
+            reset: 0,
+            bare,
+        })
+    }
+
+    fn sync(root_files: &[&str]) -> LoreCommand {
+        LoreCommand::RevisionSync(LoreRevisionSyncArgs {
+            root_files: LoreArray::from_vec(
+                root_files
+                    .iter()
+                    .map(|path| LoreString::from(*path))
+                    .collect(),
+            ),
+            ..Default::default()
         })
     }
 
@@ -494,18 +580,46 @@ mod tests {
         let history = LoreCommand::RevisionHistory(LoreRevisionHistoryArgs::default());
         let list = LoreCommand::BranchList(LoreBranchListArgs { archived: 0 });
         for command in [status(&[]), history, list] {
-            assert!(permit(&command, true).is_ok());
+            assert!(permit(&command, true, false).is_ok());
         }
         let push = LoreCommand::BranchPush(LoreBranchPushArgs {
             branch: LoreString::from("main"),
             fast_forward_merge: 0,
         });
-        for (command, name) in [(stage(&["edit.bin"]), "stage"), (push, "push")] {
-            assert!(permit(&command, false).is_ok());
-            let refusal = permit(&command, true).expect_err("read-only").to_string();
+        let create = LoreCommand::BranchCreate(LoreBranchCreateArgs {
+            branch: LoreString::from("other"),
+            category: LoreString::default(),
+            id: LoreString::default(),
+        });
+        for (command, name) in [
+            (stage(&["edit.bin"]), "stage"),
+            (push, "push"),
+            (create, "branch create"),
+            (switch(0), "branch switch"),
+            (sync(&[]), "sync"),
+        ] {
+            assert!(permit(&command, false, true).is_ok());
+            let refusal = permit(&command, true, true)
+                .expect_err("read-only")
+                .to_string();
             assert!(refusal.contains("mounted read-only"), "{refusal}");
             assert!(refusal.contains(name), "{refusal}");
         }
+    }
+
+    #[test]
+    fn a_mount_that_cannot_replace_what_it_serves_refuses_to_move() {
+        for (command, name) in [(switch(0), "branch switch"), (sync(&[]), "sync")] {
+            assert_eq!(fence(&command), Some(Fence::Moved));
+            assert!(permit(&command, false, true).is_ok());
+            let refusal = permit(&command, false, false)
+                .expect_err("no transitions")
+                .to_string();
+            assert!(refusal.contains(name), "{refusal}");
+            assert!(refusal.contains("unmount it first"), "{refusal}");
+        }
+        // Everything that leaves the served revision alone is unaffected.
+        assert!(permit(&stage(&["edit.bin"]), false, false).is_ok());
     }
 
     #[test]
@@ -566,7 +680,7 @@ mod tests {
         // Reading history and pushing committed revisions touch no working tree. A push
         // that may fast-forward the workspace to the server's revision is a sync.
         let history = LoreCommand::RevisionHistory(LoreRevisionHistoryArgs::default());
-        assert!(!uses_working_tree(&history));
+        assert_eq!(fence(&history), None);
         assert!(request(&fixture, cwd, history).is_ok());
         let push = |fast_forward_merge| {
             LoreCommand::BranchPush(LoreBranchPushArgs {
@@ -574,11 +688,41 @@ mod tests {
                 fast_forward_merge,
             })
         };
-        assert!(!uses_working_tree(&push(0)));
+        assert_eq!(fence(&push(0)), None);
         assert!(request(&fixture, cwd, push(0)).is_ok());
         assert!(refusal(request(&fixture, cwd, push(1))).contains("fast-forward merge"));
-        assert!(uses_working_tree(&status(&[])));
-        assert!(uses_working_tree(&commit("")));
+        assert_eq!(fence(&status(&[])), Some(Fence::Recorded));
+        assert_eq!(fence(&commit("")), Some(Fence::Recorded));
+
+        // Moving to another branch or revision is admitted in the forms that move what the
+        // mount serves along with the anchors.
+        assert!(request(&fixture, cwd, switch(0)).is_ok());
+        assert!(refusal(request(&fixture, cwd, switch(1))).contains("--bare"));
+        assert!(request(&fixture, cwd, sync(&[])).is_ok());
+        assert!(refusal(request(&fixture, cwd, sync(&["a.uasset"]))).contains("selective"));
+
+        // A branch's metadata is not in the working tree. A value is taken as given, not
+        // read from a file the caller names.
+        let metadata = |format| {
+            LoreCommand::BranchMetadataSet(LoreBranchMetadataSetArgs {
+                branch: LoreString::default(),
+                keys: LoreArray::from_vec(vec![LoreString::from("git-branch")]),
+                values: LoreArray::from_vec(vec![LoreString::from("feature")]),
+                formats: LoreArray::from_vec(vec![format]),
+            })
+        };
+        assert_eq!(fence(&metadata(LoreMetadataType::String)), None);
+        assert!(request(&fixture, cwd, metadata(LoreMetadataType::String)).is_ok());
+        assert!(
+            refusal(request(&fixture, cwd, metadata(LoreMetadataType::Binary)))
+                .contains("--binary")
+        );
+        assert!(
+            permit(&metadata(LoreMetadataType::String), true, true)
+                .expect_err("read-only")
+                .to_string()
+                .contains("branch metadata set")
+        );
 
         let mut reset = status(&[]);
         if let LoreCommand::RepositoryStatus(args) = &mut reset {
@@ -587,8 +731,10 @@ mod tests {
         assert!(refusal(request(&fixture, cwd, reset)).contains("not supported"));
 
         // A command outside the admitted set does not even parse as a request.
-        let sync = LoreCommand::RevisionSync(LoreRevisionSyncArgs::default());
-        assert!(request(&fixture, cwd, sync).is_err());
+        let unstage = LoreCommand::FileUnstage(LoreFileUnstageArgs {
+            paths: LoreArray::default(),
+        });
+        assert!(request(&fixture, cwd, unstage).is_err());
     }
 
     #[test]

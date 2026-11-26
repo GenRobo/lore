@@ -3082,8 +3082,8 @@ pub async fn branch_switch(
 
         if global.force() {
             let _ = crate::instance::delete_staged_anchor(&repository).await;
-        } else if options.bare || !revision::sync_lazy::is_unmounted_overlay(&repository) {
-            // Skipped for an unmounted lazy workspace the sync above has reconciled: that
+        } else if options.bare || !revision::sync_lazy::is_overlay(&repository) {
+            // Skipped for a lazy workspace the sync above has reconciled: that
             // sync carried the dirty tracking over itself, and this rebase re-derives every
             // tracked change from the working tree, where a path the overlay does not hold
             // would count as deleted.

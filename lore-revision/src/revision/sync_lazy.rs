@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 
-//! Revision transitions for a lazy workspace whose mount is not being served.
+//! Revision transitions for a lazy workspace: one whose mount is not being served, or the
+//! overlay of a FUSE mount as seen by the process serving it.
 //!
 //! A lazy workspace (`lore clone --virtual`, or `lore clone --bare` followed by `lore mount`)
 //! keeps on disk only what was written through the mount: those files live in the mount's
@@ -24,6 +25,13 @@
 //!   `--forward-changes` gives the local change precedence;
 //! - `--reset` discards the overlay's workspace entries and all dirty tracking, so the next
 //!   mount shows exactly the target revision.
+//!
+//! While the mount is served, the process serving it runs the same transition on its overlay
+//! (see [`crate::repository::served`]). Two things are added. A file that is open through the
+//! mount and that the transition would change, delete or discard fails it before anything is
+//! changed, since its reader would otherwise see two revisions through one handle; any other
+//! open file stays as it is. And the provider replaces its projection and has the kernel drop
+//! what it cached of the old revision before the command reports success.
 //!
 //! [`transition`] validates and reconciles the overlay; the caller advances the anchors only
 //! after it has returned, and then calls [`LazyTracking::apply`] to re-base the surviving dirty
@@ -51,6 +59,7 @@ use crate::repository::DOT_LORE;
 use crate::repository::DOT_URC;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
+use crate::repository::served;
 use crate::revision::sync::SyncError;
 use crate::revision::sync::SyncOptions;
 use crate::state;
@@ -61,6 +70,12 @@ use crate::util::path::RelativePath;
 /// Conflicting paths named in the error; the rest are only counted.
 const MAX_REPORTED_CONFLICTS: usize = 8;
 
+/// Whether the working tree of `repository` is a sparse overlay a revision transition can
+/// handle: the overlay of the mount this process serves, or that of a mount nothing serves.
+pub(crate) fn is_overlay(repository: &RepositoryContext) -> bool {
+    repository.serves_sparse_overlay() || is_unmounted_overlay(repository)
+}
+
 /// Whether the working tree of `repository` is the recorded backing overlay of a virtual mount
 /// that is not being served — the one unserved binding a revision transition can handle.
 ///
@@ -68,7 +83,7 @@ const MAX_REPORTED_CONFLICTS: usize = 8;
 /// keeps hydrated files in the mountpoint itself, and an unserved FUSE mountpoint is an empty
 /// directory), an overlay that no longer exists, and an overlay that is the repository
 /// directory itself (an ordinary checkout may have put its files there).
-pub(crate) fn is_unmounted_overlay(repository: &RepositoryContext) -> bool {
+fn is_unmounted_overlay(repository: &RepositoryContext) -> bool {
     if repository.working_root_binding() != Some(false) {
         return false;
     }
@@ -101,7 +116,16 @@ pub(crate) async fn prepare(
     if repository.working_root_binding() != Some(false) {
         return Ok(false);
     }
-    if !is_unmounted_overlay(repository) {
+    if repository.serves_sparse_overlay() {
+        if !served::serving().is_some_and(|provider| provider.transitions()) {
+            return Err(NotSupported {
+                operation: "moving a served workspace to another revision without the \
+                            provider that serves it"
+                    .into(),
+            }
+            .into());
+        }
+    } else if !is_unmounted_overlay(repository) {
         // A partial tree with no overlay to reconcile: refuse rather than misread it or write
         // beneath a dead virtualization root.
         return Err(InvalidArguments {
@@ -128,7 +152,7 @@ pub(crate) async fn prepare(
     if !layers.is_empty() {
         return Err(NotSupported {
             operation: format!(
-                "synchronizing the unmounted lazy workspace at {}: the repository has layers, \
+                "synchronizing the lazy workspace at {}: the repository has layers, \
                  and a layer can only be synchronized into a materialized working tree",
                 repository.path_for_display()
             ),
@@ -474,6 +498,50 @@ enum Precedence {
     Local,
 }
 
+/// For a workspace that is being served: fail when a file open through the mount is one the
+/// transition changes, deletes or (`discarded`) removes from the overlay. Called before
+/// anything is changed; from here until the command ends the provider opens no file.
+async fn refuse_open_files(
+    repository: &Arc<RepositoryContext>,
+    state_current: &Arc<State>,
+    state_target: &Arc<State>,
+    discarded: &HashSet<&str>,
+) -> Result<(), SyncError> {
+    if !repository.serves_sparse_overlay() {
+        return Ok(());
+    }
+    let open = served::serving()
+        .ok_or_else(|| "this command is not running for a served mount".to_string())
+        .and_then(|provider| provider.begin_transition())
+        .map_err(|reason| SyncError::from(NotSupported { operation: reason }))?;
+    let mut blocking = Vec::new();
+    for path in open {
+        let changed = discarded.contains(path.as_str())
+            || !unchanged(
+                lookup(repository, state_current, &path).await?.as_ref(),
+                lookup(repository, state_target, &path).await?.as_ref(),
+            );
+        if changed {
+            blocking.push(path);
+        }
+    }
+    if blocking.is_empty() {
+        return Ok(());
+    }
+    blocking.sort_unstable();
+    blocking.dedup();
+    let named = blocking.len().min(MAX_REPORTED_CONFLICTS);
+    let mut reason = format!(
+        "Files open through the mount would change with the incoming revision: {}",
+        blocking[..named].join(", ")
+    );
+    if blocking.len() > named {
+        reason.push_str(&format!(" and {} more", blocking.len() - named));
+    }
+    reason.push_str(". Nothing was changed. Close them and retry");
+    Err(InvalidArguments { reason }.into())
+}
+
 fn conflict_error(conflicts: &[String]) -> SyncError {
     let named = conflicts.len().min(MAX_REPORTED_CONFLICTS);
     let mut reason = format!(
@@ -490,7 +558,7 @@ fn conflict_error(conflicts: &[String]) -> SyncError {
     InvalidArguments { reason }.into()
 }
 
-/// Take an unmounted lazy workspace from `state_current` to `state_target`: check every overlay
+/// Take a lazy workspace from `state_current` to `state_target`: check every overlay
 /// entry and every tracked deletion against both revisions, fail on a conflict before changing
 /// anything, then remove the overlay entries that would mask the target revision. No incoming
 /// content is written. Returns the dirty tracking to re-apply once the anchors have advanced.
@@ -516,6 +584,17 @@ pub(crate) async fn transition(
     let staged = crate::instance::load_staged_revision(&repository)
         .await
         .forward::<SyncError>("Failed to load the staged anchor")?;
+
+    let discarded: HashSet<&str> = if options.reset {
+        overlay
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    refuse_open_files(&repository, &state_current, &state_target, &discarded).await?;
 
     if options.reset {
         lore_info!(

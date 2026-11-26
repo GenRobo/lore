@@ -43,10 +43,11 @@ pub fn setup_execution(
 #[derive(Clone)]
 struct MountedCommand {
     owner: Arc<repository::served::Owner>,
-    /// Whether the command reads or changes the working tree or the staged state. A
-    /// command that does not (it lists branches, reads history, pushes revisions) needs no
-    /// agreement with the provider about what the filesystem holds.
-    working_tree: bool,
+    /// What the provider guarantees while the command reads or changes the working tree
+    /// or the staged state. A command that does neither (it lists branches, reads history,
+    /// pushes revisions) needs no agreement with the provider about what the filesystem
+    /// holds.
+    fence: Option<repository::served::Fence>,
 }
 
 #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
@@ -59,18 +60,29 @@ tokio::task_local! {
 #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
 pub(crate) async fn mounted_scope<F: Future>(
     owner: Arc<repository::served::Owner>,
-    working_tree: bool,
+    fence: Option<repository::served::Fence>,
     command: F,
 ) -> F::Output {
-    MOUNTED
-        .scope(
-            MountedCommand {
-                owner,
-                working_tree,
-            },
-            command,
-        )
-        .await
+    let provider = owner.provider.clone();
+    repository::served::scope(
+        provider,
+        MOUNTED.scope(MountedCommand { owner, fence }, command),
+    )
+    .await
+}
+
+/// Tells the provider when a command ends without the provider having brought its
+/// projection up to date: dropped by a panic or a cancelled caller.
+#[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
+struct Unreconciled<'a>(Option<&'a dyn repository::served::Provider>);
+
+#[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
+impl Drop for Unreconciled<'_> {
+    fn drop(&mut self) {
+        if let Some(provider) = self.0 {
+            provider.abandon();
+        }
+    }
 }
 
 /// How long a command waits for files open for writing to be closed. A writer's `close`
@@ -98,10 +110,7 @@ where
 {
     use repository::served::Refusal;
 
-    let MountedCommand {
-        owner,
-        working_tree,
-    } = mounted;
+    let MountedCommand { owner, fence } = mounted;
     LORE_CONTEXT
         .scope(execution, async move {
             let result = async {
@@ -109,11 +118,11 @@ where
                 // waiting for writers, they must stay free to finish.
                 let deadline = Instant::now() + WRITERS_SETTLE;
                 let _gate = loop {
-                    if !working_tree {
+                    let Some(fence) = fence else {
                         break None;
-                    }
+                    };
                     let gate = owner.gate.lock().await;
-                    match owner.provider.before().await {
+                    match owner.provider.before(fence).await {
                         Ok(()) => break Some(gate),
                         Err(Refusal::Writers(_)) if Instant::now() < deadline => {
                             drop(gate);
@@ -147,15 +156,17 @@ where
                         .repository
                         .served_command_view(globals.offline_or_local()),
                 );
+                let mut unreconciled = Unreconciled(fence.is_some().then_some(&*owner.provider));
                 let detail = command(repository.clone()).await;
                 // Report success only once the stores are flushed. Bring the projection up
                 // to date even when the command failed: it may have moved an anchor first.
                 let flush = repository.flush(globals.sync_data()).await;
-                let reconcile = if working_tree {
+                let reconcile = if fence.is_some() {
                     owner.provider.after().await
                 } else {
                     Ok(())
                 };
+                unreconciled.0 = None;
                 flush?;
                 reconcile.map_err(RepositoryError::internal)?;
                 Ok::<_, RepositoryError>(detail)

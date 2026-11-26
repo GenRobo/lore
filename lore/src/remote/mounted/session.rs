@@ -296,10 +296,10 @@ async fn execute(
     // A caller that stops reading only ends the forwarding. The admitted command runs to
     // the end, through the provider's reconciliation and the store flush. Its future is
     // large; keep it off this thread's stack.
-    let working_tree = request::uses_working_tree(&message.command);
+    let fence = request::fence(&message.command);
     let command = Box::pin(crate::call::mounted_scope(
         owner,
-        working_tree,
+        fence,
         message.invoke(callback),
     ));
     let (status, stream) = tokio::join!(command, forward);
@@ -350,7 +350,12 @@ async fn serve(
             _ = &mut stop => break,
             result = admit(&mut stream, &metadata, &root, &owner.mountpoint) => result.map(|admitted| {
                 admitted.and_then(|message| {
-                    request::permit(&message.command, owner.read_only).map(|()| message)
+                    request::permit(
+                        &message.command,
+                        owner.read_only,
+                        owner.provider.transitions(),
+                    )
+                    .map(|()| message)
                 })
             }),
         };
@@ -442,8 +447,8 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::file::LoreFileUnstageArgs;
     use crate::repository::LoreRepositoryStatusArgs;
-    use crate::revision::LoreRevisionSyncArgs;
 
     fn globals(repository: &Path) -> LoreGlobalArgs {
         LoreGlobalArgs {
@@ -543,7 +548,7 @@ mod tests {
         crate::runtime().block_on(async {
             let _listener = ipc::Listener::bind(&key(&repository), &repository).expect("bind");
             assert!(
-                connect::<LoreRevisionSyncArgs>(&globals(&repository))
+                connect::<LoreFileUnstageArgs>(&globals(&repository))
                     .await
                     .is_none()
             );

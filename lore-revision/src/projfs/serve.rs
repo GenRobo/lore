@@ -636,7 +636,7 @@ impl Provider {
 }
 
 impl served::Provider for Provider {
-    fn before(&self) -> BoxFuture<'_, Result<(), served::Refusal>> {
+    fn before(&self, _fence: served::Fence) -> BoxFuture<'_, Result<(), served::Refusal>> {
         Box::pin(async { self.drain().await.map_err(served::Refusal::Unknown) })
     }
 

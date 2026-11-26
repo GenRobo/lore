@@ -26,6 +26,7 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -48,6 +49,7 @@ use fuser::INodeNo;
 use fuser::KernelConfig;
 use fuser::LockOwner;
 use fuser::MountOption;
+use fuser::Notifier;
 use fuser::OpenAccMode;
 use fuser::OpenFlags;
 use fuser::RenameFlags;
@@ -69,6 +71,7 @@ use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::runtime::runtime;
 use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 use crate::interface::ExecutionContext;
 use crate::lore::Hash;
@@ -132,11 +135,28 @@ impl InodeTable {
     }
 }
 
-/// Byte writes on a handle need just one dirty notification: no repository command can
-/// stage or commit while the handle is open.
-struct WriteHandle {
+/// A file that is open through the mount. A handle stays open for as long as anything in
+/// the kernel refers to the open file: a descriptor, or a mapping made from one that has
+/// since been closed.
+struct OpenHandle {
     relative: String,
+    /// Opened for writing: the file is in the overlay and can change at any time.
+    write: bool,
+    /// Byte writes on a handle need just one dirty notification: no repository command can
+    /// stage or commit while the handle is open.
     modified: bool,
+}
+
+/// Where the mount stands with a move to another revision.
+enum Transition {
+    /// None is under way: files are opened as they are asked for.
+    Idle,
+    /// A command is moving the workspace. Opens wait here, unanswered, until the mount
+    /// serves the new revision: a file opened now would be read across the move.
+    Moving(Vec<(u64, ReplyOpen)>),
+    /// A move ended with the mount unable to say which revision its files, or the
+    /// kernel's cache of them, belong to. Nothing is opened until it is remounted.
+    Failed,
 }
 
 /// Kernel-level mount options for a virtual workspace. All default to off, which reproduces the
@@ -171,9 +191,6 @@ pub struct LoreFuse {
     callback_writer: Mutex<()>,
     /// How long a mutation waits for a repository command to finish before it fails.
     command_wait: Duration,
-    inodes: Mutex<InodeTable>,
-    /// Next file handle id to hand out for a write-opened file (0 is reserved for read-only).
-    next_fh: AtomicU64,
     /// Set on unmount to stop the background reconcile poller.
     reconcile_stop: Arc<AtomicBool>,
     /// Handle to the reconcile poller so it can be joined when the mount ends. The poller holds
@@ -194,7 +211,19 @@ struct Mutation<'a> {
 
 struct FuseWorkspace {
     projection: Mutex<Projection>,
-    open_handles: Mutex<HashMap<u64, WriteHandle>>,
+    /// Held shared by a callback from the moment it reads the projection or the overlay
+    /// until it has answered, and exclusively while the projection is replaced: an answer
+    /// made from the old revision has reached the kernel before the new one is served, so
+    /// the invalidation that follows the replacement finds it.
+    epoch: RwLock<()>,
+    inodes: Mutex<InodeTable>,
+    open_handles: Mutex<HashMap<u64, OpenHandle>>,
+    /// Next file handle id to hand out.
+    next_fh: AtomicU64,
+    /// Guarded together with `open_handles` (taken first): whether a file may be opened.
+    transition: Mutex<Transition>,
+    /// Tells the kernel to drop what it cached; set once the session exists.
+    notifier: OnceLock<Notifier>,
     /// Held by a repository command for its whole run and by each mutating kernel callback.
     /// A callback waits for a command only for a bounded time (see `LoreFuse::mutation`);
     /// read and hydration callbacks never take it, so a command can always be answered.
@@ -249,7 +278,12 @@ impl LoreFuse {
                     staged_revision: None,
                     whiteouts: HashSet::new(),
                 }),
+                epoch: RwLock::new(()),
+                inodes: Mutex::new(InodeTable::new()),
                 open_handles: Mutex::new(HashMap::new()),
+                next_fh: AtomicU64::new(1),
+                transition: Mutex::new(Transition::Idle),
+                notifier: OnceLock::new(),
                 gate: Arc::default(),
                 tracking_error: Mutex::new(None),
             }),
@@ -258,8 +292,6 @@ impl LoreFuse {
             execution,
             callback_writer: Mutex::new(()),
             command_wait: FSLock::acquire_timeout(),
-            inodes: Mutex::new(InodeTable::new()),
-            next_fh: AtomicU64::new(1),
             reconcile_stop: Arc::new(AtomicBool::new(false)),
             reconcile_handle: Mutex::new(None),
             mount_options: VfsMountOptions::default(),
@@ -329,14 +361,21 @@ impl LoreFuse {
 
     /// Mount in a background thread, returning a session handle that unmounts on drop.
     pub fn spawn(self, mountpoint: impl AsRef<Path>) -> std::io::Result<BackgroundSession> {
+        self.session(mountpoint.as_ref())?.spawn()
+    }
+
+    /// Mount, and hand the workspace the means to invalidate what the kernel caches.
+    fn session(self, mountpoint: &Path) -> std::io::Result<fuser::Session<Self>> {
         let config = mount_config(self.mount_options);
-        fuser::spawn_mount(self, mountpoint.as_ref(), &config)
+        let workspace = self.workspace.clone();
+        let session = fuser::Session::new(self, mountpoint, &config)?;
+        let _ = workspace.notifier.set(session.notifier());
+        Ok(session)
     }
 
     /// Run the event loop on the current thread until the filesystem is unmounted.
     pub fn run(self, mountpoint: impl AsRef<Path>) -> std::io::Result<()> {
-        let config = mount_config(self.mount_options);
-        fuser::mount(self, mountpoint.as_ref(), &config)
+        self.session(mountpoint.as_ref())?.run()
     }
 
     fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
@@ -500,7 +539,7 @@ impl LoreFuse {
     fn child_relative(&self, parent: INodeNo, name: &OsStr) -> Result<String, Errno> {
         let name = name.to_str().ok_or(Errno::EINVAL)?;
         let relative = {
-            let table = self.inodes.lock();
+            let table = self.workspace.inodes.lock();
             join_path(table.path(parent.0).ok_or(Errno::ENOENT)?, name)
         };
         match RelativePath::new_from_initial_path(&relative) {
@@ -601,6 +640,8 @@ impl FuseWorkspace {
             }
             None => HashSet::new(),
         };
+        // Wait for the callbacks that are answering from what is being replaced.
+        let _epoch = self.epoch.write();
         *self.projection.lock() = Projection {
             layers: new_layers,
             revision_ms: timestamp,
@@ -608,6 +649,111 @@ impl FuseWorkspace {
             whiteouts,
         };
         Ok(())
+    }
+
+    fn register(
+        &self,
+        handles: &mut HashMap<u64, OpenHandle>,
+        relative: String,
+        write: bool,
+        modified: bool,
+    ) -> FileHandle {
+        let handle = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        handles.insert(
+            handle,
+            OpenHandle {
+                relative,
+                write,
+                modified,
+            },
+        );
+        FileHandle(handle)
+    }
+
+    /// Answer an open for reading: now, or once the move under way has ended.
+    fn open_for_read(&self, inode: u64, relative: String, reply: ReplyOpen) {
+        let mut handles = self.open_handles.lock();
+        match &mut *self.transition.lock() {
+            Transition::Idle => {
+                let handle = self.register(&mut handles, relative, false, false);
+                reply.opened(handle, FopenFlags::empty());
+            }
+            Transition::Moving(waiting) => waiting.push((inode, reply)),
+            Transition::Failed => reply.error(Errno::EIO),
+        }
+    }
+
+    /// Have the kernel drop the attributes and the pages it holds of every file it was
+    /// ever told of, except the ones in `keep`. The kernel waits for a page that is being
+    /// read at this moment, so the callbacks must be free to answer: nothing is held here.
+    fn invalidate(&self, keep: &HashSet<String>) -> Result<(), String> {
+        // Before the session exists the kernel has asked for nothing, and holds nothing.
+        let Some(notifier) = self.notifier.get() else {
+            return Ok(());
+        };
+        let inodes: Vec<u64> = self
+            .inodes
+            .lock()
+            .by_inode
+            .iter()
+            .filter(|(inode, path)| **inode != ROOT_INODE && !keep.contains(*path))
+            .map(|(inode, _)| *inode)
+            .collect();
+        for inode in inodes {
+            match notifier.inval_inode(INodeNo(inode), 0, 0) {
+                Ok(()) => {}
+                // An inode the kernel no longer holds, or a mount that is already gone.
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::ENOENT | libc::ENOTCONN | libc::ENODEV)
+                    ) => {}
+                Err(err) => {
+                    let table = self.inodes.lock();
+                    let path = table.path(inode).unwrap_or_default();
+                    return Err(format!(
+                        "the kernel kept its cache of {path} across a revision change: {err}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// End the move under way, if there is one. On success the kernel has dropped what it
+    /// cached of the old revision and the opens that waited are answered; on failure they
+    /// fail, and so does every later one.
+    fn end_transition(&self, reconciled: Result<(), String>) -> Result<(), String> {
+        let keep: HashSet<String> = {
+            let handles = self.open_handles.lock();
+            if !matches!(*self.transition.lock(), Transition::Moving(_)) {
+                return reconciled;
+            }
+            // The transition found these unchanged by the move, or would have failed.
+            handles.values().map(|h| h.relative.clone()).collect()
+        };
+        let result = reconciled.and_then(|()| self.invalidate(&keep));
+        let mut handles = self.open_handles.lock();
+        let mut transition = self.transition.lock();
+        let next = if result.is_ok() {
+            Transition::Idle
+        } else {
+            Transition::Failed
+        };
+        let Transition::Moving(waiting) = std::mem::replace(&mut *transition, next) else {
+            return result;
+        };
+        for (inode, reply) in waiting {
+            let relative = self.inodes.lock().path(inode).map(str::to_owned);
+            match relative {
+                Some(relative) if result.is_ok() => {
+                    let handle = self.register(&mut handles, relative, false, false);
+                    reply.opened(handle, FopenFlags::empty());
+                }
+                _ => reply.error(Errno::EIO),
+            }
+        }
+        result
     }
 }
 
@@ -639,16 +785,23 @@ async fn deleted_paths(
 }
 
 impl served::Provider for FuseWorkspace {
-    fn before(&self) -> BoxFuture<'_, Result<(), served::Refusal>> {
-        Box::pin(async {
+    fn before(&self, fence: served::Fence) -> BoxFuture<'_, Result<(), served::Refusal>> {
+        Box::pin(async move {
             if let Some(reason) = self.tracking_error.lock().as_ref() {
                 return Err(served::Refusal::Unknown(reason.clone()));
+            }
+            if fence == served::Fence::Moved {
+                return Ok(());
             }
             // A file still open for writing can change after it is hashed. Refuse rather
             // than report or record a state the next write makes stale.
             let handles = self.open_handles.lock();
-            if !handles.is_empty() {
-                let mut paths: Vec<&str> = handles.values().map(|h| h.relative.as_str()).collect();
+            let mut paths: Vec<&str> = handles
+                .values()
+                .filter(|h| h.write)
+                .map(|h| h.relative.as_str())
+                .collect();
+            if !paths.is_empty() {
                 paths.sort_unstable();
                 paths.dedup();
                 let more = paths.len().saturating_sub(MAX_REPORTED_OPEN);
@@ -666,13 +819,44 @@ impl served::Provider for FuseWorkspace {
         })
     }
 
+    fn transitions(&self) -> bool {
+        true
+    }
+
+    fn begin_transition(&self) -> Result<Vec<String>, String> {
+        let handles = self.open_handles.lock();
+        let mut transition = self.transition.lock();
+        match *transition {
+            Transition::Idle => {}
+            Transition::Moving(_) => {
+                return Err("the mount is already moving to another revision".into());
+            }
+            Transition::Failed => {
+                return Err(
+                    "the mount failed an earlier move to another revision; remount it".into(),
+                );
+            }
+        }
+        *transition = Transition::Moving(Vec::new());
+        Ok(handles.values().map(|h| h.relative.clone()).collect())
+    }
+
     fn after(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async {
-            self.refresh().await.inspect_err(|err| {
-                *self.tracking_error.lock() =
-                    Some(format!("Cannot reconcile FUSE projection: {err}"));
+            let reconciled = self
+                .refresh()
+                .await
+                .map_err(|err| format!("Cannot reconcile FUSE projection: {err}"));
+            self.end_transition(reconciled).inspect_err(|err| {
+                *self.tracking_error.lock() = Some(err.clone());
             })
         })
+    }
+
+    fn abandon(&self) {
+        let reason = "A repository command ended before the mount was brought up to date";
+        *self.tracking_error.lock() = Some(reason.into());
+        let _ = self.end_transition(Err(reason.into()));
     }
 }
 
@@ -807,19 +991,20 @@ impl Filesystem for LoreFuse {
             return;
         };
         let relative = {
-            let table = self.inodes.lock();
+            let table = self.workspace.inodes.lock();
             let Some(parent_path) = table.path(parent.0) else {
                 reply.error(Errno::ENOENT);
                 return;
             };
             join_path(parent_path, name)
         };
+        let _epoch = self.workspace.epoch.read();
 
         // Pass-through wins over projection.
         if let Some(backing) = self.backing_path(&relative)
             && let Ok(metadata) = std::fs::symlink_metadata(&backing)
         {
-            let inode = self.inodes.lock().intern(&relative);
+            let inode = self.workspace.inodes.lock().intern(&relative);
             reply.entry(&TTL, &attr_from_metadata(inode, &metadata), Generation(0));
             return;
         }
@@ -832,7 +1017,7 @@ impl Filesystem for LoreFuse {
 
         match self.block_on(core::try_resolve(&self.current_layers(), &relative)) {
             Ok(Some(resolved)) => {
-                let inode = self.inodes.lock().intern(&relative);
+                let inode = self.workspace.inodes.lock().intern(&relative);
                 reply.entry(
                     &TTL,
                     &self.projected_attr(inode, resolved.kind(), resolved.size()),
@@ -857,7 +1042,7 @@ impl Filesystem for LoreFuse {
         }
 
         let relative = {
-            let table = self.inodes.lock();
+            let table = self.workspace.inodes.lock();
             let Some(path) = table.path(ino.0) else {
                 reply.error(Errno::ENOENT);
                 return;
@@ -865,6 +1050,7 @@ impl Filesystem for LoreFuse {
             path.to_string()
         };
 
+        let _epoch = self.workspace.epoch.read();
         self.reply_current_attr(ino.0, &relative, reply);
     }
 
@@ -877,7 +1063,7 @@ impl Filesystem for LoreFuse {
         mut reply: ReplyDirectory,
     ) {
         let relative = {
-            let table = self.inodes.lock();
+            let table = self.workspace.inodes.lock();
             let Some(path) = table.path(ino.0) else {
                 reply.error(Errno::ENOENT);
                 return;
@@ -889,7 +1075,7 @@ impl Filesystem for LoreFuse {
             ROOT_INODE
         } else {
             let parent = relative.rsplit_once('/').map_or("", |(head, _)| head);
-            self.inodes.lock().intern(parent)
+            self.workspace.inodes.lock().intern(parent)
         };
 
         // "." and ".." lead; the kernel largely ignores their inode numbers.
@@ -899,6 +1085,7 @@ impl Filesystem for LoreFuse {
         ];
 
         let mut seen: HashSet<String> = HashSet::new();
+        let _epoch = self.workspace.epoch.read();
 
         // Pass-through entries from the backing directory take precedence.
         if let Some(backing) = self.backing_path(&relative)
@@ -915,7 +1102,7 @@ impl Filesystem for LoreFuse {
                     .and_then(FileType::from_std)
                     .unwrap_or(FileType::RegularFile);
                 let child = join_path(&relative, &name);
-                let child_inode = self.inodes.lock().intern(&child);
+                let child_inode = self.workspace.inodes.lock().intern(&child);
                 listing.push((child_inode, kind, name));
             }
         }
@@ -939,7 +1126,7 @@ impl Filesystem for LoreFuse {
             if !seen.insert(entry.name.clone()) {
                 continue;
             }
-            let child_inode = self.inodes.lock().intern(&child);
+            let child_inode = self.workspace.inodes.lock().intern(&child);
             listing.push((child_inode, entry_kind_to_file_type(entry.kind), entry.name));
         }
 
@@ -966,13 +1153,14 @@ impl Filesystem for LoreFuse {
         reply: ReplyData,
     ) {
         let relative = {
-            let table = self.inodes.lock();
+            let table = self.workspace.inodes.lock();
             let Some(path) = table.path(ino.0) else {
                 reply.error(Errno::ENOENT);
                 return;
             };
             path.to_string()
         };
+        let _epoch = self.workspace.epoch.read();
 
         // Pass-through file: read straight from the backing directory.
         if let Some(backing) = self.backing_path(&relative)
@@ -1025,22 +1213,22 @@ impl Filesystem for LoreFuse {
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        // Read-only opens need no per-handle state; reuse the shared read path.
-        if flags.acc_mode() == OpenAccMode::O_RDONLY {
-            reply.opened(FileHandle(0), FopenFlags::empty());
-            return;
-        }
-        let _mutation = match self.mutation() {
-            Ok(permit) => permit,
-            Err(err) => return reply.error(err),
-        };
         let relative = {
-            let table = self.inodes.lock();
+            let table = self.workspace.inodes.lock();
             let Some(path) = table.path(ino.0) else {
                 reply.error(Errno::ENOENT);
                 return;
             };
             path.to_string()
+        };
+        // An open for reading changes nothing, and is recorded only so that a move to
+        // another revision knows the file is being read.
+        if flags.acc_mode() == OpenAccMode::O_RDONLY {
+            return self.workspace.open_for_read(ino.0, relative, reply);
+        }
+        let _mutation = match self.mutation() {
+            Ok(permit) => permit,
+            Err(err) => return reply.error(err),
         };
         // Materialize the file so writes modify it in place.
         if let Err(err) = self.copy_up(&relative) {
@@ -1048,15 +1236,13 @@ impl Filesystem for LoreFuse {
             reply.error(Errno::EIO);
             return;
         }
-        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        self.workspace.open_handles.lock().insert(
-            fh,
-            WriteHandle {
-                relative,
-                modified: false,
-            },
+        let handle = self.workspace.register(
+            &mut self.workspace.open_handles.lock(),
+            relative,
+            true,
+            false,
         );
-        reply.opened(FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO);
+        reply.opened(handle, FopenFlags::FOPEN_DIRECT_IO);
     }
 
     fn write(
@@ -1076,7 +1262,7 @@ impl Filesystem for LoreFuse {
             Err(err) => return reply.error(err),
         };
         let mut handles = self.workspace.open_handles.lock();
-        let Some(handle) = handles.get_mut(&fh.0) else {
+        let Some(handle) = handles.get_mut(&fh.0).filter(|handle| handle.write) else {
             return reply.error(Errno::EBADF);
         };
         let relative = &handle.relative;
@@ -1123,7 +1309,7 @@ impl Filesystem for LoreFuse {
         reply: ReplyAttr,
     ) {
         let relative = {
-            let table = self.inodes.lock();
+            let table = self.workspace.inodes.lock();
             let Some(path) = table.path(ino.0) else {
                 reply.error(Errno::ENOENT);
                 return;
@@ -1234,22 +1420,20 @@ impl Filesystem for LoreFuse {
             return reply.error(err);
         }
 
-        let inode = self.inodes.lock().intern(&relative);
-        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        let inode = self.workspace.inodes.lock().intern(&relative);
         match self.current_attr(inode, &relative) {
             Ok(Some(attr)) => {
-                self.workspace.open_handles.lock().insert(
-                    fh,
-                    WriteHandle {
-                        relative,
-                        modified: true,
-                    },
+                let handle = self.workspace.register(
+                    &mut self.workspace.open_handles.lock(),
+                    relative,
+                    true,
+                    true,
                 );
                 reply.created(
                     &TTL,
                     &attr,
                     Generation(0),
-                    FileHandle(fh),
+                    handle,
                     FopenFlags::FOPEN_DIRECT_IO,
                 );
             }
@@ -1287,7 +1471,7 @@ impl Filesystem for LoreFuse {
         if let Err(err) = self.report_dirty(&[&relative]) {
             return reply.error(err);
         }
-        let inode = self.inodes.lock().intern(&relative);
+        let inode = self.workspace.inodes.lock().intern(&relative);
         match self.current_attr(inode, &relative) {
             Ok(Some(attr)) => reply.entry(&TTL, &attr, Generation(0)),
             Ok(None) | Err(_) => reply.error(Errno::EIO),
@@ -1312,7 +1496,7 @@ impl Filesystem for LoreFuse {
             .open_handles
             .lock()
             .values()
-            .any(|h| h.relative == relative)
+            .any(|h| h.write && h.relative == relative)
         {
             return reply.error(Errno::EBUSY);
         }
@@ -1413,7 +1597,7 @@ impl Filesystem for LoreFuse {
             .open_handles
             .lock()
             .values()
-            .any(|h| h.relative == from || h.relative == to)
+            .any(|h| h.write && (h.relative == from || h.relative == to))
         {
             return reply.error(Errno::EBUSY);
         }
@@ -1573,6 +1757,7 @@ mod tests {
     use futures::executor::block_on;
 
     use super::*;
+    use crate::repository::served::Fence;
     use crate::repository::served::Provider;
     use crate::repository::served::Refusal;
 
@@ -1584,17 +1769,27 @@ mod tests {
                 staged_revision: None,
                 whiteouts: HashSet::new(),
             }),
+            epoch: RwLock::new(()),
+            inodes: Mutex::new(InodeTable::new()),
             open_handles: Mutex::new(HashMap::new()),
+            next_fh: AtomicU64::new(1),
+            transition: Mutex::new(Transition::Idle),
+            notifier: OnceLock::new(),
             gate: Arc::default(),
             tracking_error: Mutex::new(None),
         }
     }
 
     fn open(workspace: &FuseWorkspace, handle: u64, relative: &str) {
+        open_as(workspace, handle, relative, true);
+    }
+
+    fn open_as(workspace: &FuseWorkspace, handle: u64, relative: &str, write: bool) {
         workspace.open_handles.lock().insert(
             handle,
-            WriteHandle {
+            OpenHandle {
                 relative: relative.to_string(),
+                write,
                 modified: false,
             },
         );
@@ -1602,7 +1797,7 @@ mod tests {
 
     #[test]
     fn a_command_runs_when_nothing_is_open_for_writing() {
-        assert!(block_on(workspace().before()).is_ok());
+        assert!(block_on(workspace().before(Fence::Recorded)).is_ok());
     }
 
     #[test]
@@ -1617,7 +1812,7 @@ mod tests {
         ] {
             open(&workspace, handle, relative);
         }
-        let Err(Refusal::Writers(reason)) = block_on(workspace.before()) else {
+        let Err(Refusal::Writers(reason)) = block_on(workspace.before(Fence::Recorded)) else {
             panic!("open write handles must refuse the command as a writer conflict");
         };
         assert!(
@@ -1627,20 +1822,41 @@ mod tests {
 
         // The refusal lasts exactly as long as the handles do.
         workspace.open_handles.lock().clear();
-        assert!(block_on(workspace.before()).is_ok());
+        assert!(block_on(workspace.before(Fence::Recorded)).is_ok());
+    }
+
+    #[test]
+    fn readers_do_not_refuse_a_command_and_a_move_is_told_of_every_open_file() {
+        let workspace = workspace();
+        open_as(&workspace, 1, "read.bin", false);
+        assert!(block_on(workspace.before(Fence::Recorded)).is_ok());
+        open(&workspace, 2, "written.bin");
+        // Which of them stand in the way depends on where the move goes: it is asked.
+        assert!(block_on(workspace.before(Fence::Moved)).is_ok());
+        let mut open = workspace.begin_transition().expect("begin");
+        open.sort();
+        assert_eq!(open, ["read.bin", "written.bin"]);
+        assert!(workspace.begin_transition().is_err(), "one move at a time");
+        // The projection of this bare workspace has no repository to refresh from; ending
+        // the move is what is under test.
+        assert!(workspace.end_transition(Ok(())).is_ok());
+        assert!(workspace.begin_transition().is_ok());
+        assert!(workspace.end_transition(Err("no".into())).is_err());
+        let refused = workspace.begin_transition().expect_err("failed for good");
+        assert!(refused.contains("remount it"), "{refused}");
     }
 
     #[test]
     fn a_command_is_refused_once_a_change_went_unrecorded() {
         let workspace = workspace();
         *workspace.tracking_error.lock() = Some("Cannot track [\"a.bin\"]: store failed".into());
-        let Err(Refusal::Unknown(reason)) = block_on(workspace.before()) else {
+        let Err(Refusal::Unknown(reason)) = block_on(workspace.before(Fence::Recorded)) else {
             panic!("an unrecorded change must refuse the command for good");
         };
         assert!(reason.contains("Cannot track"), "{reason}");
         // Nothing but a remount clears it: the staged state no longer matches the overlay.
         assert!(matches!(
-            block_on(workspace.before()),
+            block_on(workspace.before(Fence::Recorded)),
             Err(Refusal::Unknown(_))
         ));
     }
