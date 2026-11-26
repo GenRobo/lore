@@ -151,10 +151,11 @@ where
                         context.set_user_id(&identity).await;
                     }
                 }
+                let filter = repository::workspace_filter(&owner.repository).await?;
                 let repository = Arc::new(
                     owner
                         .repository
-                        .served_command_view(globals.offline_or_local()),
+                        .served_command_view(globals.offline_or_local(), filter),
                 );
                 let mut unreconciled = Unreconciled(fence.is_some().then_some(&*owner.provider));
                 let detail = command(repository.clone()).await;

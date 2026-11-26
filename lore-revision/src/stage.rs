@@ -364,7 +364,18 @@ fn ensure_not_git_tracked(
     if force {
         return Ok(());
     }
-    if repository.git_presence().tracks(relative_path.as_str()) {
+    let git = repository.git_presence();
+    // In a lazy workspace a path git tracks is as likely to be absent from the overlay as
+    // present, and the next sync would not spare it: not knowing is refused.
+    if git.is_unavailable() && repository.working_root_binding() == Some(false) {
+        return Err(StageError::internal(format!(
+            "Refusing to stage {}: a git working tree covers this lazy workspace and its \
+             tracked files could not be listed, so the path cannot be shown to be outside it. \
+             Make `git ls-files` work there, or use --force to override",
+            relative_path.as_str()
+        )));
+    }
+    if git.tracks(relative_path.as_str()) {
         return Err(StageError::internal(format!(
             "Refusing to stage {}: the path is tracked by the git working tree covering this \
              workspace, and Lore- and git-tracked sets must stay disjoint (a backward sync \

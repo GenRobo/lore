@@ -255,18 +255,34 @@ fn ensure_destructive_sync_allowed(repository: &RepositoryContext) -> Result<(),
     let Ok(root) = repository.require_path() else {
         return Ok(());
     };
-    if !crate::git::git_at_root(root) {
+    // A lazy workspace shares its root with git when git's `.git` is at that root, as for a
+    // materialized one, and also when a working tree above the mountpoint tracks files inside
+    // it: FUSE cannot host `.git` at the mountpoint, so that is the shape the shared root
+    // takes there. Not knowing what git tracks counts as shared.
+    let lazy = repository.working_root_binding() == Some(false);
+    let shared = crate::git::git_at_root(root)
+        || (lazy && {
+            let git = repository.git_presence();
+            git.tracks_any() || git.is_unavailable()
+        });
+    if !shared {
         return Ok(());
     }
-    let has_ignore_file = root.join(crate::repository::DOT_LOREIGNORE).exists()
-        || root.join(crate::repository::DOT_URCIGNORE).exists();
+    // The ignore file of a lazy workspace may be in the revision rather than on disk; the
+    // filter was loaded from wherever it is.
+    let has_ignore_file = if lazy {
+        repository.filter.has_ignore_rules()
+    } else {
+        root.join(crate::repository::DOT_LOREIGNORE).exists()
+            || root.join(crate::repository::DOT_URCIGNORE).exists()
+    };
     if !has_ignore_file {
         return Err(InvalidArguments {
             reason: format!(
                 "The workspace root {} contains a git repository, and a destructive sync \
                  (--reset / --force) at a shared root requires a {} allowlist scoping what \
                  Lore tracks. Add one before retrying",
-                root.display(),
+                repository.path_for_display(),
                 crate::repository::DOT_LOREIGNORE
             ),
         }

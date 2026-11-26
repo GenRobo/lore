@@ -662,6 +662,9 @@ impl RepositoryContext {
         self.git_guard
             .get_or_init(|| {
                 Arc::new(match self.path.as_deref() {
+                    Some(path) if self.working_root_binding() == Some(false) => {
+                        self.lazy_git_presence(path)
+                    }
                     Some(path) => crate::git::detect(path),
                     None => crate::git::GitPresence::Absent,
                 })
@@ -677,6 +680,28 @@ impl RepositoryContext {
         match self.metadata_path.as_deref() {
             Some(path) => Ok(path),
             None => self.require_path(),
+        }
+    }
+
+    /// The git working tree covering a lazy workspace whose files are on disk at `root`. That
+    /// is a question about where the workspace is shown, the recorded mountpoint, and not
+    /// about where its overlay is kept (see [`crate::git::detect_lazy`]). A sparse tree that
+    /// is not the one the recorded mount keeps its files in cannot be vouched for.
+    fn lazy_git_presence(&self, root: &Path) -> crate::git::GitPresence {
+        let binding = self
+            .require_metadata_path()
+            .ok()
+            .and_then(|metadata| read_mount_binding(&metadata.join(self.format.dot_dir())));
+        match binding {
+            Some(binding) if binding.backing.as_deref() == Some(root) => {
+                crate::git::detect_lazy(root, &binding.mountpoint)
+            }
+            // An unserved mountpoint with no overlay: its files are where git sees them. So
+            // are those of a tree bound by a caller of the library, with no mount recorded.
+            Some(binding) if binding.mountpoint == root => crate::git::detect(root),
+            None => crate::git::detect(root),
+            // A recorded mount that keeps its files somewhere else than this tree.
+            Some(_) => crate::git::GitPresence::Unavailable,
         }
     }
 
@@ -730,10 +755,11 @@ impl RepositoryContext {
         view
     }
 
-    /// Keep the provider's stores, not its per-command settings or Git index
-    /// snapshot. An offline caller must not inherit the provider's connection.
-    pub fn served_command_view(&self, offline: bool) -> Self {
-        let mut view = self.to_filter_context(self.filter.clone());
+    /// Keep the provider's stores, not its per-command settings, Git index snapshot or
+    /// filters: the ignore file can have been written since the mount began. An offline
+    /// caller must not inherit the provider's connection.
+    pub fn served_command_view(&self, offline: bool, filter: Arc<Filter>) -> Self {
+        let mut view = self.to_filter_context(filter);
         view.git_guard = Arc::default();
         view.write_token = self.write_token.as_ref().map(RepositoryWriteToken::share);
         if offline {
@@ -2294,6 +2320,16 @@ pub async fn load_and_connect_with_token(
         repository.set_disable_upload(true);
     }
 
+    // A sparse working tree is somewhere else than the directory the filters were read from
+    // above, and its ignore file may be in the revision rather than on disk.
+    let repository = if repository.working_root_binding() == Some(false) {
+        let mut repository = repository;
+        let probe = Arc::new(repository.to_filter_context(repository.filter.clone()));
+        repository.filter = workspace_filter(&probe).await?;
+        repository
+    } else {
+        repository
+    };
     let repository = Arc::new(repository);
 
     // Instance registration and lazy anchor migrations only run in write-mode
@@ -2609,6 +2645,83 @@ fn linux_fuse_mounted(mountpoint: &Path) -> bool {
         // which degrades to "not live" (the safe direction).
         fs_type.starts_with("fuse") && Path::new(target) == canonical
     })
+}
+
+/// An ignore file larger than this is not one.
+const IGNORE_FILE_MAX: u64 = 4 * 1024 * 1024;
+
+/// The ignore and view filters of a workspace whose working tree is not the repository
+/// directory, read where they are now: the view filter beside the repository's metadata, the
+/// ignore file at the root of the working tree. A lazy workspace keeps on disk only the files
+/// that were written, so when its overlay has no ignore file the one the current revision
+/// tracks applies, unless it was deleted through the mount. An ignore file that exists and
+/// cannot be read is an error: scanning without it would offer every file it excludes.
+pub async fn workspace_filter(
+    repository: &Arc<RepositoryContext>,
+) -> Result<Arc<Filter>, RepositoryError> {
+    let root = repository.require_path()?;
+    let view_path = repository
+        .require_metadata_path()?
+        .join(repository.format.dot_dir())
+        .join(VIEW_FILTER);
+    let unreadable = |err: &dyn std::fmt::Display| {
+        RepositoryError::internal(format!(
+            "The ignore file of the workspace at {} could not be read ({err}); refusing to \
+             treat the files it excludes as part of the workspace",
+            repository.path_for_display()
+        ))
+    };
+    for name in [DOT_LOREIGNORE, DOT_URCIGNORE] {
+        match std::fs::read(root.join(name)) {
+            Ok(content) => {
+                return filter::load_content(&content, &view_path)
+                    .map(Arc::new)
+                    .map_err(|err| unreadable(&err));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(unreadable(&err)),
+        }
+    }
+    let mut projected = None;
+    if repository.working_root_binding() == Some(false) {
+        let (revision, _) = crate::instance::load_current_anchor(repository)
+            .await
+            .map_err(|err| unreadable(&err))?;
+        let staged = crate::instance::load_staged_revision(repository)
+            .await
+            .map_err(|err| unreadable(&err))?;
+        if !revision.is_zero() {
+            let state = state::State::deserialize(repository.clone(), staged.unwrap_or(revision))
+                .await
+                .map_err(|err| unreadable(&err))?;
+            for name in [DOT_LOREIGNORE, DOT_URCIGNORE] {
+                let node = match state.find_node(repository.clone(), name).await {
+                    Ok(node) => node,
+                    Err(err) if err.is_node_not_found() => continue,
+                    Err(err) => return Err(unreadable(&err)),
+                };
+                if !node.is_file() || node.is_dirty_delete() || node.is_staged_delete() {
+                    continue;
+                }
+                if node.size > IGNORE_FILE_MAX {
+                    return Err(unreadable(&"it is too large"));
+                }
+                let content = crate::immutable::read(
+                    repository.clone(),
+                    node.address,
+                    None,
+                    crate::immutable::read_options_from_repository(repository),
+                )
+                .await
+                .map_err(|err| unreadable(&err))?;
+                projected = Some(content);
+                break;
+            }
+        }
+    }
+    filter::load_content(projected.as_deref().unwrap_or_default(), &view_path)
+        .map(Arc::new)
+        .map_err(|err| unreadable(&err))
 }
 
 pub fn load_filter(root_path: &Path) -> Option<Arc<filter::Filter>> {

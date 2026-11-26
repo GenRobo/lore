@@ -52,7 +52,19 @@ pub fn load(
     ignore_path: impl AsRef<Path>,
     view_path: impl AsRef<Path>,
 ) -> Result<Filter, FilterError> {
-    let mut ignore = load_filter(ignore_path)?;
+    with_ignore(load_filter(ignore_path)?, view_path)
+}
+
+/// As [`load`], with the ignore file's content in hand rather than on disk: a lazy workspace
+/// may hold its ignore file only in the revision it projects.
+pub fn load_content(ignore: &[u8], view_path: impl AsRef<Path>) -> Result<Filter, FilterError> {
+    with_ignore(parse_filter(ignore)?, view_path)
+}
+
+fn with_ignore(
+    mut ignore: FilterInstance,
+    view_path: impl AsRef<Path>,
+) -> Result<Filter, FilterError> {
     ignore.add_exclusion(DOT_URC)?;
     ignore.add_exclusion(DOT_LORE)?;
     // Never track a co-located git repository's own database: at a shared root an
@@ -76,6 +88,16 @@ pub fn load_view(view_path: impl AsRef<Path>) -> Result<Filter, FilterError> {
     })
 }
 
+impl Filter {
+    /// Whether the ignore file contributed any rule: whether there are more than the ones
+    /// every workspace gets.
+    pub fn has_ignore_rules(&self) -> bool {
+        let built_in = with_ignore(FilterInstance::default(), "")
+            .map_or(0, |filter| filter.ignore.user_rule_count());
+        self.ignore.user_rule_count() > built_in
+    }
+}
+
 impl FilterInstance {
     /// Number of user-authored (non-generated) rules. Zero means the filter file was absent
     /// or parsed to nothing effective — e.g. an allowlist written on a single line — which
@@ -87,11 +109,18 @@ impl FilterInstance {
 }
 
 pub fn load_filter(path: impl AsRef<Path>) -> Result<FilterInstance, FilterError> {
+    match File::open(path) {
+        Ok(file) => parse_filter(BufReader::new(file)),
+        Err(_) => Ok(FilterInstance::default()),
+    }
+}
+
+fn parse_filter(content: impl BufRead) -> Result<FilterInstance, FilterError> {
     let mut filter = FilterInstance::default();
-    if let Ok(file) = File::open(path) {
+    {
         let mut has_include = false;
         let mut has_exclude = false;
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
+        for line in content.lines().map_while(Result::ok) {
             let mut glob = line.trim();
             if glob.is_empty() || glob.starts_with('#') {
                 continue;

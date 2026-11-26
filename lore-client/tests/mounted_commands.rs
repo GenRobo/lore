@@ -109,6 +109,11 @@ impl Workspace {
 
     /// The same, with the repository in the directory `name`.
     fn seeded_at(name: &str, files: &[(&str, &str)]) -> Option<Self> {
+        Self::seeded_in(name, "view", files)
+    }
+
+    /// The same, with the repository in the directory `name` and the mountpoint at `view`.
+    fn seeded_in(name: &str, view: &str, files: &[(&str, &str)]) -> Option<Self> {
         if !fuse_available() {
             return None;
         }
@@ -116,7 +121,7 @@ impl Workspace {
         let base = fs::canonicalize(dir.path()).expect("canonical tempdir");
         let workspace = Self {
             repository: base.join(name),
-            view: base.join("view"),
+            view: base.join(view),
             elsewhere: base.join("elsewhere"),
             provider: None,
             runtime: None,
@@ -646,6 +651,8 @@ fn the_repository_lock_is_held_from_mount_to_unmount() {
         workspace.ok(&workspace.repository, &["commit", "round"]);
         let branches = workspace.ok(&workspace.repository, &["--json", "branch", "list"]);
         assert!(branches.contains("branchListEntry"), "{branches}");
+        let verified = workspace.ok(&workspace.repository, &["--json", "repository", "verify"]);
+        assert!(verified.contains("repositoryVerifyStateEnd"), "{verified}");
     }
     // Not admitted through the mount, whatever its options: a scan cannot stage a sparse
     // overlay, and the owner runs none of the other commands.
@@ -744,6 +751,13 @@ fn a_read_only_mount_reports_and_records_nothing() {
     assert!(branches.contains("branchListEntry"), "{branches}");
     let history = workspace.ok(&workspace.repository, &["--json", "history", "10"]);
     assert!(history.contains(&seed), "{history}");
+    let verified = workspace.ok(&workspace.repository, &["--json", "repository", "verify"]);
+    assert!(verified.contains("repositoryVerifyStateEnd"), "{verified}");
+    let heal = workspace.refused(&workspace.repository, &["repository", "verify", "--heal"]);
+    assert!(
+        heal.contains("not supported through a mounted workspace"),
+        "{heal}"
+    );
     // ...and nothing is recorded through it.
     for command in [
         &["sync"][..],
@@ -1400,6 +1414,7 @@ fn a_move_is_refused_while_a_file_it_changes_is_open() {
     assert_eq!(workspace.read("changed.bin"), "changed at two\n");
     assert!(!workspace.view.join("removed.bin").exists());
     let mut rest = Vec::new();
+    #[allow(clippy::verbose_file_reads)] // the rest of a handle opened before the move
     same.read_to_end(&mut rest)
         .expect("read on across the move");
     assert_eq!(rest, b"he same in both\n");
@@ -1636,4 +1651,345 @@ fn a_reset_discards_local_changes_but_not_under_an_open_file() {
         assert!(!workspace.overlay_has("overlay", path), "{path} stayed");
     }
     workspace.unmount();
+}
+
+/// GRID's layout: one tree holds source in git and assets in Lore. Git cannot keep its
+/// database inside a FUSE mount, so the git working tree is `<base>/git` and the Lore
+/// workspace is mounted at `<base>/git/lz`, with its repository and its overlay beside it
+/// (ignored by git). The source files inside the workspace are written through the mount
+/// and committed to git; the workspace is at the second of two asset revisions.
+struct DualTree {
+    workspace: Workspace,
+    git: PathBuf,
+    one: String,
+    two: String,
+}
+
+const DUAL_OVERLAY: &str = "git/lz-overlay";
+const ALLOWLIST: &str = "/*\n!/assets/\n";
+
+impl DualTree {
+    fn new(allowlist: bool) -> Option<Self> {
+        let git_available = Command::new("git")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !git_available {
+            eprintln!("skipping: git is not available");
+            return None;
+        }
+        let mut workspace = Workspace::seeded_in(
+            "git/lz.repo",
+            "git/lz",
+            &[("assets/a.bin", "a at one\n"), ("assets/note.txt", "one\n")],
+        )?;
+        let git = workspace.base().join("git");
+        workspace.mount(DUAL_OVERLAY, &[]);
+        let one = workspace.revision();
+        workspace.write("assets/a.bin", "a at two\n");
+        workspace.write("assets/b.bin", "b, new at two\n");
+        let two = workspace.commit("two");
+
+        workspace.write("src/app.py", "print(\"app\")\n");
+        workspace.write("README.md", "readme\n");
+        if allowlist {
+            workspace.write(".loreignore", ALLOWLIST);
+        }
+        fs::write(
+            git.join(".gitignore"),
+            "/lz/assets/\n/lz.repo/\n/lz-overlay/\n",
+        )
+        .expect("write .gitignore");
+        let tree = Self {
+            workspace,
+            git,
+            one,
+            two,
+        };
+        tree.git(&["init", "-q", "-b", "main", "."]);
+        tree.git(&["add", "-A"]);
+        tree.git(&["commit", "-q", "-m", "source"]);
+        let tracked = tree.git(&["ls-files"]);
+        assert!(tracked.contains("lz/src/app.py"), "{tracked}");
+        assert!(!tracked.contains("assets"), "{tracked}");
+        Some(tree)
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(&self.git)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", self.workspace.base().join("home"))
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@localhost",
+            ])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {}", text(&output));
+        text(&output)
+    }
+
+    /// What is on disk for a workspace path while nothing serves the mount.
+    fn overlay(&self, path: &str) -> Option<String> {
+        fs::read_to_string(self.workspace.backing(DUAL_OVERLAY).join(path)).ok()
+    }
+
+    /// The source git tracks inside the workspace is as git committed it.
+    fn assert_source_intact(&self, mounted: bool) {
+        for (path, content) in [
+            ("src/app.py", "print(\"app\")\n"),
+            ("README.md", "readme\n"),
+        ] {
+            assert_eq!(
+                self.overlay(path).as_deref(),
+                Some(content),
+                "{path} in the overlay"
+            );
+            if mounted {
+                assert_eq!(
+                    self.workspace.read(path),
+                    content,
+                    "{path} through the mount"
+                );
+            }
+        }
+        if mounted {
+            let status = self.git(&["status", "--porcelain", "--untracked-files=no"]);
+            assert!(status.trim().is_empty(), "git sees changes:\n{status}");
+        }
+    }
+}
+
+const GIT_TRACKED: &str = "tracked by the git working tree covering this workspace";
+
+// Lore must not take a path git tracks: a later sync would overwrite or delete git's file.
+// A lazy workspace refuses it as a full checkout does, while its mount is served and while
+// it is not, even though the file itself is in an overlay git was told to ignore.
+#[test]
+fn a_lazy_workspace_does_not_stage_what_git_tracks() {
+    for allowlist in [false, true] {
+        let Some(mut tree) = DualTree::new(allowlist) else {
+            return;
+        };
+        let repository = tree.workspace.repository.clone();
+        for mounted in [true, false] {
+            if !mounted {
+                tree.workspace.unmount();
+            }
+            let workspace = &tree.workspace;
+            for path in ["src/app.py", "README.md"] {
+                let output = workspace.run(&repository, &["stage", path]);
+                let said = text(&output);
+                // A path the allowlist excludes outright (`/*` names `README.md`, not
+                // `src/app.py`) is passed over before git is asked, as in a full checkout.
+                let ignored = allowlist && path == "README.md";
+                if ignored {
+                    assert!(said.contains("No changes staged"), "{path}: {said}");
+                } else {
+                    assert!(
+                        !output.status.success() && said.contains(GIT_TRACKED),
+                        "allowlist {allowlist}, mounted {mounted}, {path}: {said}"
+                    );
+                }
+            }
+        }
+        // An asset is staged as ever: through the mount, and from the overlay without it.
+        let workspace = &mut tree.workspace;
+        workspace.mount(DUAL_OVERLAY, &[]);
+        workspace.write("assets/note.txt", "edited\n");
+        workspace.ok(&repository, &["stage", "assets/note.txt"]);
+        workspace.unmount();
+        fs::write(
+            workspace.backing(DUAL_OVERLAY).join("assets/a.bin"),
+            "a, edited\n",
+        )
+        .expect("write to the overlay");
+        workspace.ok(&repository, &["dirty", "assets/a.bin"]);
+        workspace.ok(&repository, &["stage", "assets/a.bin"]);
+        let status = workspace.ok(&repository, &["status"]);
+        for staged in ["assets/note.txt", "assets/a.bin"] {
+            assert!(status.contains(staged), "{staged} missing from:\n{status}");
+        }
+        // Nothing of git's is among the staged changes, whatever else is listed.
+        let staged = status.split("Untracked files:").next().unwrap_or_default();
+        for foreign in ["app.py", "README.md"] {
+            assert!(!staged.contains(foreign), "{foreign} staged:\n{status}");
+        }
+    }
+}
+
+// The `.loreignore` allowlist scopes what Lore sees of the shared tree. It is a file of the
+// workspace like any other, written through the mount and kept in the overlay, and it
+// applies to a lazy workspace's scans and to `stage .`, served or not.
+#[test]
+fn a_lazy_workspace_applies_the_ignore_allowlist() {
+    let Some(mut tree) = DualTree::new(true) else {
+        return;
+    };
+    let repository = tree.workspace.repository.clone();
+    tree.workspace.write("assets/note.txt", "edited\n");
+    tree.workspace
+        .write("scratch/local.txt", "neither git nor lore\n");
+    for mounted in [true, false] {
+        if !mounted {
+            tree.workspace.unmount();
+        }
+        let workspace = &tree.workspace;
+        for command in [&["status", "--scan"][..], &["status"]] {
+            let status = workspace.ok(&repository, command);
+            assert!(status.contains("assets/note.txt"), "{command:?}:\n{status}");
+            for ignored in ["README.md", "src", "app.py", ".loreignore", "scratch"] {
+                assert!(
+                    !status.contains(ignored),
+                    "mounted {mounted}, {command:?} lists {ignored}:\n{status}"
+                );
+            }
+        }
+    }
+    let workspace = &mut tree.workspace;
+    workspace.mount(DUAL_OVERLAY, &[]);
+    workspace.ok(&repository, &["status", "--scan"]);
+    workspace.ok(&repository, &["stage", "."]);
+    let status = workspace.ok(&repository, &["status"]);
+    assert!(status.contains("assets/note.txt"), "{status}");
+    for ignored in ["README.md", "src", "app.py", ".loreignore", "scratch"] {
+        assert!(
+            !status.contains(ignored),
+            "stage . took {ignored}:\n{status}"
+        );
+    }
+    let three = workspace.commit("three");
+    assert_ne!(three, tree.two);
+
+    // An allowlist taken away while the mount is served stops applying at once: the files
+    // show up, and the ones git tracks still cannot be staged.
+    fs::remove_file(workspace.view.join(".loreignore")).expect("delete through the mount");
+    workspace.write("README.md", "readme, edited\n");
+    let status = workspace.ok(&repository, &["status", "--scan"]);
+    assert!(status.contains("README.md"), "{status}");
+    let refusal = workspace.refused(&repository, &["stage", "."]);
+    assert!(refusal.contains(GIT_TRACKED), "{refusal}");
+    workspace.unmount();
+}
+
+// `lore sync --reset` discards what Lore owns and nothing else. In a lazy workspace the
+// source git tracks, the allowlist and the files it excludes are in the same overlay as
+// Lore's local changes; they stay, served or not, and an ordinary sync keeps them too.
+#[test]
+fn a_reset_of_a_lazy_workspace_keeps_what_lore_does_not_own() {
+    let Some(mut tree) = DualTree::new(true) else {
+        return;
+    };
+    let repository = tree.workspace.repository.clone();
+    let (one, two) = (tree.one.clone(), tree.two.clone());
+    tree.workspace
+        .write("scratch/local.txt", "neither git nor lore\n");
+
+    // An ordinary backward and forward sync, through the mount.
+    tree.workspace.ok(&repository, &["sync", &one]);
+    assert_eq!(tree.workspace.read("assets/a.bin"), "a at one\n");
+    assert!(!tree.workspace.view.join("assets/b.bin").exists());
+    tree.assert_source_intact(true);
+    assert_eq!(tree.workspace.read(".loreignore"), ALLOWLIST);
+    assert_eq!(
+        tree.workspace.read("scratch/local.txt"),
+        "neither git nor lore\n"
+    );
+    tree.workspace.ok(&repository, &["sync", &two]);
+    assert_eq!(tree.workspace.read("assets/a.bin"), "a at two\n");
+    tree.assert_source_intact(true);
+
+    // A reset through the mount, with a local asset edit to discard.
+    tree.workspace.write("assets/a.bin", "a, edited here\n");
+    tree.workspace.ok(&repository, &["sync", "--reset", &one]);
+    assert_eq!(tree.workspace.revision(), one);
+    assert_eq!(tree.workspace.read("assets/a.bin"), "a at one\n");
+    tree.assert_source_intact(true);
+    assert_eq!(tree.workspace.read(".loreignore"), ALLOWLIST);
+    assert_eq!(
+        tree.workspace.read("scratch/local.txt"),
+        "neither git nor lore\n"
+    );
+    assert!(tree.workspace.scan().contains(CLEAN));
+
+    // The same with nothing serving the mount: an ordinary sync, then a reset.
+    tree.workspace.write("assets/a.bin", "a, edited here\n");
+    tree.workspace.unmount();
+    let refusal = tree.workspace.refused(&repository, &["sync", &two]);
+    assert!(refusal.contains("assets/a.bin"), "{refusal}");
+    tree.assert_source_intact(false);
+    tree.workspace.ok(&repository, &["sync", "--reset", &two]);
+    assert_eq!(tree.workspace.revision(), two);
+    tree.assert_source_intact(false);
+    assert_eq!(tree.overlay(".loreignore").as_deref(), Some(ALLOWLIST));
+    assert_eq!(
+        tree.overlay("scratch/local.txt").as_deref(),
+        Some("neither git nor lore\n")
+    );
+    assert_eq!(
+        tree.overlay("assets/a.bin"),
+        None,
+        "the local edit was discarded"
+    );
+    tree.workspace.ok(&repository, &["sync", &one]);
+    tree.assert_source_intact(false);
+
+    tree.workspace.mount(DUAL_OVERLAY, &[]);
+    assert_eq!(tree.workspace.read("assets/a.bin"), "a at one\n");
+    assert_eq!(tree.workspace.read("assets/note.txt"), "one\n");
+    tree.assert_source_intact(true);
+    tree.workspace.unmount();
+}
+
+// Without an allowlist nothing says which files of the shared tree are Lore's, and a
+// destructive sync is refused: through the mount and without it, changing nothing.
+#[test]
+fn a_reset_of_a_lazy_workspace_shared_with_git_needs_the_allowlist() {
+    let Some(mut tree) = DualTree::new(false) else {
+        return;
+    };
+    let repository = tree.workspace.repository.clone();
+    let one = tree.one.clone();
+    tree.workspace.write("assets/a.bin", "a, edited here\n");
+    for mounted in [true, false] {
+        if !mounted {
+            tree.workspace.unmount();
+        }
+        for command in [
+            &["sync", "--reset", &one][..],
+            &["branch", "switch", "main", &one, "--reset"],
+        ] {
+            let refusal = tree.workspace.refused(&repository, command);
+            assert!(
+                refusal.contains("requires a .loreignore allowlist"),
+                "mounted {mounted}, {command:?}: {refusal}"
+            );
+        }
+        assert_eq!(tree.workspace.revision(), tree.two);
+        assert_eq!(
+            tree.overlay("assets/a.bin").as_deref(),
+            Some("a, edited here\n")
+        );
+        tree.assert_source_intact(mounted);
+    }
+
+    // An ordinary sync needs no allowlist to leave git's files alone.
+    fs::write(
+        tree.workspace.backing(DUAL_OVERLAY).join("assets/a.bin"),
+        "a at two\n",
+    )
+    .expect("restore in the overlay");
+    tree.workspace.ok(&repository, &["sync", &one]);
+    assert_eq!(tree.workspace.revision(), one);
+    tree.assert_source_intact(false);
+    tree.workspace.mount(DUAL_OVERLAY, &[]);
+    assert_eq!(tree.workspace.read("assets/a.bin"), "a at one\n");
+    tree.assert_source_intact(true);
+    tree.workspace.unmount();
 }

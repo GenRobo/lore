@@ -199,7 +199,14 @@ pub struct LoreFuse {
     reconcile_handle: Mutex<Option<thread::JoinHandle<()>>>,
     /// Kernel mount options applied when the mount is established.
     mount_options: VfsMountOptions,
+    /// The base module as changes are tracked against it: with the ignore file as it is
+    /// now, which can be written through the mount at any time.
+    tracking: Mutex<Option<(IgnoreStamp, Arc<RepositoryContext>)>>,
 }
+
+/// What the ignore filter was last read from: the ignore files in the overlay (modification
+/// time and size, per name), and the revision projected beneath them.
+type IgnoreStamp = ([Option<(SystemTime, u64)>; 2], Hash);
 
 /// Held by a kernel callback for as long as it changes the overlay or the staged state.
 /// Fields drop in order: the gate is free again before the next callback can take the
@@ -295,6 +302,7 @@ impl LoreFuse {
             reconcile_stop: Arc::new(AtomicBool::new(false)),
             reconcile_handle: Mutex::new(None),
             mount_options: VfsMountOptions::default(),
+            tracking: Mutex::new(None),
         }
     }
 
@@ -493,6 +501,38 @@ impl LoreFuse {
         Ok(())
     }
 
+    /// The base module with the workspace's ignore filter as it is now. Called with the
+    /// mutation permit held, so the overlay does not change underneath.
+    fn tracking_module(&self) -> Result<Arc<RepositoryContext>, String> {
+        let base = self.base_module();
+        let Some(backing) = self.backing_dir.as_ref() else {
+            return Ok(base);
+        };
+        let stamp: IgnoreStamp = (
+            [
+                crate::repository::DOT_LOREIGNORE,
+                crate::repository::DOT_URCIGNORE,
+            ]
+            .map(|name| {
+                let info = std::fs::metadata(backing.join(name)).ok()?;
+                Some((info.modified().ok()?, info.len()))
+            }),
+            self.current_layers()[0].state.revision(),
+        );
+        let mut tracking = self.tracking.lock();
+        if let Some((seen, module)) = tracking.as_ref()
+            && *seen == stamp
+        {
+            return Ok(module.clone());
+        }
+        let filter = self
+            .block_on(crate::repository::workspace_filter(&base))
+            .map_err(|err| err.to_string())?;
+        let module = Arc::new(base.served_command_view(false, filter));
+        *tracking = Some((stamp, module.clone()));
+        Ok(module)
+    }
+
     /// Record the changed paths as one staged-anchor update while the mutation permit is
     /// held. The working root is the physical upper, so statting these specific observed
     /// paths cannot confuse cold entries with deletions or re-enter the projection.
@@ -506,14 +546,23 @@ impl LoreFuse {
                     .ok_or_else(|| format!("unrepresentable workspace path {path:?}"))
             })
             .collect::<Result<Vec<_>, _>>()
-            .and_then(|paths| {
-                self.block_on(crate::file::dirty::dirty_relative_paths(
-                    self.base_module(),
-                    paths,
-                ))
-                .map(|_| ())
-                .map_err(|err| err.to_string())
+            .and_then(|relative| Ok((self.tracking_module()?, relative)))
+            .and_then(|(module, relative)| {
+                self.block_on(crate::file::dirty::dirty_relative_paths(module, relative))
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
             });
+        // An ignore file that was just written, moved or removed is read again next time:
+        // its timestamp need not tell, and one the revision tracks may now be deleted.
+        if paths.iter().any(|path| {
+            [
+                crate::repository::DOT_LOREIGNORE,
+                crate::repository::DOT_URCIGNORE,
+            ]
+            .contains(path)
+        }) {
+            *self.tracking.lock() = None;
+        }
         result.map_err(|err| self.tracking_failed(format!("Cannot track {paths:?}: {err}")))
     }
 

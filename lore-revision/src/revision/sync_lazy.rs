@@ -395,6 +395,18 @@ impl Overlay {
     ) -> Result<Self, SyncError> {
         let filter_mode = filter_mode | FilterMode::Ignore;
         let git = repository.git_presence();
+        if git.is_unavailable() {
+            // Every overlay file would count as the workspace's own, to be compared with
+            // the incoming revision and removed or discarded when it loses.
+            return Err(NotSupported {
+                operation: "moving a lazy workspace to another revision while the files \
+                            tracked by the git working tree that covers it cannot be listed \
+                            (`git ls-files` failed): they could not be told apart from the \
+                            workspace's own"
+                    .into(),
+            }
+            .into());
+        }
         let mut overlay = Self::default();
         let mut pending = vec![RelativePath::new()];
         while let Some(directory) = pending.pop() {
