@@ -358,7 +358,59 @@ fn build_compute_pool() -> rayon::ThreadPool {
         .thread_name(|i| format!("lore-compute-{i}"))
         .stack_size(COMPUTE_POOL_STACK_SIZE)
         .build()
-        .expect("Failed to build compute pool")
+        .unwrap_or_else(|err| cannot_start("its compute threads", &err))
+}
+
+/// Stop the process: Lore could not start the threads it runs on.
+///
+/// The operating system refuses a thread when the process, its user or its control group
+/// is at a limit. Nothing sound comes after that: tokio keeps a runtime it could only
+/// partly start (see [`every_thread_started`]), and a panic is no way out, since the
+/// runtime catches the one raised in a task it runs. So this says what happened and
+/// exits, on whichever thread it is called.
+#[allow(clippy::exit)]
+fn cannot_start(what: &str, reason: &dyn std::fmt::Display) -> ! {
+    use std::io::Write;
+
+    // Not `eprintln!`, which panics when there is no stderr: the exit code is still due.
+    let _ = writeln!(
+        std::io::stderr(),
+        "Error: Lore cannot start {what}: {reason}\nThe operating system may be refusing \
+         this process more threads: see `ulimit -u` and the `pids.max` of its control \
+         group. LORE_MAX_THREADS, or --max-threads, lowers how many Lore asks for."
+    );
+    std::process::exit(1)
+}
+
+/// Whether tokio started every worker of the runtime behind `handle`, which was just
+/// built, and can start a thread for blocking work.
+///
+/// Tokio starts its workers as tasks of its blocking pool. When the operating system
+/// refuses the thread for one, and at least one thread exists, it takes the refusal for
+/// temporary and leaves the task queued for a thread that becomes free, which a thread
+/// running a worker never does. The runtime then works on the workers it has, until
+/// something waits for a blocking task: each thread started for one takes a queued
+/// worker instead, and the blocking task waits forever.
+#[cfg(tokio_unstable)]
+fn every_thread_started(handle: &Handle) -> bool {
+    // Keeps the thread of the task below busy until the threads are counted.
+    let (counted, count) = std::sync::mpsc::channel::<()>();
+    // No LORE_CONTEXT is active yet, so Handle::spawn_blocking directly rather than
+    // lore_spawn_blocking!. The thread stays for the first blocking task that comes.
+    #[allow(clippy::disallowed_methods)]
+    drop(handle.spawn_blocking(move || {
+        let _ = count.recv();
+    }));
+    // The threads beyond one per worker: none while a worker is without its thread, and
+    // none if the thread for the task was refused as well.
+    let spare = handle.metrics().num_blocking_threads();
+    drop(counted);
+    spare > 0
+}
+
+#[cfg(not(tokio_unstable))]
+fn every_thread_started(_handle: &Handle) -> bool {
+    true
 }
 
 #[cfg(target_os = "windows")]
@@ -593,8 +645,19 @@ pub fn runtime_with_settings(settings: Option<TokioSettings>) -> Handle {
                 _ => default_worker_threads(),
             };
             builder.worker_threads(worker_threads);
-            let runtime = builder.build().expect("Failed to create runtime");
+            let runtime = builder
+                .build()
+                .unwrap_or_else(|err| cannot_start("its async runtime", &err));
             let handle = runtime.handle().clone();
+            if !every_thread_started(&handle) {
+                cannot_start(
+                    "its async runtime",
+                    &format_args!(
+                        "not all of its {worker_threads} worker threads and one for blocking \
+                         work could be created"
+                    ),
+                );
+            }
             *default_runtime = Some(runtime);
 
             // Build the compute pool off-thread so runtime creation isn't
