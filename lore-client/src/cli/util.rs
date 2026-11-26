@@ -140,7 +140,21 @@ pub fn cwd_relativizer(globals: &LoreGlobalArgs) -> impl Fn(&str) -> String + 's
     let repo_root = std::path::absolute(globals.repository_path())
         .unwrap_or_else(|_| PathBuf::from(globals.repository_path()));
     let cwd = std::env::current_dir().unwrap_or_else(|_| repo_root.clone());
-    move |path: &str| relativize_for_display(&repo_root, &cwd, path)
+    let tree_root = working_tree_root(&repo_root, &cwd);
+    move |path: &str| relativize_for_display(&tree_root, &cwd, path)
+}
+
+/// Where the workspace's files are for someone standing in `cwd`: the mountpoint the
+/// repository's workspace is mounted at when `cwd` is inside it, else the repository
+/// directory. From inside a mount, `sub/file` is `sub/file`, not a path back out of the
+/// mount and into the repository directory.
+fn working_tree_root(repo_root: &Path, cwd: &Path) -> PathBuf {
+    [".lore", ".urc"]
+        .iter()
+        .filter_map(|dot| lore_revision::repository::read_mount_binding(&repo_root.join(dot)))
+        .map(|binding| binding.mountpoint)
+        .find(|mountpoint| mountpoint != repo_root && cwd.starts_with(mountpoint))
+        .unwrap_or_else(|| repo_root.to_path_buf())
 }
 
 pub fn read_targets_file(path: &String) -> Vec<String> {
@@ -364,7 +378,9 @@ pub fn read_line_with_editing(buf: &mut String) -> std::io::Result<usize> {
 mod tests {
     use std::path::Path;
 
+    use super::relativize_for_display;
     use super::virtual_clone_repository;
+    use super::working_tree_root;
 
     fn repository_at(path: &Path, bound_to: Option<&Path>) {
         let dot = path.join(".lore");
@@ -418,6 +434,38 @@ mod tests {
             virtual_clone_repository(&workspace.join("nested")),
             None,
             "only the mountpoint itself maps to the sibling; the walk reaches it"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // GRID#3670: a status run from inside a mounted workspace names its files as they
+    // are seen from there.
+    #[test]
+    fn paths_are_displayed_relative_to_the_mount_the_caller_stands_in() {
+        let root = std::env::temp_dir().join(format!(
+            "lore-client-display-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let (repository, view) = (root.join("repository"), root.join("view"));
+        let display = |cwd: &Path, path: &str| {
+            relativize_for_display(&working_tree_root(&repository, cwd), cwd, path)
+        };
+
+        repository_at(&repository, None);
+        assert_eq!(display(&repository, "sub/a.bin"), "sub/a.bin");
+
+        repository_at(&repository, Some(&view));
+        assert_eq!(display(&view, "sub/a.bin"), "sub/a.bin");
+        assert_eq!(display(&view.join("sub"), "sub/a.bin"), "a.bin");
+        assert_eq!(display(&view.join("sub"), "top.bin"), "../top.bin");
+        // From the repository directory, or anywhere else, nothing changes.
+        assert_eq!(display(&repository, "sub/a.bin"), "sub/a.bin");
+        assert_eq!(
+            display(&root.join("elsewhere"), "a.bin"),
+            "../repository/a.bin"
         );
 
         let _ = std::fs::remove_dir_all(&root);
