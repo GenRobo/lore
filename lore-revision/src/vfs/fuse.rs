@@ -23,6 +23,7 @@ use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,6 +31,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -78,6 +80,7 @@ use crate::lore::Hash;
 use crate::lore::execution_context;
 use crate::lore_error;
 use crate::lore_info;
+use crate::lore_warn;
 use crate::node::ROOT_NODE;
 use crate::repository::RepositoryContext;
 use crate::repository::clone::VirtualLayer;
@@ -88,6 +91,8 @@ use crate::util::path::RelativePath;
 use crate::vfs::core;
 use crate::vfs::core::EntryKind;
 use crate::vfs::core::ResolvedNode;
+
+mod unmounted;
 
 /// The FUSE root inode is fixed by the protocol.
 const ROOT_INODE: u64 = 1;
@@ -178,10 +183,6 @@ pub struct VfsMountOptions {
 /// A mounted Lore workspace served over FUSE.
 pub struct LoreFuse {
     workspace: Arc<FuseWorkspace>,
-    /// Set by `serve` for a writable CLI mount: other processes may then run repository
-    /// commands through this one, from before the mount appears until after it is gone.
-    /// Library mounts run no command listener.
-    command_service: Option<served::ServedWorkspace>,
     /// Real directory that backs writes and whose contents pass through the mount (a git tree,
     /// materialized/written files). Writes copy up into this "upper" layer; when absent the
     /// mount is read-only.
@@ -191,17 +192,8 @@ pub struct LoreFuse {
     callback_writer: Mutex<()>,
     /// How long a mutation waits for a repository command to finish before it fails.
     command_wait: Duration,
-    /// Set on unmount to stop the background reconcile poller.
-    reconcile_stop: Arc<AtomicBool>,
-    /// Handle to the reconcile poller so it can be joined when the mount ends. The poller holds
-    /// strong references to the repository, and the caller's completion check requires every
-    /// reference released by the time the command returns.
-    reconcile_handle: Mutex<Option<thread::JoinHandle<()>>>,
     /// Kernel mount options applied when the mount is established.
     mount_options: VfsMountOptions,
-    /// The base module as changes are tracked against it: with the ignore file as it is
-    /// now, which can be written through the mount at any time.
-    tracking: Mutex<Option<(IgnoreStamp, Arc<RepositoryContext>)>>,
 }
 
 /// What the ignore filter was last read from: the ignore files in the overlay (modification
@@ -237,6 +229,20 @@ struct FuseWorkspace {
     gate: Arc<tokio::sync::Mutex<()>>,
     /// A completed overlay change with an unrecorded action makes "clean" unknowable.
     tracking_error: Mutex<Option<String>>,
+    /// Whether the session is over: set by [`FuseWorkspace::end`], and held shared by every
+    /// kernel callback for as long as it answers.
+    over: RwLock<bool>,
+    /// Set by `serve` for a CLI mount: other processes may then run repository commands
+    /// through this one, from before the mount appears until the session is over.
+    /// Library mounts run no command listener.
+    commands: Mutex<Option<served::ServedWorkspace>>,
+    /// Set when the session ends to stop the background reconcile poller.
+    reconcile_stop: AtomicBool,
+    /// Handle to the reconcile poller so it can be joined when the session ends.
+    reconcile_handle: Mutex<Option<thread::JoinHandle<()>>>,
+    /// The base module as changes are tracked against it: with the ignore file as it is
+    /// now, which can be written through the mount at any time.
+    tracking: Mutex<Option<(IgnoreStamp, Arc<RepositoryContext>)>>,
 }
 
 struct Projection {
@@ -299,16 +305,17 @@ impl LoreFuse {
                 notifier: OnceLock::new(),
                 gate: Arc::default(),
                 tracking_error: Mutex::new(None),
+                over: RwLock::new(false),
+                commands: Mutex::new(None),
+                reconcile_stop: AtomicBool::new(false),
+                reconcile_handle: Mutex::new(None),
+                tracking: Mutex::new(None),
             }),
-            command_service: None,
             backing_dir,
             execution,
             callback_writer: Mutex::new(()),
             command_wait: FSLock::acquire_timeout(),
-            reconcile_stop: Arc::new(AtomicBool::new(false)),
-            reconcile_handle: Mutex::new(None),
             mount_options: VfsMountOptions::default(),
-            tracking: Mutex::new(None),
         }
     }
 
@@ -387,9 +394,49 @@ impl LoreFuse {
         Ok(session)
     }
 
-    /// Run the event loop on the current thread until the filesystem is unmounted.
+    /// Serve the mount until its session is over. The kernel ends the session with the last
+    /// mount of the filesystem; this ends it when the mountpoint is unmounted here and the
+    /// kernel keeps the filesystem (see [`unmounted`]).
     pub fn run(self, mountpoint: impl AsRef<Path>) -> std::io::Result<()> {
-        self.session(mountpoint.as_ref())?.run()
+        let mountpoint = mountpoint.as_ref();
+        let workspace = self.workspace.clone();
+        let session = self.session(mountpoint)?;
+        let (over, ended) = mpsc::channel();
+        let unmounted = over.clone();
+        let watch = unmounted::Watch::start(mountpoint, session.as_fd(), move || {
+            let _ = unmounted.send(None);
+        });
+        if let Err(err) = &watch {
+            lore_warn!(
+                "Cannot watch the mount table ({err}): this mount ends only when the kernel \
+                 ends its session"
+            );
+        }
+        // The session runs on threads of its own, which wait for the kernel: this one must
+        // be free to leave them behind.
+        thread::Builder::new()
+            .name("lore-fuse-session".into())
+            .spawn(move || {
+                let _ = over.send(Some(session.run()));
+            })?;
+        match ended.recv() {
+            Ok(Some(result)) => result,
+            Ok(None) => {
+                lore_warn!(
+                    "{} was unmounted here, but the kernel keeps the filesystem for another \
+                     mount namespace or an open file: ending the session",
+                    mountpoint.display()
+                );
+                // The kernel can still send requests, and the session's threads are still
+                // there to take them. They answer nothing from here on, and go when this
+                // process exits, which is what ends the session for the kernel.
+                workspace.end();
+                Ok(())
+            }
+            Err(_) => Err(std::io::Error::other(
+                "the FUSE session ended without a result",
+            )),
+        }
     }
 
     fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
@@ -525,7 +572,7 @@ impl LoreFuse {
             }),
             self.current_layers()[0].state.revision(),
         );
-        let mut tracking = self.tracking.lock();
+        let mut tracking = self.workspace.tracking.lock();
         if let Some((seen, module)) = tracking.as_ref()
             && *seen == stamp
         {
@@ -567,7 +614,7 @@ impl LoreFuse {
             ]
             .contains(path)
         }) {
-            *self.tracking.lock() = None;
+            *self.workspace.tracking.lock() = None;
         }
         result.map_err(|err| self.tracking_failed(format!("Cannot track {paths:?}: {err}")))
     }
@@ -608,19 +655,18 @@ impl LoreFuse {
     fn spawn_reconcile_poller(&self) {
         let workspace = self.workspace.clone();
         let execution = self.execution.clone();
-        let stop = self.reconcile_stop.clone();
         let handle = thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
+            while !workspace.reconcile_stop.load(Ordering::Relaxed) {
                 // Sleep in small steps so unmount stops the poller promptly.
                 let mut waited = Duration::ZERO;
                 while waited < RECONCILE_POLL {
-                    if stop.load(Ordering::Relaxed) {
+                    if workspace.reconcile_stop.load(Ordering::Relaxed) {
                         return;
                     }
                     thread::sleep(Duration::from_millis(250));
                     waited += Duration::from_millis(250);
                 }
-                if stop.load(Ordering::Relaxed) {
+                if workspace.reconcile_stop.load(Ordering::Relaxed) {
                     return;
                 }
                 runtime().block_on(LORE_CONTEXT.scope(execution.clone(), async {
@@ -631,23 +677,45 @@ impl LoreFuse {
                 }));
             }
         });
-        *self.reconcile_handle.lock() = Some(handle);
+        *self.workspace.reconcile_handle.lock() = Some(handle);
     }
 }
 
 impl Drop for LoreFuse {
     fn drop(&mut self) {
-        self.reconcile_stop.store(true, Ordering::Relaxed);
-        // Join rather than detach: the poller owns strong references to the repository, and a
-        // command that returns while they are still held trips the lingering-reference check and
-        // aborts the process. The poller polls the stop flag in short steps, so this is brief.
-        if let Some(handle) = self.reconcile_handle.lock().take() {
-            let _ = handle.join();
-        }
+        self.workspace.end();
     }
 }
 
 impl FuseWorkspace {
+    /// Held by a kernel callback for as long as it answers from the workspace. `None` once
+    /// the session is over: nothing of the workspace or the repository is touched again.
+    fn serving(&self) -> Option<parking_lot::RwLockReadGuard<'_, bool>> {
+        let over = self.over.read();
+        (!*over).then_some(over)
+    }
+
+    /// End the session. No further command of another process is answered, once the one in
+    /// flight has finished; the kernel callbacks that are answering finish and every later
+    /// one is refused; and the repository is let go of. Whoever returns from here may give
+    /// up the repository lock even while the kernel still sends requests, as it does when
+    /// the session ends before the kernel ends it.
+    fn end(&self) {
+        // Held to the end: a second caller finds all of it done.
+        let mut commands = self.commands.lock();
+        drop(commands.take());
+        *self.over.write() = true;
+        self.reconcile_stop.store(true, Ordering::Relaxed);
+        // Join rather than detach: the poller reads the repository, and holds strong
+        // references to it that the caller's completion check expects released. It polls
+        // the stop flag in short steps, so this is brief.
+        if let Some(poller) = self.reconcile_handle.lock().take() {
+            let _ = poller.join();
+        }
+        *self.tracking.lock() = None;
+        self.projection.lock().layers = Arc::default();
+    }
+
     /// Load only the anchors and the staged tree's changed branches. Never stat the mount
     /// or hydrate a projected file. Replace (don't extend) the masks: a staged deletion may
     /// have been committed or superseded since the previous command.
@@ -660,7 +728,9 @@ impl FuseWorkspace {
             let projection = self.projection.lock();
             (
                 projection.layers.clone(),
-                projection.anchors.map(|revision| (revision, projection.staged_revision)),
+                projection
+                    .anchors
+                    .map(|revision| (revision, projection.staged_revision)),
             )
         };
         let repository = &layers[0].module;
@@ -1100,11 +1170,22 @@ fn entry_kind_to_file_type(kind: EntryKind) -> FileType {
     }
 }
 
+/// How every kernel callback starts: it answers from the workspace only while the session
+/// lasts. Once it is over the repository is no longer this mount's to read or change,
+/// whatever the kernel still asks (see [`FuseWorkspace::end`]).
+macro_rules! serving {
+    ($fuse:ident, $reply:ident) => {
+        let Some(_serving) = $fuse.workspace.serving() else {
+            return $reply.error(Errno::ENOTCONN);
+        };
+    };
+}
+
 impl Filesystem for LoreFuse {
     fn init(&mut self, _req: &Request, _config: &mut KernelConfig) -> std::io::Result<()> {
         // Finish seeding the projection before answering the first kernel lookup.
         self.seed().map_err(std::io::Error::other)?;
-        if self.command_service.is_none() {
+        if self.workspace.commands.lock().is_none() {
             // No other process can change the anchors of a mount that answers commands:
             // it holds the repository lock, and refreshes after each command it runs.
             self.spawn_reconcile_poller();
@@ -1113,6 +1194,7 @@ impl Filesystem for LoreFuse {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        serving!(self, reply);
         let Some(name) = name.to_str() else {
             reply.error(Errno::ENOENT);
             return;
@@ -1160,6 +1242,7 @@ impl Filesystem for LoreFuse {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        serving!(self, reply);
         if ino.0 == ROOT_INODE {
             reply.attr(
                 &TTL,
@@ -1189,6 +1272,7 @@ impl Filesystem for LoreFuse {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
+        serving!(self, reply);
         let relative = {
             let table = self.workspace.inodes.lock();
             let Some(path) = table.path(ino.0) else {
@@ -1279,6 +1363,7 @@ impl Filesystem for LoreFuse {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        serving!(self, reply);
         let relative = {
             let table = self.workspace.inodes.lock();
             let Some(path) = table.path(ino.0) else {
@@ -1340,6 +1425,7 @@ impl Filesystem for LoreFuse {
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        serving!(self, reply);
         let relative = {
             let table = self.workspace.inodes.lock();
             let Some(path) = table.path(ino.0) else {
@@ -1384,6 +1470,7 @@ impl Filesystem for LoreFuse {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        serving!(self, reply);
         let _mutation = match self.mutation() {
             Ok(permit) => permit,
             Err(err) => return reply.error(err),
@@ -1435,6 +1522,7 @@ impl Filesystem for LoreFuse {
         _flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
+        serving!(self, reply);
         let relative = {
             let table = self.workspace.inodes.lock();
             let Some(path) = table.path(ino.0) else {
@@ -1492,6 +1580,7 @@ impl Filesystem for LoreFuse {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        serving!(self, reply);
         self.workspace.open_handles.lock().remove(&fh.0);
         reply.ok();
     }
@@ -1504,6 +1593,7 @@ impl Filesystem for LoreFuse {
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
+        serving!(self, reply);
         reply.ok();
     }
 
@@ -1517,6 +1607,7 @@ impl Filesystem for LoreFuse {
         _flags: i32,
         reply: ReplyCreate,
     ) {
+        serving!(self, reply);
         let _mutation = match self.mutation() {
             Ok(permit) => permit,
             Err(err) => return reply.error(err),
@@ -1577,6 +1668,7 @@ impl Filesystem for LoreFuse {
         _umask: u32,
         reply: ReplyEntry,
     ) {
+        serving!(self, reply);
         let _mutation = match self.mutation() {
             Ok(permit) => permit,
             Err(err) => return reply.error(err),
@@ -1610,6 +1702,7 @@ impl Filesystem for LoreFuse {
     // write-token-gated dirty anchor.
     #[allow(clippy::disallowed_methods)]
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        serving!(self, reply);
         let _mutation = match self.mutation() {
             Ok(permit) => permit,
             Err(err) => return reply.error(err),
@@ -1648,6 +1741,7 @@ impl Filesystem for LoreFuse {
 
     #[allow(clippy::disallowed_methods)] // overlay scratch write; see `unlink`
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        serving!(self, reply);
         let _mutation = match self.mutation() {
             Ok(permit) => permit,
             Err(err) => return reply.error(err),
@@ -1701,6 +1795,7 @@ impl Filesystem for LoreFuse {
         flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
+        serving!(self, reply);
         let _mutation = match self.mutation() {
             Ok(permit) => permit,
             Err(err) => return reply.error(err),
@@ -1831,7 +1926,7 @@ pub fn serve(
             !metadata.starts_with(upper)
                 && !upper.starts_with(metadata.join(repository.format.dot_dir()))
         });
-    let mut fuse = LoreFuse::new(
+    let fuse = LoreFuse::new(
         repository.clone(),
         state.clone(),
         layer,
@@ -1844,13 +1939,14 @@ pub fn serve(
         // served but its repository cannot be queried. A command never goes through the
         // mountpoint: it reads the overlay and the stores.
         fuse.seed()?;
-        fuse.command_service = Some(served::open(served::Owner {
+        let commands = served::open(served::Owner {
             repository: fuse.base_module(),
             mountpoint: mount.clone(),
             read_only: fuse.mount_options.read_only,
             gate: fuse.workspace.gate.clone(),
             provider: fuse.workspace.clone(),
-        })?);
+        })?;
+        *fuse.workspace.commands.lock() = Some(commands);
     }
 
     if let Some(prefetch) = prefetch
@@ -1905,6 +2001,11 @@ mod tests {
             notifier: OnceLock::new(),
             gate: Arc::default(),
             tracking_error: Mutex::new(None),
+            over: RwLock::new(false),
+            commands: Mutex::new(None),
+            reconcile_stop: AtomicBool::new(false),
+            reconcile_handle: Mutex::new(None),
+            tracking: Mutex::new(None),
         }
     }
 
@@ -1987,5 +2088,26 @@ mod tests {
             block_on(workspace.before(Fence::Recorded)),
             Err(Refusal::Unknown(_))
         ));
+    }
+
+    #[test]
+    fn a_session_that_ends_waits_for_its_callbacks_and_refuses_the_next() {
+        let workspace = Arc::new(workspace());
+        let answering = workspace
+            .serving()
+            .expect("a callback is answered while the session lasts");
+        let ending = thread::spawn({
+            let workspace = workspace.clone();
+            move || workspace.end()
+        });
+        // The callback is still answering: the end has to wait for it.
+        thread::sleep(Duration::from_millis(100));
+        assert!(!ending.is_finished());
+        drop(answering);
+        ending.join().expect("end");
+        assert!(workspace.serving().is_none());
+        // Ending twice is ending once.
+        workspace.end();
+        assert!(workspace.serving().is_none());
     }
 }

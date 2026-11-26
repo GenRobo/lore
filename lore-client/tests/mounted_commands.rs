@@ -19,6 +19,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
@@ -35,6 +36,9 @@ use std::time::Instant;
 const LORE: &str = env!("CARGO_BIN_EXE_lore");
 const LOCKED: &str = "is in use by another process";
 const CLEAN: &str = "No tracked changes";
+/// How long a `lore mount` process may take to exit once its mountpoint is unmounted. It
+/// takes a moment; the bound is for a machine busy with every other test.
+const ENDS_WITHIN: Duration = Duration::from_secs(30);
 
 fn fuse_available() -> bool {
     let available = Path::new("/dev/fuse").exists()
@@ -288,8 +292,9 @@ impl Workspace {
         fs::read_dir(&self.view).expect("list the mount");
     }
 
-    fn unmount(&mut self) {
-        let mut provider = self.provider.take().expect("mounted");
+    /// Take the mountpoint away as `lore unmount` does or, with `lazy`, even while a file
+    /// is open through it.
+    fn fusermount(&self, lazy: bool) {
         // The tests run as threads of one process and each starts other processes. A child
         // forked by another test holds this test's descriptors and mappings from its fork
         // to its exec, and the kernel calls the mount busy for that moment.
@@ -297,6 +302,7 @@ impl Workspace {
         loop {
             let output = Command::new("fusermount3")
                 .arg("-u")
+                .args(lazy.then_some("-z"))
                 .arg(&self.view)
                 .output()
                 .expect("fusermount3");
@@ -310,12 +316,37 @@ impl Workspace {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        let status = provider.wait().expect("provider exit");
-        assert!(
-            status.success(),
-            "lore mount exited with {status}:\n{}",
-            fs::read_to_string(self.base().join("provider.log")).unwrap_or_default()
-        );
+    }
+
+    /// The process that served the mountpoint, which was just unmounted, must exit within
+    /// [`ENDS_WITHIN`], and successfully. Returns what it logged.
+    fn ended(&mut self) -> String {
+        let mut provider = self.provider.take().expect("mounted");
+        let log = self.base().join("provider.log");
+        let deadline = Instant::now() + ENDS_WITHIN;
+        let status = loop {
+            if let Some(status) = provider.try_wait().expect("provider status") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                // Left for `drop` to stop.
+                self.provider = Some(provider);
+                panic!(
+                    "lore mount is still running {ENDS_WITHIN:?} after its mountpoint was \
+                     unmounted:\n{}",
+                    fs::read_to_string(log).unwrap_or_default()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let log = fs::read_to_string(log).unwrap_or_default();
+        assert!(status.success(), "lore mount exited with {status}:\n{log}");
+        log
+    }
+
+    fn unmount(&mut self) {
+        self.fusermount(false);
+        self.ended();
     }
 
     fn write(&self, path: &str, content: &str) {
@@ -378,6 +409,63 @@ fn lock_is_held(repository: &Path) -> Option<bool> {
     // SAFETY: flock on a file descriptor this function owns.
     let acquired = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
     Some(!acquired)
+}
+
+/// A process in a mount namespace of its own, made while the workspace was mounted: it
+/// has a mount of the workspace that unmounting here does not take down.
+struct OtherNamespace(Child);
+
+impl OtherNamespace {
+    /// `None` where this user cannot make a mount namespace.
+    fn holding(mountpoint: &Path) -> Option<Self> {
+        // Private: whatever this host propagates, nothing reaches the new namespace.
+        let unshare = |command: &[&str]| {
+            let mut unshare = Command::new("unshare");
+            unshare
+                .args(["--user", "--map-root-user", "--mount"])
+                .args(["--propagation", "private"])
+                .args(command)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unshare
+        };
+        if !unshare(&["true"])
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            eprintln!("skipping: this user cannot make a mount namespace (unshare --user --mount)");
+            return None;
+        }
+        let holder = Self(unshare(&["sleep", "600"]).spawn().expect("unshare"));
+        let process = PathBuf::from(format!("/proc/{}", holder.0.id()));
+        let here = fs::read_link("/proc/self/ns/mnt").expect("this mount namespace");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let elsewhere =
+                fs::read_link(process.join("ns/mnt")).is_ok_and(|theirs| theirs != here);
+            let mounts = fs::read_to_string(process.join("mountinfo")).unwrap_or_default();
+            let holds = mounts.lines().any(|line| {
+                line.split(' ').nth(4) == mountpoint.to_str() && line.contains(" - fuse ")
+            });
+            if elsewhere && holds {
+                return Some(holder);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the other mount namespace has no mount of {}:\n{mounts}",
+                mountpoint.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for OtherNamespace {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 // The workflow of GenRobo/GRID#3670: read, check the revision, edit, see the edit, record
@@ -698,6 +786,120 @@ fn the_repository_lock_is_held_from_mount_to_unmount() {
     assert!(
         !text(&workspace.run(&workspace.repository, &["unstage", "edit.bin"])).contains(LOCKED)
     );
+}
+
+// The kernel ends a FUSE session with the last mount of the filesystem, wherever that is.
+// A mount namespace made while the workspace is mounted has one of its own, and nothing
+// says its owner ever looks at it: a service or a sandbox started at that moment is enough.
+// Unmounting must give the repository back all the same, not when that process exits.
+#[test]
+fn a_mount_another_mount_namespace_holds_ends_when_it_is_unmounted() {
+    let Some(mut workspace) = Workspace::seeded(&[("edit.bin", "original\n")]) else {
+        return;
+    };
+    workspace.mount("overlay", &[]);
+    assert_eq!(workspace.read("edit.bin"), "original\n");
+    let Some(_first) = OtherNamespace::holding(&workspace.view) else {
+        return;
+    };
+    workspace.write("edit.bin", "edited\n");
+
+    workspace.fusermount(false);
+    let log = workspace.ended();
+    assert!(log.contains("was unmounted here"), "{log}");
+    assert_eq!(lock_is_held(&workspace.repository), Some(false));
+    let recorded = workspace.revision();
+
+    // The same again with a caller connected that the owner has not answered yet. The
+    // first namespace is still there, with its mount of a filesystem nobody serves.
+    workspace.mount("overlay", &[]);
+    assert_eq!(workspace.read("edit.bin"), "edited\n");
+    assert!(workspace.scan().contains("M edit.bin"));
+    assert_eq!(workspace.revision(), recorded);
+    let _second = OtherNamespace::holding(&workspace.view).expect("a second mount namespace");
+    let socket = fs::read_to_string(record(&workspace.repository)).expect("endpoint record");
+    let mut caller = UnixStream::connect(socket).expect("connect to the owner");
+    caller
+        .set_read_timeout(Some(ENDS_WITHIN))
+        .expect("read timeout");
+
+    workspace.fusermount(false);
+    let log = workspace.ended();
+    assert!(log.contains("was unmounted here"), "{log}");
+    assert_eq!(lock_is_held(&workspace.repository), Some(false));
+    // The owner hung up: the caller is not left waiting for an answer.
+    let mut unanswered = Vec::new();
+    caller
+        .read_to_end(&mut unanswered)
+        .expect("the owner closed the connection");
+    assert_eq!(workspace.revision(), recorded);
+}
+
+// A lazy unmount takes the mountpoint away under a file that is open through it, and the
+// kernel keeps the session for that file. The mount ends all the same: the commands it
+// was running or had queued get an answer that is true or a failure, and the file fails
+// from then on rather than being written where nothing records it.
+#[test]
+fn a_mount_unmounted_under_an_open_file_ends_and_its_commands_fail_closed() {
+    let Some(mut workspace) = Workspace::seeded(&[("edit.bin", "original\n")]) else {
+        return;
+    };
+    workspace.mount("overlay", &[]);
+    let mut open = fs::OpenOptions::new()
+        .write(true)
+        .open(workspace.view.join("edit.bin"))
+        .expect("open through the mount");
+    open.write_all(b"written before\n")
+        .expect("write through the mount");
+
+    // One behind the other: the owner gives the writer a moment to close its file before
+    // it refuses each of them, so the unmount finds one in flight and the others queued.
+    let callers: Vec<Child> = (0..3)
+        .map(|_| {
+            workspace
+                .command(&workspace.repository)
+                .env("LORE_LOCK_TIMEOUT_SECS", "20")
+                .args(["status", "--scan"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn lore status")
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+
+    workspace.fusermount(true);
+    let log = workspace.ended();
+    assert!(log.contains("was unmounted here"), "{log}");
+    assert_eq!(lock_is_held(&workspace.repository), Some(false));
+
+    for caller in callers {
+        let output = caller.wait_with_output().expect("lore status");
+        let said = text(&output);
+        assert!(
+            !said.contains(CLEAN),
+            "a command reported a clean workspace:\n{said}"
+        );
+        // Refused for the open file, cut off with the owner, or run by the caller itself
+        // once the mount had ended.
+        assert!(
+            output.status.success()
+                || said.contains("open for writing")
+                || said.contains("Mounted workspace command failed"),
+            "{said}"
+        );
+    }
+    assert!(
+        open.write_all(b"written after\n").is_err(),
+        "a write through a mount that has ended was accepted"
+    );
+    drop(open);
+
+    workspace.mount("overlay", &[]);
+    assert_eq!(workspace.read("edit.bin"), "written before\n");
+    assert!(workspace.scan().contains("M edit.bin"));
+    workspace.unmount();
 }
 
 // A result is reported only once it is durable in the owner's stores: killing the owner
