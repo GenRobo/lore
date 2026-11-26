@@ -303,13 +303,31 @@ struct Lazy {
 
 impl Lazy {
     fn clone_of(base: &Path, name: &str, url: &str) -> Self {
+        Self::laid_out(base, name, url, None)
+    }
+
+    /// A clone with its three directories apart (`repository`, `view`, `overlay`), or, with
+    /// a `suffix`, laid out as the tools lay a lazy workspace out: the mountpoint `ws`, the
+    /// repository beside it as `ws<suffix>` and the overlay where `lore mount` puts it when
+    /// it is not told, `ws-overlay`. There the name of the mountpoint starts the names of
+    /// the other two.
+    fn laid_out(base: &Path, name: &str, url: &str, suffix: Option<&str>) -> Self {
         let root = base.join(name);
-        let lazy = Self {
-            base: base.to_owned(),
-            repository: root.join("repository"),
-            view: root.join("view"),
-            overlay: root.join("overlay"),
-            provider: None,
+        let lazy = match suffix {
+            None => Self {
+                base: base.to_owned(),
+                repository: root.join("repository"),
+                view: root.join("view"),
+                overlay: root.join("overlay"),
+                provider: None,
+            },
+            Some(suffix) => Self {
+                base: base.to_owned(),
+                repository: root.join(format!("ws{suffix}")),
+                view: root.join("ws"),
+                overlay: root.join("ws-overlay"),
+                provider: None,
+            },
         };
         fs::create_dir_all(&lazy.view).expect("mountpoint");
         let clone = lore(base, &root)
@@ -478,6 +496,11 @@ struct Lab {
 impl Lab {
     /// `None` when FUSE is unavailable and the test must be skipped.
     fn seeded(mode: Mode, files: &[(&str, &[u8])]) -> Option<Self> {
+        Self::seeded_beside(mode, files, None)
+    }
+
+    /// The same, with the lazy workspace laid out as [`Lazy::laid_out`] says for `suffix`.
+    fn seeded_beside(mode: Mode, files: &[(&str, &[u8])], suffix: Option<&str>) -> Option<Self> {
         if !fuse_available() {
             return None;
         }
@@ -522,7 +545,7 @@ impl Lab {
         run(&["stage", "--scan", "."]);
         run(&["commit", "seed"]);
         run(&["push"]);
-        let mut lazy = Lazy::clone_of(&base, "lazy", &url);
+        let mut lazy = Lazy::laid_out(&base, "lazy", &url, suffix);
         lazy.mount();
         Some(Self {
             mode,
@@ -819,6 +842,9 @@ in_both_modes! {
     an_aborted_text_merge_leaves_the_workspace_as_it_was
     a_binary_both_sides_changed_is_left_in_conflict_without_its_content
     a_lazy_merge_gives_what_a_full_checkout_gives
+    a_path_typed_from_a_repository_named_ws_dot_repo_names_the_workspace_file
+    a_path_typed_from_a_repository_named_ws_dash_repo_names_the_workspace_file
+    a_diverged_branch_is_reset_to_the_remote_head_and_its_local_changes_dropped
 }
 
 // GenRobo/GRID#3295, matrix row VFS13: a lazy workspace commits while the remote branch
@@ -2183,6 +2209,227 @@ fn a_read_only_mount_refuses_to_merge() {
             "{command:?}: {refusal}"
         );
     }
+}
+
+// GenRobo/GRID dogfood on build 89aeea662217: `cd <ws>.repo && lore branch merge resolve
+// theirs a.bin` on an unmounted lazy workspace exited 0, printed nothing and resolved
+// nothing; the commit then failed on the conflict. The path was taken for one inside the
+// mountpoint `<ws>`, whose name the repository directory's starts with, and so for a file
+// the merge does not have. A path typed from the repository directory, or as the file is
+// seen under the mountpoint, names the workspace file; and a path that names nothing of the
+// merge fails the command, saying so, instead of being passed over.
+fn a_path_typed_from_the_repository_directory_names_the_workspace_file(mode: Mode, suffix: &str) {
+    let Some(mut lab) = Lab::seeded_beside(
+        mode,
+        &[
+            ("a.bin", &bytes(160, 4096)),
+            ("dir/deep.bin", &bytes(161, 4096)),
+            ("other.bin", &bytes(162, 4096)),
+        ],
+        Some(suffix),
+    ) else {
+        return;
+    };
+    assert!(
+        lab.lazy
+            .repository
+            .to_str()
+            .expect("utf-8")
+            .starts_with(lab.lazy.view.to_str().expect("utf-8")),
+        "the layout under test: the repository's name starts with the mountpoint's"
+    );
+    let (ours, theirs) = (bytes(163, 5000), bytes(164, 5000));
+    let (deep_ours, deep_theirs) = (bytes(165, 5000), bytes(166, 5000));
+    let (main, feature) = lab.branch_out(
+        &[
+            ("a.bin", Some(&theirs)),
+            ("dir/deep.bin", Some(&deep_theirs)),
+        ],
+        &[("a.bin", Some(&ours)), ("dir/deep.bin", Some(&deep_ours))],
+    );
+    lab.ok(&["branch", "merge", "feature"]);
+    assert_eq!(lab.conflicts(), ["a.bin", "dir/deep.bin"]);
+
+    // Nothing of the merge is named: each form of the command fails and says which path.
+    for command in [
+        &["branch", "merge", "resolve", "theirs"][..],
+        &["branch", "merge", "resolve", "mine"],
+        &["branch", "merge", "resolve"],
+        &["branch", "merge", "unresolve"],
+    ] {
+        for path in ["nothing.bin", "other.bin"] {
+            let refusal = lab.refused(&[command, &[path]].concat());
+            assert!(refusal.contains(path), "{command:?} {path}: {refusal}");
+            assert!(
+                refusal.contains("Nothing was changed"),
+                "{command:?} {path}: {refusal}"
+            );
+        }
+    }
+    let elsewhere = lab.base.join("elsewhere.bin");
+    let refusal = lab.refused(&[
+        "branch",
+        "merge",
+        "resolve",
+        "theirs",
+        elsewhere.to_str().expect("utf-8"),
+    ]);
+    assert!(refusal.contains("elsewhere.bin"), "{refusal}");
+    assert_eq!(lab.conflicts(), ["a.bin", "dir/deep.bin"]);
+
+    // As the dogfood run typed it: relative, from the repository directory.
+    lab.ok(&["branch", "merge", "resolve", "theirs", "a.bin"]);
+    assert_eq!(lab.conflicts(), ["dir/deep.bin"]);
+    assert_eq!(lab.read("a.bin").as_deref(), Some(&theirs[..]));
+    // As the file is seen: under the mountpoint.
+    let seen = lab.lazy.view.join("dir/deep.bin");
+    lab.ok(&[
+        "branch",
+        "merge",
+        "resolve",
+        "mine",
+        seen.to_str().expect("utf-8"),
+    ]);
+    lab.assert_resolved();
+    // Unresolved and resolved again as it stands, each by the relative path.
+    lab.ok(&["branch", "merge", "unresolve", "dir/deep.bin"]);
+    assert_eq!(lab.conflicts(), ["dir/deep.bin"]);
+    lab.ok(&["branch", "merge", "resolve", "dir/deep.bin"]);
+    lab.assert_resolved();
+
+    lab.ok(&["commit", "merge feature"]);
+    let merged = lab.revision();
+    assert_eq!(lab.parents(), [main, feature]);
+    assert_eq!(lab.changes(), Vec::<String>::new());
+    assert_eq!(lab.read("a.bin").as_deref(), Some(&theirs[..]));
+    assert_eq!(lab.read("dir/deep.bin").as_deref(), Some(&deep_ours[..]));
+    lab.ok(&["push"]);
+    assert_eq!(lab.remote_head("main"), merged);
+    assert_eq!(
+        lab.fresh_clone_reads(&["a.bin", "dir/deep.bin"]),
+        [Some(theirs), Some(deep_ours)]
+    );
+}
+
+fn a_path_typed_from_a_repository_named_ws_dot_repo_names_the_workspace_file(mode: Mode) {
+    a_path_typed_from_the_repository_directory_names_the_workspace_file(mode, ".repo");
+}
+
+fn a_path_typed_from_a_repository_named_ws_dash_repo_names_the_workspace_file(mode: Mode) {
+    a_path_typed_from_the_repository_directory_names_the_workspace_file(mode, "-repo");
+}
+
+/// A local commit that changed `dropped.bin`, a remote one that changed `remote.bin`, and
+/// `edited.bin` edited and not committed. Returns the lab, what the three files hold at the
+/// remote head, the uncommitted edit, and the local and the remote revision.
+fn diverged_with_an_edit(mode: Mode) -> Option<(Lab, [Vec<u8>; 3], Vec<u8>, [String; 2])> {
+    let (dropped, edited) = (bytes(170, 4096), bytes(171, 4096));
+    let mut lab = Lab::seeded(
+        mode,
+        &[
+            ("dropped.bin", &dropped),
+            ("remote.bin", &bytes(172, 4096)),
+            ("edited.bin", &edited),
+        ],
+    )?;
+    let (incoming, edit) = (bytes(173, 5000), bytes(174, 3000));
+    let (local, remote) = lab.diverge(
+        &[("dropped.bin", &bytes(175, 5000))],
+        &[("remote.bin", Some(&incoming))],
+    );
+    lab.write("edited.bin", &edit);
+    assert_eq!(lab.changes(), ["M edited.bin"]);
+    Some((lab, [dropped, incoming, edited], edit, [local, remote]))
+}
+
+// GenRobo/GRID#3295, matrix row VFS13, second half: the local commit is given up and the
+// branch follows the remote. `lore branch reset <remote head>` moves the workspace there by
+// the rules of any move: a local change the move collides with refuses it, named, and one it
+// does not touch stays. `lore sync --reset --force` then discards what is not committed.
+// After both, every file reads as the remote head has it and nothing is reported changed.
+fn a_diverged_branch_is_reset_to_the_remote_head_and_its_local_changes_dropped(mode: Mode) {
+    let Some((mut lab, [dropped, incoming, edited], edit, [local, remote])) =
+        diverged_with_an_edit(mode)
+    else {
+        return;
+    };
+    // An edit of the file the remote changed stands in the way of the move, without --force.
+    let collision = bytes(176, 2000);
+    lab.write("remote.bin", &collision);
+    let refusal = lab.refused(&["branch", "reset", &remote]);
+    assert!(refusal.contains("remote.bin"), "{refusal}");
+    assert!(!refusal.contains("edited.bin"), "{refusal}");
+    assert!(refusal.contains("Nothing was changed"), "{refusal}");
+    assert_eq!(lab.revision(), local);
+    assert_eq!(lab.read("remote.bin").as_deref(), Some(&collision[..]));
+    // Written back as the revision has it, the file is no local change any more.
+    lab.write("remote.bin", &bytes(172, 4096));
+
+    lab.ok(&["branch", "reset", &remote]);
+    assert_eq!(lab.revision(), remote);
+    assert_eq!(lab.read("dropped.bin").as_deref(), Some(&dropped[..]));
+    assert_eq!(lab.read("remote.bin").as_deref(), Some(&incoming[..]));
+    assert_eq!(
+        lab.read("edited.bin").as_deref(),
+        Some(&edit[..]),
+        "an edit the move does not touch is kept"
+    );
+
+    lab.ok(&["sync", "--reset", "--force"]);
+    assert_eq!(lab.revision(), remote);
+    assert_eq!(lab.read("dropped.bin").as_deref(), Some(&dropped[..]));
+    assert_eq!(lab.read("remote.bin").as_deref(), Some(&incoming[..]));
+    assert_eq!(lab.read("edited.bin").as_deref(), Some(&edited[..]));
+    assert_eq!(lab.changes(), Vec::<String>::new());
+    assert_eq!(lab.lazy.overlay_files(), Vec::<String>::new());
+    assert!(lab.ok(&["status", "--scan"]).contains(CLEAN));
+    assert_eq!(lab.remote_head("main"), remote);
+}
+
+// Through the live mount each of the two is a move, and takes its rules: a file it would
+// change or discard that is open fails it, named, with nothing changed. `--force` is taken
+// with `sync` and with nothing else.
+#[test]
+fn a_reset_to_the_remote_head_is_refused_while_a_file_it_changes_is_open() {
+    let Some((mut lab, [dropped, _incoming, edited], edit, [local, remote])) =
+        diverged_with_an_edit(Mode::Live)
+    else {
+        return;
+    };
+    let refusal = lab.refused(&["--force", "branch", "reset", &remote]);
+    assert!(
+        refusal.contains("--force is not supported through a mounted workspace"),
+        "{refusal}"
+    );
+
+    let open = fs::File::open(lab.lazy.view.join("dropped.bin")).expect("open");
+    let refusal = lab.refused(&["branch", "reset", &remote]);
+    assert!(
+        refusal.contains("Files open through the mount would change")
+            && refusal.contains("dropped.bin"),
+        "{refusal}"
+    );
+    assert!(refusal.contains("Nothing was changed"), "{refusal}");
+    assert_eq!(lab.revision(), local);
+    drop(open);
+    lab.ok(&["branch", "reset", &remote]);
+    assert_eq!(lab.revision(), remote);
+    assert_eq!(lab.read("dropped.bin").as_deref(), Some(&dropped[..]));
+
+    let open = fs::File::open(lab.lazy.view.join("edited.bin")).expect("open");
+    let refusal = lab.refused(&["sync", "--reset", "--force"]);
+    assert!(
+        refusal.contains("Files open through the mount would change")
+            && refusal.contains("edited.bin"),
+        "{refusal}"
+    );
+    drop(open);
+    assert_eq!(lab.read("edited.bin").as_deref(), Some(&edit[..]));
+    assert_eq!(lab.changes(), ["M edited.bin"]);
+
+    lab.ok(&["sync", "--reset", "--force"]);
+    assert_eq!(lab.read("edited.bin").as_deref(), Some(&edited[..]));
+    assert_eq!(lab.changes(), Vec::<String>::new());
 }
 
 // A file both sides edited is rewritten by the merge that merges it line by line, and put

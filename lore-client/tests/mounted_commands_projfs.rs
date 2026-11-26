@@ -1610,8 +1610,8 @@ fn a_reset_of_a_projected_workspace_keeps_what_lore_does_not_own() {
 }
 
 // Without an allowlist nothing says which files of the shared tree are Lore's, and a
-// destructive sync is refused, changing nothing. `--force` gets no further than the mount,
-// which takes no command with it, with or without an allowlist.
+// destructive sync is refused, changing nothing: with `--reset`, and with `--force`, which
+// the mount takes with a sync and with no other command.
 #[test]
 fn a_reset_of_a_projected_workspace_shared_with_git_needs_the_allowlist() {
     let Some(mut tree) = DualTree::new(false) else {
@@ -1633,8 +1633,8 @@ fn a_reset_of_a_projected_workspace_shared_with_git_needs_the_allowlist() {
             // With nothing serving the mount no sync is made at all.
             let reason = if !mounted {
                 "not currently mounted"
-            } else if command[0] == "--force" {
-                "--force and store overrides are not supported through a mounted workspace"
+            } else if command[..2] == ["--force", "branch"] {
+                "--force is not supported through a mounted workspace"
             } else {
                 "requires a .loreignore allowlist"
             };
@@ -1797,6 +1797,76 @@ fn a_workspace_mounted_in_place_is_a_partial_tree_while_nothing_serves_it() {
     );
     assert!(status.trim().is_empty(), "git sees changes:\n{status}");
     workspace.unmount();
+}
+
+// `lore branch reset <revision>` and `lore sync --reset --force` through the mount: the way
+// to give up a local commit and what is not committed. Each is a move of the workspace and
+// takes its rules here as a `sync <revision>` does: a file it would change that is open
+// fails it, named; the reset keeps a local edit it does not touch, and the forced sync with
+// `--reset` discards it. A file nobody read stays a placeholder with no content.
+#[test]
+fn a_live_mount_resets_its_branch_and_drops_local_changes() {
+    let Some(mut workspace) = Workspace::seeded(&[
+        ("dropped.bin", "dropped at one\n"),
+        ("edited.bin", "edited at one\n"),
+        ("cold.bin", "never read\n"),
+    ]) else {
+        return;
+    };
+    workspace.mount();
+    let one = workspace.revision();
+    workspace.write("dropped.bin", "dropped at two\n");
+    let two = workspace.commit("two");
+    workspace.write("edited.bin", "edited here\n");
+    assert_eq!(workspace.state("cold.bin"), PLACEHOLDER);
+
+    let refusal = workspace.refused(&["--force", "branch", "reset", &one]);
+    assert!(
+        refusal.contains("--force is not supported through a mounted workspace"),
+        "{refusal}"
+    );
+    let open = open_shared(
+        &workspace.view.join("dropped.bin"),
+        SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+    );
+    let refusal = workspace.refused(&["branch", "reset", &one]);
+    assert!(
+        refusal.contains("Files open through the mount would change")
+            && refusal.contains("dropped.bin"),
+        "{refusal}"
+    );
+    assert_eq!(workspace.revision(), two);
+    drop(open);
+
+    workspace.ok(&["branch", "reset", &one]);
+    assert_eq!(workspace.revision(), one);
+    assert_eq!(workspace.read("dropped.bin"), "dropped at one\n");
+    assert_eq!(workspace.read_afresh("dropped.bin"), "dropped at one\n");
+    assert_eq!(workspace.read("edited.bin"), "edited here\n");
+    assert!(workspace.scan().contains("M edited.bin"));
+
+    let open = open_shared(
+        &workspace.view.join("edited.bin"),
+        SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+    );
+    let refusal = workspace.refused(&["sync", "--reset", "--force"]);
+    assert!(
+        refusal.contains("Files open through the mount would change")
+            && refusal.contains("edited.bin"),
+        "{refusal}"
+    );
+    drop(open);
+    assert_eq!(workspace.read("edited.bin"), "edited here\n");
+
+    workspace.ok(&["sync", "--reset", "--force"]);
+    assert_eq!(workspace.revision(), one);
+    assert_eq!(workspace.read("edited.bin"), "edited at one\n");
+    assert_eq!(workspace.read_afresh("edited.bin"), "edited at one\n");
+    assert_eq!(workspace.read("dropped.bin"), "dropped at one\n");
+    assert!(workspace.scan().contains(CLEAN));
+    assert_eq!(workspace.state("cold.bin"), PLACEHOLDER);
+    workspace.unmount();
+    assert_eq!(workspace.revision(), one);
 }
 
 // A merge puts the workspace on a tree that is in no revision yet, and the ProjFS provider
