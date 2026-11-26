@@ -38,6 +38,7 @@ use crate::lore::Hash;
 use crate::lore::RepositoryId;
 use crate::lore::execution_context;
 use crate::lore_debug;
+use crate::lore_error;
 use crate::lore_info;
 use crate::lore_trace;
 use crate::node::Node;
@@ -228,6 +229,10 @@ pub struct SyncOptions {
     pub dependency_recursive: bool,
     /// Maximum dependency traversal depth. 0 means unlimited.
     pub dependency_depth_limit: u32,
+    /// Fail unless the server could be asked where the branch is, as `lore sync` does when
+    /// a remote is configured and it is not told to stay offline. Without it a sync makes
+    /// do with what is local when the server does not answer.
+    pub ask_server: bool,
 }
 
 impl Default for SyncOptions {
@@ -242,6 +247,7 @@ impl Default for SyncOptions {
             dependency_tags: Vec::new(),
             dependency_recursive: false,
             dependency_depth_limit: 0,
+            ask_server: false,
         }
     }
 }
@@ -415,6 +421,55 @@ pub async fn sync(
     // as `branch switch` does — so a subsequent commit is not refused as "behind remote".
     let mut fast_forward_latest = false;
 
+    // `lore sync` answers for the server: with a remote configured and not told to stay
+    // offline, it asks the server where the branch is before it picks or names a target, and
+    // fails with the cause when it cannot. `--offline` and a repository without a remote give
+    // `NoRemote` here and sync from what is local; `--local` settles for it when the server
+    // cannot be asked. Either way the target event then names no remote.
+    let mut server_asked = false;
+    if options.ask_server {
+        let settle_for_local = execution_context().globals().local();
+        match repository.remote().await {
+            Ok(remote) => {
+                match branch::query_remote_latest(remote.clone(), repository.id, branch_id).await {
+                    Ok(latest) => {
+                        remote_latest = latest.unwrap_or_default();
+                        server_asked = true;
+                        lore_debug!("Remote latest revision is {remote_latest}");
+                    }
+                    Err(err) if settle_for_local => {
+                        lore_debug!("Server not asked for the latest revision: {err}");
+                    }
+                    Err(err) => {
+                        // Whatever the server or the auth service answered: a login that has
+                        // expired or is missing is the cause, and the user's to renew.
+                        if let Some(problem) = remote.login_problem().await {
+                            lore_error!("{}", problem.describe(remote.remote_url()));
+                            return Err(SyncError::from(NotAuthenticated));
+                        }
+                        return Err(err).forward::<SyncError>(
+                            "Unable to ask the server for the latest revision of the branch",
+                        );
+                    }
+                }
+            }
+            Err(err) if err.is_no_remote() || settle_for_local => {
+                lore_debug!("Sync from what is local: {err}");
+            }
+            Err(err) => {
+                if err.is_not_authenticated()
+                    && let Some(remote_url) = repository.configured_remote_url()
+                {
+                    lore_error!(
+                        "The login for {remote_url} has expired or is missing: log in with \
+                         `lore auth login {remote_url}`"
+                    );
+                }
+                return Err(err).forward::<SyncError>("Unable to connect to the server");
+            }
+        }
+    }
+
     let mut revision;
     if let Some(revision_string) = options.revision.as_ref() {
         revision = revision::resolve(
@@ -447,7 +502,9 @@ pub async fn sync(
         // correct — the divergence is between local and remote.
         lore_debug!("Local latest revision is {local_latest}");
 
-        if let Ok(remote) = repository.remote().await {
+        if !options.ask_server
+            && let Ok(remote) = repository.remote().await
+        {
             remote_latest = branch::load_remote_latest(remote.clone(), repository.id, branch_id)
                 .await
                 .unwrap_or_default();
@@ -546,12 +603,11 @@ pub async fn sync(
         revision = main_revision;
     }
 
-    let remote_url = repository
-        .remote()
-        .await
-        .clone()
-        .map(|remote| remote.remote_url.to_string())
-        .unwrap_or_default();
+    // The remote this sync is from: none when the server was not asked where the branch is.
+    let remote_url = match repository.remote().await {
+        Ok(remote) if server_asked || !options.ask_server => remote.remote_url.to_string(),
+        _ => String::default(),
+    };
 
     let (branch_name, at_latest) = if branch_id.is_zero() {
         (String::default(), false)

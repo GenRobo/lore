@@ -98,6 +98,9 @@ seeding = ["lore-revision/seeding"]
 # Enables fault-injection in the storage layer (e.g. LORE_MISS_FRAGMENT_WRITES).
 # Used by smoke tests that exercise missing-fragment recovery paths.
 failure_generator = ["lore-storage/failure_generator"]
+# The client's virtual workspace, for the tests that mount one against an origin
+# (`tests/mount_login.rs`). The server itself uses none of it.
+vfs = ["lore-revision/vfs"]
 
 [[bin]]
 name = "loreserver"

@@ -583,6 +583,21 @@ impl State {
                 return Err(NotFound.into());
             }
             Err(ImmutableError::SlowDown(traced)) => return Err(StateError::SlowDown(traced)),
+            // A read that failed for want of the server keeps its cause: the caller, and
+            // whoever reads its error, must be able to tell an unreachable server or a
+            // refused login from a state that is damaged.
+            Err(ImmutableError::Disconnected(traced)) => {
+                return Err(StateError::Disconnected(traced));
+            }
+            Err(ImmutableError::NotAuthenticated(traced)) => {
+                return Err(StateError::NotAuthenticated(traced));
+            }
+            Err(ImmutableError::NotAuthorized(traced)) => {
+                return Err(StateError::NotAuthorized(traced));
+            }
+            Err(ImmutableError::NotConnected(traced)) => {
+                return Err(StateError::NotConnected(traced));
+            }
             Err(_err) => return Err(StateError::internal("Failed to read state data")),
         };
 

@@ -811,6 +811,27 @@ pub async fn load_remote_latest(
     }
 }
 
+/// Ask the server for the latest revision of `branch`: `None` when the server answers that it
+/// has no such branch. Unlike [`load_remote_latest`], a server that could not be asked (it is
+/// unreachable, or refuses the login or the grant) is an error and keeps its cause.
+pub async fn query_remote_latest(
+    remote: Arc<Connection>,
+    repository: RepositoryId,
+    branch: BranchId,
+) -> Result<Option<Hash>, BranchError> {
+    let queried = remote
+        .revision(repository)
+        .await
+        .forward::<BranchError>("Failed to connect to remote revision service")?
+        .branch_query(Some(branch), None)
+        .await;
+    match queried {
+        Ok(response) => Ok(Some(response.latest)),
+        Err(err) if err.is_not_found() => Ok(None),
+        Err(err) => Err(err).forward::<BranchError>("Failed to query the remote branch"),
+    }
+}
+
 #[derive(PartialEq)]
 pub enum BranchLatestStatus {
     /// The latest revision is not guaranteed to be in sync with remote branch history.

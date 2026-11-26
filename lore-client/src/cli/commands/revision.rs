@@ -1440,7 +1440,14 @@ fn revision_info_display(revision: &LoreRevisionSyncRevisionEventData) -> String
 pub fn handle_sync_event(event: &LoreEvent, progress_bar: &ProgressBar, debug: bool) {
     match event {
         LoreEvent::RevisionSyncTarget(data) if data.source_revision == data.target_revision => {
-            if data.is_latest != 0 {
+            if data.is_latest != 0 && data.remote.is_empty() {
+                // No server was asked (offline, no remote, or `--local`): the answer is
+                // what this repository knows, not what the branch is at on the server.
+                println!(
+                    "Already on branch {} latest local revision {} -> {} (the server was not asked)",
+                    data.branch_name, data.target_revision_number, data.target_revision
+                );
+            } else if data.is_latest != 0 {
                 println!(
                     "Already on branch {} latest revision {} -> {}",
                     data.branch_name, data.target_revision_number, data.target_revision

@@ -834,6 +834,7 @@ async fn sync_local(
                 dependency_tags,
                 dependency_recursive: args.dependency_recursive != 0,
                 dependency_depth_limit: args.dependency_depth_limit,
+                ask_server: true,
             };
 
             sync::sync(repository, &token, options).await
