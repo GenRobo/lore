@@ -637,6 +637,200 @@ fn a_move_keeps_local_changes_or_is_refused_naming_them() {
     workspace.unmount();
 }
 
+// `lore sync --forward-changes` gives a local change precedence over the incoming revision
+// at the path they collide on: the edit stays and is a change against the revision the
+// workspace moved to, and so does a deletion that nothing had recorded yet.
+#[test]
+fn forward_changes_keeps_a_colliding_local_change_over_the_incoming_revision() {
+    let Some(mut workspace) = Workspace::seeded(&[
+        ("both.bin", "both at one\n"),
+        ("lost.bin", "lost at one\n"),
+        ("theirs.bin", "theirs at one\n"),
+    ]) else {
+        return;
+    };
+    workspace.mount();
+    let one = workspace.revision();
+    workspace.write("both.bin", "both at two\n");
+    workspace.write("lost.bin", "lost at two\n");
+    workspace.write("theirs.bin", "theirs at two\n");
+    let two = workspace.commit("two");
+    workspace.ok(&["sync", &one]);
+
+    workspace.write("both.bin", "both, edited here\n");
+    fs::remove_file(workspace.view.join("lost.bin")).expect("delete through the mount");
+    let refusal = workspace.refused(&["sync", &two]);
+    assert!(
+        refusal.contains("both.bin") && refusal.contains("lost.bin"),
+        "{refusal}"
+    );
+    assert_eq!(workspace.revision(), one);
+
+    workspace.ok(&["sync", "--forward-changes", &two]);
+    assert_eq!(workspace.revision(), two);
+    let kept = [
+        ("both.bin", "both, edited here\n"),
+        ("theirs.bin", "theirs at two\n"),
+    ];
+    assert_eq!(workspace.tree(), pairs(&kept));
+    assert_eq!(workspace.read_afresh("both.bin"), "both, edited here\n");
+    assert_eq!(workspace.read_afresh("theirs.bin"), "theirs at two\n");
+    let scan = workspace.scan();
+    for change in ["M both.bin", "D lost.bin"] {
+        assert!(scan.contains(change), "{change} missing from:\n{scan}");
+    }
+    assert!(!scan.contains("theirs.bin"), "{scan}");
+
+    // Recorded, the two changes are a revision on top of the one the workspace moved to.
+    let three = workspace.commit("three");
+    assert_ne!(three, two);
+    workspace.ok(&["sync", &two]);
+    assert_eq!(
+        workspace.tree(),
+        pairs(&[
+            ("both.bin", "both at two\n"),
+            ("lost.bin", "lost at two\n"),
+            ("theirs.bin", "theirs at two\n"),
+        ])
+    );
+    workspace.ok(&["sync", &three]);
+    assert_eq!(workspace.tree(), pairs(&kept));
+    assert!(workspace.scan().contains(CLEAN));
+    workspace.unmount();
+}
+
+// A directory created here at a path where the incoming revision adds a directory of its
+// own. The directory on disk is a local one, which the projection does not show through:
+// after the move it has to show the revision's entries next to the local files, which stay
+// and stay tracked. A file added on both sides with different content is a conflict.
+#[test]
+fn a_directory_created_here_joins_the_one_the_incoming_revision_adds() {
+    let Some(mut workspace) = Workspace::seeded(&[("base.bin", "base\n")]) else {
+        return;
+    };
+    workspace.mount();
+    let one = workspace.revision();
+    workspace.write("shared/theirs.bin", "theirs at two\n");
+    workspace.write("shared/deep/cold.bin", "cold at two\n");
+    let two = workspace.commit("two");
+    workspace.ok(&["sync", &one]);
+    assert_eq!(workspace.tree(), pairs(&[("base.bin", "base\n")]));
+    assert!(!workspace.view.join("shared").exists());
+
+    workspace.write("shared/mine.bin", "mine, added here\n");
+    workspace.write("shared/theirs.bin", "theirs, added here\n");
+    let local = [
+        ("base.bin", "base\n"),
+        ("shared/mine.bin", "mine, added here\n"),
+        ("shared/theirs.bin", "theirs, added here\n"),
+    ];
+    let refusal = workspace.refused(&["sync", &two]);
+    assert!(refusal.contains("shared/theirs.bin"), "{refusal}");
+    assert!(refusal.contains("Nothing was changed"), "{refusal}");
+    assert!(!refusal.contains("mine.bin"), "{refusal}");
+    assert_eq!(workspace.revision(), one);
+    assert_eq!(workspace.tree(), pairs(&local));
+
+    // Without the colliding file the two directories are one.
+    fs::remove_file(workspace.view.join("shared/theirs.bin")).expect("delete a local file");
+    workspace.ok(&["sync", &two]);
+    assert_eq!(workspace.revision(), two);
+    assert_eq!(workspace.state("shared/deep/cold.bin"), PLACEHOLDER);
+    let joined = [
+        ("base.bin", "base\n"),
+        ("shared/deep/cold.bin", "cold at two\n"),
+        ("shared/mine.bin", "mine, added here\n"),
+        ("shared/theirs.bin", "theirs at two\n"),
+    ];
+    assert_eq!(workspace.tree(), pairs(&joined));
+    assert_eq!(
+        workspace.read_afresh("shared/theirs.bin"),
+        "theirs at two\n"
+    );
+    assert_eq!(workspace.state("shared/theirs.bin"), HYDRATED);
+    assert_eq!(workspace.state("shared/mine.bin"), FULL);
+    let scan = workspace.scan();
+    assert!(scan.contains("A shared/mine.bin"), "{scan}");
+    for other in ["theirs.bin", "cold.bin", "base.bin", "D "] {
+        assert!(!scan.contains(other), "{other} in:\n{scan}");
+    }
+
+    // The local file is recorded on top of the revision the workspace moved to.
+    let three = workspace.commit("three");
+    assert_ne!(three, two);
+    workspace.ok(&["sync", &one]);
+    assert_eq!(workspace.tree(), pairs(&[("base.bin", "base\n")]));
+    workspace.ok(&["sync", &three]);
+    assert_eq!(workspace.tree(), pairs(&joined));
+    assert!(workspace.scan().contains(CLEAN));
+    workspace.unmount();
+}
+
+// A placeholder that was renamed is a local file whose content ProjFS still fetches under
+// the name it was created with. A move to a revision that no longer has that name brings
+// the content to disk first: the file reads the same bytes afterwards, whether or not it
+// had been read before it was renamed, and is recorded as an addition.
+#[test]
+fn a_renamed_placeholder_keeps_its_content_across_a_move() {
+    let seed = [
+        ("read.bin", "read at one\n"),
+        ("cold.bin", "cold at one\n"),
+        ("other.bin", "other at one\n"),
+    ];
+    let Some(mut workspace) = Workspace::seeded(&seed) else {
+        return;
+    };
+    workspace.mount();
+    let one = workspace.revision();
+    fs::remove_file(workspace.view.join("read.bin")).expect("delete through the mount");
+    fs::remove_file(workspace.view.join("cold.bin")).expect("delete through the mount");
+    workspace.write("other.bin", "other at two\n");
+    let two = workspace.commit("two");
+    workspace.ok(&["sync", &one]);
+    assert_eq!(workspace.tree().len(), seed.len());
+    workspace.unmount();
+
+    // A mount that has handed out nothing yet: one file is read before it is renamed, the
+    // other is renamed as a placeholder with no content on disk.
+    workspace.mount();
+    assert_eq!(workspace.read("read.bin"), "read at one\n");
+    fs::create_dir(workspace.view.join("moved")).expect("create a directory");
+    for (from, to) in [("read.bin", "renamed.bin"), ("cold.bin", "moved/cold.bin")] {
+        fs::rename(workspace.view.join(from), workspace.view.join(to))
+            .unwrap_or_else(|err| panic!("rename {from} to {to} through the mount: {err}"));
+    }
+
+    workspace.ok(&["sync", &two]);
+    assert_eq!(workspace.revision(), two);
+    let moved = [
+        ("moved/cold.bin", "cold at one\n"),
+        ("other.bin", "other at two\n"),
+        ("renamed.bin", "read at one\n"),
+    ];
+    assert_eq!(workspace.state("renamed.bin"), FULL);
+    assert_eq!(workspace.state("moved/cold.bin"), FULL);
+    assert_eq!(workspace.tree(), pairs(&moved));
+    assert_eq!(workspace.read_afresh("renamed.bin"), "read at one\n");
+    assert_eq!(workspace.read_afresh("moved/cold.bin"), "cold at one\n");
+    let scan = workspace.scan();
+    for change in ["A renamed.bin", "A moved/cold.bin"] {
+        assert!(scan.contains(change), "{change} missing from:\n{scan}");
+    }
+    for other in ["read.bin", "other.bin", "D "] {
+        assert!(!scan.contains(other), "{other} in:\n{scan}");
+    }
+
+    // Recorded, the two files are part of the revision like any other.
+    let three = workspace.commit("three");
+    assert_ne!(three, two);
+    workspace.ok(&["sync", &one]);
+    assert_eq!(workspace.tree(), pairs(&seed));
+    workspace.ok(&["sync", &three]);
+    assert_eq!(workspace.tree(), pairs(&moved));
+    assert!(workspace.scan().contains(CLEAN));
+    workspace.unmount();
+}
+
 // A file that is open while the workspace moves would be read across two revisions:
 // ProjFS replaces a file beneath a handle that allows it, and the handle goes on reading
 // the old content. If the move changes the file, the move is refused and names it; a file
@@ -1400,7 +1594,11 @@ fn a_reset_of_a_projected_workspace_keeps_what_lore_does_not_own() {
     // partial. Nothing of git's is touched by the refusal either.
     tree.workspace.write("assets/a.bin", "a, edited here\n");
     tree.workspace.unmount();
-    for command in [&["sync", &two][..], &["sync", "--reset", &two]] {
+    for command in [
+        &["sync", &two][..],
+        &["sync", "--reset", &two],
+        &["--force", "sync", &two],
+    ] {
         let refusal = tree.workspace.refused(command);
         assert!(refusal.contains("not currently mounted"), "{refusal}");
     }
@@ -1412,7 +1610,8 @@ fn a_reset_of_a_projected_workspace_keeps_what_lore_does_not_own() {
 }
 
 // Without an allowlist nothing says which files of the shared tree are Lore's, and a
-// destructive sync is refused, changing nothing.
+// destructive sync is refused, changing nothing. `--force` gets no further than the mount,
+// which takes no command with it, with or without an allowlist.
 #[test]
 fn a_reset_of_a_projected_workspace_shared_with_git_needs_the_allowlist() {
     let Some(mut tree) = DualTree::new(false) else {
@@ -1427,13 +1626,17 @@ fn a_reset_of_a_projected_workspace_shared_with_git_needs_the_allowlist() {
         for command in [
             &["sync", "--reset", &one][..],
             &["branch", "switch", "main", &one, "--reset"],
+            &["--force", "sync", &one],
+            &["--force", "branch", "switch", "main", &one],
         ] {
             let refusal = tree.workspace.refused(command);
             // With nothing serving the mount no sync is made at all.
-            let reason = if mounted {
-                "requires a .loreignore allowlist"
-            } else {
+            let reason = if !mounted {
                 "not currently mounted"
+            } else if command[0] == "--force" {
+                "--force and store overrides are not supported through a mounted workspace"
+            } else {
+                "requires a .loreignore allowlist"
             };
             assert!(
                 refusal.contains(reason),
@@ -1564,6 +1767,8 @@ fn a_workspace_mounted_in_place_is_a_partial_tree_while_nothing_serves_it() {
     for command in [
         &["sync", &one][..],
         &["sync", "--reset", &one],
+        &["--force", "sync", &one],
+        &["--force", "sync", "--reset", &one],
         &["branch", "switch", "main", &one],
     ] {
         let refusal = workspace.refused(command);
