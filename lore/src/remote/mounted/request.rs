@@ -17,15 +17,16 @@ use serde::Deserialize;
 
 use crate::branch::LoreBranchCreateArgs;
 use crate::branch::LoreBranchListArgs;
-use crate::branch::LoreBranchMetadataGetArgs;
-use crate::branch::LoreBranchMetadataSetArgs;
 use crate::branch::LoreBranchMergeAbortArgs;
 use crate::branch::LoreBranchMergeResolveArgs;
 use crate::branch::LoreBranchMergeResolveMineArgs;
 use crate::branch::LoreBranchMergeResolveTheirsArgs;
 use crate::branch::LoreBranchMergeStartArgs;
 use crate::branch::LoreBranchMergeUnresolveArgs;
+use crate::branch::LoreBranchMetadataGetArgs;
+use crate::branch::LoreBranchMetadataSetArgs;
 use crate::branch::LoreBranchPushArgs;
+use crate::branch::LoreBranchResetArgs;
 use crate::branch::LoreBranchSwitchArgs;
 use crate::file::LoreFileStageArgs;
 use crate::remote::command::LoreCommand;
@@ -58,6 +59,7 @@ pub(super) fn routable<T: 'static>() -> bool {
         || id == TypeId::of::<LoreBranchMergeResolveMineArgs>()
         || id == TypeId::of::<LoreBranchMergeResolveTheirsArgs>()
         || id == TypeId::of::<LoreBranchMergeUnresolveArgs>()
+        || id == TypeId::of::<LoreBranchResetArgs>()
 }
 
 /// The same serde representation as [`MessageToServer`], restricted to the admitted
@@ -90,6 +92,7 @@ enum Command {
     BranchMergeResolveMine(LoreBranchMergeResolveMineArgs),
     BranchMergeResolveTheirs(LoreBranchMergeResolveTheirsArgs),
     BranchMergeUnresolve(LoreBranchMergeUnresolveArgs),
+    BranchReset(LoreBranchResetArgs),
 }
 
 /// How a command has to be ordered with the changes made through the mount: `None` when it
@@ -111,8 +114,10 @@ pub(super) fn fence(command: &LoreCommand) -> Option<Fence> {
         // without moving the anchors: the mount projects the staged tree of the merge
         // until it is committed or aborted, and a path in conflict changes again when it
         // is resolved to one side.
+        // A reset of the branch the workspace is on is a sync to the revision it names.
         LoreCommand::BranchCreate(_)
         | LoreCommand::BranchSwitch(_)
+        | LoreCommand::BranchReset(_)
         | LoreCommand::RevisionSync(_)
         | LoreCommand::BranchMergeStart(_)
         | LoreCommand::BranchMergeAbort(_)
@@ -130,14 +135,21 @@ pub(super) fn fence(command: &LoreCommand) -> Option<Fence> {
 /// one call is not something the owner can take on, and is refused.
 pub(super) fn check(globals: &LoreGlobalArgs, command: &LoreCommand) -> io::Result<()> {
     if !globals.identity.is_empty()
-        || globals.force != 0
         || globals.in_memory != 0
         || globals.store_keep_alive != 0
         || globals.store_keep_alive_seconds != 0
     {
         return Err(io::Error::other(
-            "identity overrides, --force and store overrides are not supported through a \
-             mounted workspace",
+            "identity overrides and store overrides are not supported through a mounted \
+             workspace",
+        ));
+    }
+    // `--force` gives the incoming revision precedence over local changes in a sync, which
+    // the owner makes by the rules of any move. Elsewhere it overrides a check the owner
+    // would have to make for the caller, and is refused.
+    if globals.force != 0 && !matches!(command, LoreCommand::RevisionSync(_)) {
+        return Err(io::Error::other(
+            "--force is not supported through a mounted workspace, except for sync",
         ));
     }
     // `--remote` asks the server instead of the local stores; only the branch listing has
@@ -192,6 +204,7 @@ pub(super) fn check(globals: &LoreGlobalArgs, command: &LoreCommand) -> io::Resu
         | LoreCommand::RevisionHistory(_)
         | LoreCommand::BranchMetadataGet(_)
         | LoreCommand::BranchCreate(_)
+        | LoreCommand::BranchReset(_)
         | LoreCommand::BranchMergeResolve(_)
         | LoreCommand::BranchMergeResolveMine(_)
         | LoreCommand::BranchMergeResolveTheirs(_)
@@ -219,6 +232,7 @@ pub(super) fn permit(command: &LoreCommand, read_only: bool, transitions: bool) 
         LoreCommand::BranchCreate(_) => ("branch create", false),
         LoreCommand::BranchMetadataSet(_) => ("branch metadata set", false),
         LoreCommand::BranchSwitch(_) => ("branch switch", true),
+        LoreCommand::BranchReset(_) => ("branch reset", true),
         LoreCommand::RevisionSync(_) => ("sync", true),
         LoreCommand::BranchMergeStart(_) => ("branch merge", true),
         LoreCommand::BranchMergeAbort(_) => ("branch merge abort", true),
@@ -422,10 +436,9 @@ impl Request {
             Command::BranchMergeAbort(args) => LoreCommand::BranchMergeAbort(args),
             Command::BranchMergeResolve(args) => LoreCommand::BranchMergeResolve(args),
             Command::BranchMergeResolveMine(args) => LoreCommand::BranchMergeResolveMine(args),
-            Command::BranchMergeResolveTheirs(args) => {
-                LoreCommand::BranchMergeResolveTheirs(args)
-            }
+            Command::BranchMergeResolveTheirs(args) => LoreCommand::BranchMergeResolveTheirs(args),
             Command::BranchMergeUnresolve(args) => LoreCommand::BranchMergeUnresolve(args),
+            Command::BranchReset(args) => LoreCommand::BranchReset(args),
         };
         check(&globals, &command)?;
         let cwd = normalized(Path::new(globals.working_directory().unwrap_or("")))?;
@@ -640,10 +653,7 @@ mod tests {
 
         assert_eq!(
             bound(request(&fixture, &sub, stage(&["new.bin", "../edit.bin"]))),
-            [
-                fixture.owned("sub/new.bin"),
-                fixture.owned("edit.bin")
-            ]
+            [fixture.owned("sub/new.bin"), fixture.owned("edit.bin")]
         );
         let absolute = fixture.mountpoint.join("edit.bin");
         assert_eq!(
@@ -684,10 +694,7 @@ mod tests {
                 &fixture.elsewhere,
                 stage(&["edit.bin", "sub/gone.bin"])
             )),
-            [
-                fixture.owned("edit.bin"),
-                fixture.owned("sub/gone.bin")
-            ]
+            [fixture.owned("edit.bin"), fixture.owned("sub/gone.bin")]
         );
         // Status has no such convenience: its path must lie in the workspace.
         assert!(
@@ -730,7 +737,15 @@ mod tests {
 
     #[test]
     fn a_mount_that_cannot_replace_what_it_serves_refuses_to_move() {
-        for (command, name) in [(switch(0), "branch switch"), (sync(&[]), "sync")] {
+        let reset = LoreCommand::BranchReset(LoreBranchResetArgs {
+            revision: LoreString::from("latest"),
+            branch: LoreString::default(),
+        });
+        for (command, name) in [
+            (switch(0), "branch switch"),
+            (sync(&[]), "sync"),
+            (reset, "branch reset"),
+        ] {
             assert_eq!(fence(&command), Some(Fence::Moved));
             assert!(permit(&command, false, true).is_ok());
             let refusal = permit(&command, false, false)
@@ -794,7 +809,11 @@ mod tests {
         let sub = fixture.mountpoint.join("sub");
         std::fs::create_dir_all(&sub).expect("create directory");
         for theirs in [true, false] {
-            let bound = request(&fixture, &sub, resolve_to(theirs, &["new.bin", "../edit.bin"]));
+            let bound = request(
+                &fixture,
+                &sub,
+                resolve_to(theirs, &["new.bin", "../edit.bin"]),
+            );
             let bound = match bound.expect("request accepted") {
                 LoreCommand::BranchMergeResolveTheirs(args) => args.paths,
                 LoreCommand::BranchMergeResolveMine(args) => args.paths,
@@ -829,8 +848,7 @@ mod tests {
         let outside = fixture.elsewhere.join("secret");
         std::fs::write(&outside, b"secret").expect("write");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&fixture.elsewhere, fixture.owned("link"))
-            .expect("symlink");
+        std::os::unix::fs::symlink(&fixture.elsewhere, fixture.owned("link")).expect("symlink");
 
         for (cwd, path) in [
             (&fixture.metadata, outside.to_str().expect("utf-8")),
@@ -901,6 +919,32 @@ mod tests {
         assert!(refusal(request(&fixture, cwd, switch(1))).contains("--bare"));
         assert!(request(&fixture, cwd, sync(&[])).is_ok());
         assert!(refusal(request(&fixture, cwd, sync(&["a.uasset"]))).contains("selective"));
+
+        // A reset of the branch moves the workspace as a sync does, and is admitted like
+        // one. `--force` is taken with a sync and with nothing else: there it is the
+        // precedence of the incoming revision, which the owner applies by its own rules.
+        let reset = || {
+            LoreCommand::BranchReset(LoreBranchResetArgs {
+                revision: LoreString::from("latest"),
+                branch: LoreString::default(),
+            })
+        };
+        assert!(request(&fixture, cwd, reset()).is_ok());
+        assert!(
+            permit(&reset(), true, true)
+                .expect_err("read-only")
+                .to_string()
+                .contains("branch reset")
+        );
+        let forced = LoreGlobalArgs {
+            force: 1,
+            ..Default::default()
+        };
+        assert!(check(&forced, &sync(&[])).is_ok());
+        for command in [reset(), switch(0), commit(""), status(&[])] {
+            let refusal = check(&forced, &command).expect_err("--force").to_string();
+            assert!(refusal.contains("--force is not supported"), "{refusal}");
+        }
 
         // Verifying reads the owner's stores; healing would write, and is not admitted.
         let verify = |heal| {
