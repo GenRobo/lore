@@ -370,7 +370,11 @@ fn fails(mounted: &Mounted, name: &str) -> Duration {
         .map(|content| content.len())
         .expect_err("a file was read without a good login");
     let took = started.elapsed();
-    assert_eq!(error.raw_os_error(), Some(EIO), "{name} failed with {error}");
+    assert_eq!(
+        error.raw_os_error(),
+        Some(EIO),
+        "{name} failed with {error}"
+    );
     assert!(took <= REFUSED_WITHIN, "{name} took {took:?} to fail");
     took
 }
@@ -461,7 +465,9 @@ fn a_mount_names_an_expired_login_and_reads_again_once_another_process_logs_in()
     log_in_again_in_another_process(&origin.broker.url, identity);
     for name in ["file-1.bin", "file-2.bin", "file-3.bin"] {
         let took = reads(&mounted, &seeded, name);
-        eprintln!("logged in again from another process: {name} read through the same mount in {took:?}");
+        eprintln!(
+            "logged in again from another process: {name} read through the same mount in {took:?}"
+        );
     }
 }
 

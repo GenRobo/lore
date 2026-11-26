@@ -48,9 +48,9 @@ use super::QuicOpCode;
 use super::TIME_THRESHOLD;
 use super::command_header::CommandHeader;
 use super::response_reader::ResponseReader;
-use crate::connection::reconnect_max_attempts;
 use crate::connection::RECONNECT_MAX_DELAY;
 use crate::connection::RECONNECT_START_DELAY;
+use crate::connection::reconnect_max_attempts;
 use crate::error::ProtocolError;
 use crate::tls::load_certs;
 use crate::tls::load_private_key;
@@ -467,7 +467,13 @@ impl QuicConnection {
     /// How many datagrams the peer has been heard to send: with keep-alives every
     /// [`KEEP_ALIVE_MS`], it grows for as long as the peer is there.
     async fn datagrams_received(&self) -> u64 {
-        self.connection.read().await.connection.stats().udp_rx.datagrams
+        self.connection
+            .read()
+            .await
+            .connection
+            .stats()
+            .udp_rx
+            .datagrams
     }
 
     /// Close the connection as lost, without waiting for the idle timeout to find it so.
@@ -887,24 +893,21 @@ pub async fn connect(
                 endpoint.set_default_client_config(client_config.clone());
                 match endpoint.connect(remote_addr, server_name) {
                     // A caller with a deadline has no more than what is left of it.
-                    Ok(connecting) => match tokio::time::timeout(
-                        handshake_timeout(),
-                        connecting,
-                    )
-                    .await
-                    {
-                        Ok(Ok(connection)) => {
-                            lore_debug!("Success QUIC connecting to {remote_addr}");
-                            set_away(remote_url, false);
-                            return Ok(connection);
+                    Ok(connecting) => {
+                        match tokio::time::timeout(handshake_timeout(), connecting).await {
+                            Ok(Ok(connection)) => {
+                                lore_debug!("Success QUIC connecting to {remote_addr}");
+                                set_away(remote_url, false);
+                                return Ok(connection);
+                            }
+                            Ok(Err(err)) => {
+                                lore_debug!("Failed QUIC connecting to {remote_addr}: {err}");
+                            }
+                            Err(_) => {
+                                lore_debug!("QUIC handshake timeout to {remote_addr}");
+                            }
                         }
-                        Ok(Err(err)) => {
-                            lore_debug!("Failed QUIC connecting to {remote_addr}: {err}");
-                        }
-                        Err(_) => {
-                            lore_debug!("QUIC handshake timeout to {remote_addr}");
-                        }
-                    },
+                    }
                     Err(err) => {
                         lore_debug!("Failed QUIC connect to {remote_addr}: {err}");
                     }
@@ -1127,11 +1130,7 @@ async fn next_attempt(
     }
 }
 
-async fn give_up(
-    connection: &QuicConnection,
-    remote_url: &str,
-    gave_up: GaveUp,
-) -> ReconnectError {
+async fn give_up(connection: &QuicConnection, remote_url: &str, gave_up: GaveUp) -> ReconnectError {
     match gave_up {
         GaveUp::Exhausted => {
             lore_debug!("Reconnect attempts exhausted, giving up");

@@ -97,7 +97,11 @@ impl LoginProblem {
 /// looked for in the store again first: `lore auth login` in another process may have
 /// replaced it since this process read the store. A process that outlives its login (one
 /// serving a mount) picks the new login up this way, for the same identity and domain.
-async fn stored_login(auth_url: &str, identity: &str, domain: &str) -> Result<String, LoginProblem> {
+async fn stored_login(
+    auth_url: &str,
+    identity: &str,
+    domain: &str,
+) -> Result<String, LoginProblem> {
     let mut reloaded = false;
     loop {
         let problem = match token_store::load_user_token(
