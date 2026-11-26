@@ -1125,6 +1125,10 @@ impl ImmutableStore for CompositeStore {
         self.local.store().compact_stop().await;
     }
 
+    async fn compact_restart(self: Arc<Self>) {
+        self.local.store().compact_restart().await;
+    }
+
     fn max_query_batch(&self) -> Option<usize> {
         let mut max_query_batch = self.local.store().max_query_batch();
         if let Some(durable_max) = self.durable.store().max_query_batch()

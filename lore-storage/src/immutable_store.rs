@@ -378,6 +378,10 @@ pub trait ImmutableStore: Any + Send + Sync {
     /// Stop any ongoing compaction gracefully
     async fn compact_stop(self: Arc<Self>);
 
+    /// Allow compaction and eviction again after [`ImmutableStore::compact_stop`]. A process
+    /// that stops them for one operation and lives on calls this when the operation is over.
+    async fn compact_restart(self: Arc<Self>) {}
+
     /// Get maximum supported query batch size, if any
     fn max_query_batch(&self) -> Option<usize>;
 

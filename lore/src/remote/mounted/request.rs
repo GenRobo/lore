@@ -25,6 +25,7 @@ use crate::file::LoreFileStageArgs;
 use crate::remote::command::LoreCommand;
 use crate::remote::message::MessageToServer;
 use crate::repository::LoreRepositoryStatusArgs;
+use crate::repository::LoreRepositoryVerifyStateArgs;
 use crate::revision::LoreRevisionCommitArgs;
 use crate::revision::LoreRevisionHistoryArgs;
 use crate::revision::LoreRevisionSyncArgs;
@@ -39,6 +40,7 @@ pub(super) fn routable<T: 'static>() -> bool {
         || id == TypeId::of::<LoreBranchListArgs>()
         || id == TypeId::of::<LoreRevisionHistoryArgs>()
         || id == TypeId::of::<LoreBranchPushArgs>()
+        || id == TypeId::of::<LoreRepositoryVerifyStateArgs>()
         || id == TypeId::of::<LoreBranchMetadataGetArgs>()
         || id == TypeId::of::<LoreBranchMetadataSetArgs>()
         || id == TypeId::of::<LoreBranchCreateArgs>()
@@ -64,6 +66,7 @@ enum Command {
     BranchList(LoreBranchListArgs),
     RevisionHistory(LoreRevisionHistoryArgs),
     BranchPush(LoreBranchPushArgs),
+    RepositoryVerifyState(LoreRepositoryVerifyStateArgs),
     BranchMetadataGet(LoreBranchMetadataGetArgs),
     BranchMetadataSet(LoreBranchMetadataSetArgs),
     BranchCreate(LoreBranchCreateArgs),
@@ -80,6 +83,8 @@ pub(super) fn fence(command: &LoreCommand) -> Option<Fence> {
         LoreCommand::BranchList(_)
         | LoreCommand::RevisionHistory(_)
         | LoreCommand::BranchPush(_)
+        // Verification reads the owner's stores and the recorded states, no working file.
+        | LoreCommand::RepositoryVerifyState(_)
         | LoreCommand::BranchMetadataGet(_)
         | LoreCommand::BranchMetadataSet(_) => None,
         // These move the workspace's anchors and hash no file a writer could still change;
@@ -146,6 +151,10 @@ pub(super) fn check(globals: &LoreGlobalArgs, command: &LoreCommand) -> io::Resu
             .as_slice()
             .contains(&LoreMetadataType::Binary)
             .then_some("branch metadata set --binary"),
+        // Healing writes a staged state over the one the mount tracks its changes in, and a
+        // path is one in the owner's working tree.
+        LoreCommand::RepositoryVerifyState(args) => (args.heal != 0 || !args.path.is_empty())
+            .then_some("repository verify --heal or --path"),
         LoreCommand::BranchList(_)
         | LoreCommand::RevisionHistory(_)
         | LoreCommand::BranchMetadataGet(_)
@@ -359,6 +368,7 @@ impl Request {
             Command::BranchList(args) => LoreCommand::BranchList(args),
             Command::RevisionHistory(args) => LoreCommand::RevisionHistory(args),
             Command::BranchPush(args) => LoreCommand::BranchPush(args),
+            Command::RepositoryVerifyState(args) => LoreCommand::RepositoryVerifyState(args),
             Command::BranchMetadataGet(args) => LoreCommand::BranchMetadataGet(args),
             Command::BranchMetadataSet(args) => LoreCommand::BranchMetadataSet(args),
             Command::BranchCreate(args) => LoreCommand::BranchCreate(args),
@@ -700,6 +710,18 @@ mod tests {
         assert!(refusal(request(&fixture, cwd, switch(1))).contains("--bare"));
         assert!(request(&fixture, cwd, sync(&[])).is_ok());
         assert!(refusal(request(&fixture, cwd, sync(&["a.uasset"]))).contains("selective"));
+
+        // Verifying reads the owner's stores; healing would write, and is not admitted.
+        let verify = |heal| {
+            LoreCommand::RepositoryVerifyState(LoreRepositoryVerifyStateArgs {
+                path: LoreString::default(),
+                heal,
+            })
+        };
+        assert_eq!(fence(&verify(0)), None);
+        assert!(request(&fixture, cwd, verify(0)).is_ok());
+        assert!(permit(&verify(0), true, false).is_ok());
+        assert!(refusal(request(&fixture, cwd, verify(1))).contains("--heal"));
 
         // A branch's metadata is not in the working tree. A value is taken as given, not
         // read from a file the caller names.

@@ -3609,6 +3609,10 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         }
     }
 
+    async fn compact_restart(self: Arc<Self>) {
+        self.stop_gc.store(false, atomic::Ordering::Relaxed);
+    }
+
     async fn verify(self: Arc<Self>, heal: bool) -> Result<(), StoreError> {
         let _ = self.deserialize_all_buckets().await;
 

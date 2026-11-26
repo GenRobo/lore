@@ -1415,6 +1415,10 @@ mod tests {
             self.inner.clone().compact_stop().await;
         }
 
+        async fn compact_restart(self: Arc<Self>) {
+            self.inner.clone().compact_restart().await;
+        }
+
         fn max_query_batch(&self) -> Option<usize> {
             None
         }
@@ -1713,6 +1717,10 @@ mod tests {
             self.inner.clone().compact_stop().await;
         }
 
+        async fn compact_restart(self: Arc<Self>) {
+            self.inner.clone().compact_restart().await;
+        }
+
         fn max_query_batch(&self) -> Option<usize> {
             None
         }
@@ -1964,6 +1972,10 @@ mod tests {
 
         async fn compact_stop(self: Arc<Self>) {
             self.inner.clone().compact_stop().await;
+        }
+
+        async fn compact_restart(self: Arc<Self>) {
+            self.inner.clone().compact_restart().await;
         }
 
         fn max_query_batch(&self) -> Option<usize> {

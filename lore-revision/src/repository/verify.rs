@@ -144,8 +144,19 @@ pub async fn verify(
 
     lore_debug!("Verifying local immutable store");
 
+    // The store is not compacted while it is verified. The process may outlive the
+    // verification (it does when it serves a mount), so compaction is allowed again after.
     repository.immutable_store().compact_stop().await;
+    let result = verify_stopped(repository.clone(), path, heal).await;
+    repository.immutable_store().compact_restart().await;
+    result
+}
 
+async fn verify_stopped(
+    repository: Arc<RepositoryContext>,
+    path: Option<RelativePath>,
+    heal: bool,
+) -> Result<(), RepositoryError> {
     repository
         .immutable_store()
         .verify(heal)
