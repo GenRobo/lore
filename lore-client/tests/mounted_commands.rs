@@ -68,18 +68,21 @@ fn text(output: &Output) -> String {
     )
 }
 
-/// The endpoint of the repository at `repository`, derived here independently of the CLI:
-/// a socket named after the canonical repository directory, in a per-user directory.
+/// The endpoint of the repository at `repository` when the session has no runtime
+/// directory, derived here independently of the CLI: a socket in a directory of the
+/// repository's own metadata.
 fn endpoint(repository: &Path) -> (PathBuf, PathBuf) {
-    // SAFETY: geteuid takes no pointers and cannot fail.
-    let uid = unsafe { libc::geteuid() };
-    let directory = fs::canonicalize("/tmp")
-        .expect("/tmp")
-        .join(format!("lore-mount-{uid}"));
+    let directory = repository.join(".lore/mount-ipc");
+    let socket = directory.join("s");
+    (directory, socket)
+}
+
+/// The same endpoint when the session has a runtime directory: a socket there, named
+/// after the canonical repository directory.
+fn runtime_endpoint(runtime: &Path, repository: &Path) -> PathBuf {
     let canonical = fs::canonicalize(repository).expect("canonical repository");
     let name = blake3::hash(canonical.as_os_str().as_encoded_bytes()).to_hex()[..32].to_owned();
-    let socket = directory.join(name);
-    (directory, socket)
+    runtime.join("lore-mount").join(name)
 }
 
 /// A repository with one seed revision, a mountpoint, and the process serving it.
@@ -89,6 +92,8 @@ struct Workspace {
     view: PathBuf,
     elsewhere: PathBuf,
     provider: Option<Child>,
+    /// The `XDG_RUNTIME_DIR` the CLI runs with; none unless a test sets one.
+    runtime: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -104,6 +109,7 @@ impl Workspace {
             view: base.join("view"),
             elsewhere: base.join("elsewhere"),
             provider: None,
+            runtime: None,
             dir,
         };
         for directory in [
@@ -147,9 +153,13 @@ impl Workspace {
             .env("NO_COLOR", "1")
             .env_remove("LORE_USE_SERVICE")
             .env_remove("LORE_VFS_BACKING")
+            .env_remove("XDG_RUNTIME_DIR")
             .arg("--offline")
             .arg("--repository")
             .arg(&self.repository);
+        if let Some(runtime) = &self.runtime {
+            command.env("XDG_RUNTIME_DIR", runtime);
+        }
         command
     }
 
@@ -650,7 +660,7 @@ fn a_commit_acknowledged_through_the_mount_survives_the_owner() {
 }
 
 #[test]
-fn a_read_only_mount_accepts_no_commands() {
+fn a_read_only_mount_reports_and_records_nothing() {
     let Some(mut workspace) = Workspace::seeded(&[("edit.bin", "original\n")]) else {
         return;
     };
@@ -663,24 +673,97 @@ fn a_read_only_mount_accepts_no_commands() {
     workspace.mount("overlay", &["--read-only"]);
     assert_eq!(workspace.read("edit.bin"), "edited\n");
     assert!(fs::write(workspace.view.join("edit.bin"), "again\n").is_err());
-    let (_, socket) = endpoint(&workspace.repository);
-    assert!(
-        !socket.exists(),
-        "a read-only mount must not listen for commands"
-    );
+
+    // What a pin check and a dirty check need is answered...
+    assert_eq!(workspace.revision(), seed);
+    assert!(workspace.scan().contains("M edit.bin"));
+    let branches = workspace.ok(&workspace.repository, &["--json", "branch", "list"]);
+    assert!(branches.contains("branchListEntry"), "{branches}");
+    let history = workspace.ok(&workspace.repository, &["--json", "history", "10"]);
+    assert!(history.contains(&seed), "{history}");
+    // ...and nothing is recorded through it.
     for command in [
-        &["status", "--scan"][..],
-        &["--json", "status", "--revision-only"],
-        &["file", "stage", "edit.bin"],
+        &["file", "stage", "edit.bin"][..],
         &["stage", "."],
         &["commit", "from a read-only mount"],
+        &["push"],
     ] {
         let refusal = workspace.refused(&workspace.repository, command);
-        assert!(refusal.contains(LOCKED), "{command:?}: {refusal}");
+        assert!(
+            refusal.contains("mounted read-only"),
+            "{command:?}: {refusal}"
+        );
     }
+    let sync = workspace.refused(&workspace.repository, &["sync"]);
+    assert!(sync.contains(LOCKED), "{sync}");
     workspace.unmount();
     assert_eq!(workspace.revision(), seed, "nothing was recorded");
     assert!(workspace.scan().contains("M edit.bin"));
+}
+
+// A file deleted through the mount is staged by the name it had, from wherever the caller
+// stands: nothing is left at that path to find.
+#[test]
+fn a_deleted_file_is_staged_by_name() {
+    let Some(mut workspace) = Workspace::seeded(&[
+        ("keep.bin", "keep\n"),
+        ("gone.bin", "gone\n"),
+        ("sub/cold-gone.bin", "never read\n"),
+    ]) else {
+        return;
+    };
+    workspace.mount("overlay", &[]);
+    fs::remove_file(workspace.view.join("gone.bin")).expect("delete through the mount");
+    fs::remove_file(workspace.view.join("sub/cold-gone.bin")).expect("delete a cold file");
+
+    workspace.ok(&workspace.elsewhere, &["file", "stage", "gone.bin"]);
+    workspace.ok(
+        &workspace.view.join("sub"),
+        &["file", "stage", "cold-gone.bin"],
+    );
+    let staged = workspace.ok(&workspace.repository, &["status"]);
+    assert!(staged.contains("Changes staged for commit:"), "{staged}");
+    assert!(staged.contains("D gone.bin"), "{staged}");
+    assert!(staged.contains("D sub/cold-gone.bin"), "{staged}");
+    // A name that was never a file here is not a deletion.
+    let unknown = workspace.run(&workspace.elsewhere, &["file", "stage", "never.bin"]);
+    assert!(!text(&unknown).contains("1 deleted"), "{}", text(&unknown));
+
+    workspace.ok(&workspace.repository, &["commit", "delete by name"]);
+    assert_eq!(workspace.tree(), pairs(&[("keep.bin", "keep\n")]));
+    workspace.unmount();
+}
+
+// The session's runtime directory is the first place an endpoint goes.
+#[test]
+fn the_endpoint_prefers_the_session_runtime_directory() {
+    let Some(mut workspace) = Workspace::seeded(&[("edit.bin", "original\n")]) else {
+        return;
+    };
+    let runtime = workspace.base().join("run");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&runtime)
+        .expect("runtime directory");
+    workspace.runtime = Some(runtime.clone());
+    workspace.mount("overlay", &[]);
+
+    let socket = runtime_endpoint(&runtime, &workspace.repository);
+    let info = fs::symlink_metadata(&socket).expect("endpoint in the runtime directory");
+    assert!(info.file_type().is_socket());
+    let directory = fs::symlink_metadata(socket.parent().expect("parent")).expect("directory");
+    assert_eq!(directory.mode() & 0o777, 0o700);
+    assert!(!endpoint(&workspace.repository).1.exists());
+    assert!(workspace.scan().contains(CLEAN));
+
+    // A caller whose session has no runtime directory cannot find that endpoint, and is
+    // refused by the lock like any other second process.
+    workspace.runtime = None;
+    let refusal = workspace.refused(&workspace.repository, &["status", "--scan"]);
+    assert!(refusal.contains(LOCKED), "{refusal}");
+    workspace.runtime = Some(runtime);
+    workspace.unmount();
+    assert!(!socket.exists());
 }
 
 // An open write handle can change a file after a command hashed it. The owner refuses

@@ -1513,9 +1513,9 @@ pub fn serve(
             "FUSE must not cover its repository metadata or overlap its backing directory".into(),
         );
     }
-    let commands = !mount_options.read_only
-        && !mount_options.allow_other
-        && layer.is_none()
+    // A read-only or shared mount answers too: the transport admits only the same OS user
+    // whoever may read the mount, and a read-only mount only commands that change nothing.
+    let commands = layer.is_none()
         && backing_dir.as_ref().is_some_and(|upper| {
             !metadata.starts_with(upper)
                 && !upper.starts_with(metadata.join(repository.format.dot_dir()))
@@ -1536,6 +1536,7 @@ pub fn serve(
         fuse.command_service = Some(served::open(served::Owner {
             repository: fuse.base_module(),
             mountpoint: mount.clone(),
+            read_only: fuse.mount_options.read_only,
             gate: fuse.workspace.gate.clone(),
             provider: fuse.workspace.clone(),
         })?);

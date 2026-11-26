@@ -432,6 +432,7 @@ pub fn serve(
     let owner = match served::open(served::Owner {
         repository: repository.clone(),
         mountpoint: mountpoint.clone(),
+        read_only: false,
         gate: gate.clone(),
         provider: provider.clone(),
     }) {

@@ -40,6 +40,9 @@ pub struct Owner {
     /// Where the workspace is served. Differs from the repository's working tree when the
     /// provider keeps written files elsewhere (the FUSE backing overlay).
     pub mountpoint: PathBuf,
+    /// Whether the mount rejects writes. Such a mount answers only the commands that change
+    /// nothing: it reports, it does not stage, commit or push.
+    pub read_only: bool,
     /// Held by a command for its whole run, and by the provider for each change it makes to
     /// the filesystem or the staged state.
     pub gate: Arc<Mutex<()>>,

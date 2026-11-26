@@ -93,7 +93,7 @@ fn name(key: &str, sid: &str) -> String {
     format!(r"\\.\pipe\lore-mounted-{sid}-{key}")
 }
 
-pub(super) async fn connect(key: &str) -> io::Result<Client> {
+pub(super) async fn connect(key: &str, _repository: &std::path::Path) -> io::Result<Client> {
     let sid = user_sid()?;
     let name = name(key, &sid);
     let pipe = loop {
@@ -144,7 +144,7 @@ pub(super) struct Listener {
 }
 
 impl Listener {
-    pub(super) fn bind(key: &str) -> io::Result<Self> {
+    pub(super) fn bind(key: &str, _repository: &std::path::Path) -> io::Result<Self> {
         let sid = user_sid()?;
         let name = name(key, &sid);
         // Explicit owner even for elevated tokens whose default owner may be

@@ -157,7 +157,8 @@ pub(crate) async fn connect<T: 'static>(globals: &LoreGlobalArgs) -> Option<Clie
     let path = lore_revision::util::path::make_absolute_from(globals.repository_path(), Some(&cwd))
         .ok()?;
     let metadata = std::fs::canonicalize(path).ok()?;
-    let stream = timeout(FSLock::acquire_timeout(), ipc::connect(&key(&metadata)))
+    let name = key(&metadata);
+    let stream = timeout(FSLock::acquire_timeout(), ipc::connect(&name, &metadata))
         .await
         .ok()?
         .ok()?;
@@ -295,7 +296,12 @@ async fn execute(
     // A caller that stops reading only ends the forwarding. The admitted command runs to
     // the end, through the provider's reconciliation and the store flush. Its future is
     // large; keep it off this thread's stack.
-    let command = Box::pin(crate::call::mounted_scope(owner, message.invoke(callback)));
+    let working_tree = request::uses_working_tree(&message.command);
+    let command = Box::pin(crate::call::mounted_scope(
+        owner,
+        working_tree,
+        message.invoke(callback),
+    ));
     let (status, stream) = tokio::join!(command, forward);
     let result = encode(&MessageToClient::ApiResult(status), CONTROL_LIMIT)?;
     send(stream?, &result).await
@@ -342,7 +348,11 @@ async fn serve(
         let admitted = tokio::select! {
             biased;
             _ = &mut stop => break,
-            result = admit(&mut stream, &metadata, &root, &owner.mountpoint) => result,
+            result = admit(&mut stream, &metadata, &root, &owner.mountpoint) => result.map(|admitted| {
+                admitted.and_then(|message| {
+                    request::permit(&message.command, owner.read_only).map(|()| message)
+                })
+            }),
         };
         let Ok(admitted) = admitted else {
             continue;
@@ -412,7 +422,7 @@ pub(super) fn start(owner: Arc<Owner>) -> io::Result<Box<dyn Send + Sync>> {
     let root = std::path::absolute(root)?;
     let listener = {
         let _runtime = crate::runtime().enter();
-        ipc::Listener::bind(&key(&metadata))?
+        ipc::Listener::bind(&key(&metadata), &metadata)?
     };
     let (stop, stopped) = oneshot::channel();
     let worker = thread::Builder::new()
@@ -466,7 +476,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let repository = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
         crate::runtime().block_on(async {
-            let mut listener = ipc::Listener::bind(&key(&repository)).expect("bind");
+            let mut listener = ipc::Listener::bind(&key(&repository), &repository).expect("bind");
             let peer = lore_base::lore_spawn!(async move {
                 owner(listener.accept().await.expect("accept")).await;
             });
@@ -523,7 +533,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let repository = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
         crate::runtime().block_on(async {
-            let _listener = ipc::Listener::bind(&key(&repository)).expect("bind");
+            let _listener = ipc::Listener::bind(&key(&repository), &repository).expect("bind");
             assert!(
                 connect::<LoreRevisionSyncArgs>(&globals(&repository))
                     .await
@@ -616,11 +626,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let repository = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
         crate::runtime().block_on(async {
-            let mut listener = ipc::Listener::bind(&key(&repository)).expect("bind");
+            let mut listener = ipc::Listener::bind(&key(&repository), &repository).expect("bind");
+            let callers_view = repository.clone();
             let caller = lore_base::lore_spawn!({
                 let name = key(&repository);
                 async move {
-                    let mut stream = ipc::connect(&name).await.expect("connect");
+                    let mut stream = ipc::connect(&name, &callers_view).await.expect("connect");
                     let _: String = receive(&mut stream, CONTROL_LIMIT).await.expect("hello");
                     let other = encode(&"lore-mounted/0/older", CONTROL_LIMIT).expect("encode");
                     send(&mut stream, &other).await.expect("caller hello");

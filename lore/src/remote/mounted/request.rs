@@ -14,11 +14,13 @@ use lore_revision::interface::LoreString;
 use serde::Deserialize;
 
 use crate::branch::LoreBranchListArgs;
+use crate::branch::LoreBranchPushArgs;
 use crate::file::LoreFileStageArgs;
 use crate::remote::command::LoreCommand;
 use crate::remote::message::MessageToServer;
 use crate::repository::LoreRepositoryStatusArgs;
 use crate::revision::LoreRevisionCommitArgs;
+use crate::revision::LoreRevisionHistoryArgs;
 
 /// Whether a command of this argument type is ever sent to a mount owner. Everything else
 /// opens the repository itself, and so fails on the owner's lock while the mount lives.
@@ -28,6 +30,8 @@ pub(super) fn routable<T: 'static>() -> bool {
         || id == TypeId::of::<LoreFileStageArgs>()
         || id == TypeId::of::<LoreRevisionCommitArgs>()
         || id == TypeId::of::<LoreBranchListArgs>()
+        || id == TypeId::of::<LoreRevisionHistoryArgs>()
+        || id == TypeId::of::<LoreBranchPushArgs>()
 }
 
 /// The same serde representation as [`MessageToServer`], restricted to the admitted
@@ -46,21 +50,43 @@ enum Command {
     FileStage(LoreFileStageArgs),
     RevisionCommit(LoreRevisionCommitArgs),
     BranchList(LoreBranchListArgs),
+    RevisionHistory(LoreRevisionHistoryArgs),
+    BranchPush(LoreBranchPushArgs),
+}
+
+/// Whether a command reads or changes the working tree or the staged state, and so has to
+/// be ordered with the changes made through the mount. Listing branches, reading history
+/// and pushing committed revisions touch neither.
+pub(super) fn uses_working_tree(command: &LoreCommand) -> bool {
+    !matches!(
+        command,
+        LoreCommand::BranchList(_) | LoreCommand::RevisionHistory(_) | LoreCommand::BranchPush(_)
+    )
 }
 
 /// Refuse the options the owner cannot honour. Run by the client before it sends anything
 /// and again by the owner on what it received.
+///
+/// The owner acts with its own connection and the identity it logged in with. Both peers
+/// are the same OS user, so that is the caller's stored login too; an identity named for
+/// one call is not something the owner can take on, and is refused.
 pub(super) fn check(globals: &LoreGlobalArgs, command: &LoreCommand) -> io::Result<()> {
     if !globals.identity.is_empty()
         || globals.force != 0
         || globals.in_memory != 0
-        || globals.remote != 0
         || globals.store_keep_alive != 0
         || globals.store_keep_alive_seconds != 0
     {
         return Err(io::Error::other(
-            "identity overrides, --force, --remote and store overrides are not supported \
-             through a mounted workspace",
+            "identity overrides, --force and store overrides are not supported through a \
+             mounted workspace",
+        ));
+    }
+    // `--remote` asks the server instead of the local stores; only the branch listing has
+    // such a form here.
+    if globals.remote != 0 && !matches!(command, LoreCommand::BranchList(_)) {
+        return Err(io::Error::other(
+            "--remote is not supported for this command through a mounted workspace",
         ));
     }
     let unsupported = match command {
@@ -73,7 +99,11 @@ pub(super) fn check(globals: &LoreGlobalArgs, command: &LoreCommand) -> io::Resu
             && args.layer_paths.is_empty()
             && args.layer_messages.is_empty()))
         .then_some("committing links or layers"),
-        LoreCommand::BranchList(_) => None,
+        // A fast-forward merge moves the workspace to the server's revision: a sync.
+        LoreCommand::BranchPush(args) => {
+            (args.fast_forward_merge != 0).then_some("push with a fast-forward merge")
+        }
+        LoreCommand::BranchList(_) | LoreCommand::RevisionHistory(_) => None,
         _ => Some("this command"),
     };
     match unsupported {
@@ -82,6 +112,24 @@ pub(super) fn check(globals: &LoreGlobalArgs, command: &LoreCommand) -> io::Resu
             "{what} is not supported through a mounted workspace"
         ))),
     }
+}
+
+/// What a read-only mount refuses: every command that records something. It reports the
+/// revision, the workspace state, the branches and the history, and nothing else.
+pub(super) fn permit(command: &LoreCommand, read_only: bool) -> io::Result<()> {
+    let mutation = match command {
+        LoreCommand::FileStage(_) => "stage",
+        LoreCommand::RevisionCommit(_) => "commit",
+        LoreCommand::BranchPush(_) => "push",
+        _ => return Ok(()),
+    };
+    if read_only {
+        return Err(io::Error::other(format!(
+            "the workspace is mounted read-only: {mutation} is refused through it; remount \
+             without --read-only to record changes"
+        )));
+    }
+    Ok(())
 }
 
 /// The directories a request's paths are resolved against, all normalized.
@@ -185,8 +233,9 @@ fn check_under(root: &Path, relative: &Path) -> io::Result<()> {
 /// A path is taken as the caller's shell would take it — relative to the caller's working
 /// directory — and must then lie in the workspace as the caller sees it: under the
 /// mountpoint, or under the repository directory when the caller ran the command from
-/// there (its files are the mount's). As in an unmounted workspace, `stage` also accepts a
-/// workspace-relative path from any other directory when that names an existing file.
+/// there (its files are the mount's). `stage` also takes a relative path from any other
+/// directory as workspace-relative, whether or not a file is there: a file deleted or
+/// renamed away through the mount is staged by the name it had.
 fn bind_targets(
     paths: &mut LoreArray<LoreString>,
     roots: &Roots,
@@ -205,7 +254,6 @@ fn bind_targets(
         }
         let input = normalized(Path::new(text))?;
         let target = normalized(&cwd.join(&input))?;
-        let mut workspace_relative = false;
         let relative = if let Ok(relative) = target.strip_prefix(&roots.mountpoint) {
             relative
         } else if let Ok(relative) = target.strip_prefix(&roots.working) {
@@ -215,7 +263,6 @@ fn bind_targets(
         {
             relative
         } else if stage && !input.is_absolute() {
-            workspace_relative = true;
             input.as_path()
         } else {
             return Err(io::Error::other(format!(
@@ -223,13 +270,7 @@ fn bind_targets(
             )));
         };
         check_under(&roots.working, relative)?;
-        let target = roots.working.join(relative);
-        if workspace_relative && !target.exists() {
-            return Err(io::Error::other(format!(
-                "{text} is outside the mounted workspace"
-            )));
-        }
-        bound.push(LoreString::from_path(target));
+        bound.push(LoreString::from_path(roots.working.join(relative)));
     }
     *paths = LoreArray::from_vec(bound);
     Ok(())
@@ -256,6 +297,8 @@ impl Request {
             Command::FileStage(args) => LoreCommand::FileStage(args),
             Command::RevisionCommit(args) => LoreCommand::RevisionCommit(args),
             Command::BranchList(args) => LoreCommand::BranchList(args),
+            Command::RevisionHistory(args) => LoreCommand::RevisionHistory(args),
+            Command::BranchPush(args) => LoreCommand::BranchPush(args),
         };
         check(&globals, &command)?;
         let cwd = normalized(Path::new(globals.working_directory().unwrap_or("")))?;
@@ -425,25 +468,44 @@ mod tests {
     }
 
     #[test]
-    fn stage_from_elsewhere_takes_only_an_existing_workspace_relative_path() {
+    fn stage_from_elsewhere_takes_a_relative_path_as_workspace_relative() {
         let fixture = fixture();
+        // A file that is there, and one that is not: deleted through the mount, perhaps.
         assert_eq!(
-            bound(request(&fixture, &fixture.elsewhere, stage(&["edit.bin"]))),
-            [fixture.working.join("edit.bin")]
-        );
-        assert!(
-            refusal(request(
+            bound(request(
                 &fixture,
                 &fixture.elsewhere,
-                stage(&["absent.bin"])
-            ))
-            .contains("outside the mounted workspace")
+                stage(&["edit.bin", "sub/gone.bin"])
+            )),
+            [
+                fixture.working.join("edit.bin"),
+                fixture.working.join("sub/gone.bin")
+            ]
         );
         // Status has no such convenience: its path must lie in the workspace.
         assert!(
             refusal(request(&fixture, &fixture.elsewhere, status(&["edit.bin"])))
                 .contains("outside the mounted workspace")
         );
+    }
+
+    #[test]
+    fn a_read_only_mount_permits_reports_and_refuses_records() {
+        let history = LoreCommand::RevisionHistory(LoreRevisionHistoryArgs::default());
+        let list = LoreCommand::BranchList(LoreBranchListArgs { archived: 0 });
+        for command in [status(&[]), history, list] {
+            assert!(permit(&command, true).is_ok());
+        }
+        let push = LoreCommand::BranchPush(LoreBranchPushArgs {
+            branch: LoreString::from("main"),
+            fast_forward_merge: 0,
+        });
+        for (command, name) in [(stage(&["edit.bin"]), "stage"), (push, "push")] {
+            assert!(permit(&command, false).is_ok());
+            let refusal = permit(&command, true).expect_err("read-only").to_string();
+            assert!(refusal.contains("mounted read-only"), "{refusal}");
+            assert!(refusal.contains(name), "{refusal}");
+        }
     }
 
     #[test]
@@ -500,6 +562,23 @@ mod tests {
             .is_ok()
         );
         assert!(refusal(request(&fixture, cwd, commit("all"))).contains("not supported"));
+
+        // Reading history and pushing committed revisions touch no working tree. A push
+        // that may fast-forward the workspace to the server's revision is a sync.
+        let history = LoreCommand::RevisionHistory(LoreRevisionHistoryArgs::default());
+        assert!(!uses_working_tree(&history));
+        assert!(request(&fixture, cwd, history).is_ok());
+        let push = |fast_forward_merge| {
+            LoreCommand::BranchPush(LoreBranchPushArgs {
+                branch: LoreString::from("main"),
+                fast_forward_merge,
+            })
+        };
+        assert!(!uses_working_tree(&push(0)));
+        assert!(request(&fixture, cwd, push(0)).is_ok());
+        assert!(refusal(request(&fixture, cwd, push(1))).contains("fast-forward merge"));
+        assert!(uses_working_tree(&status(&[])));
+        assert!(uses_working_tree(&commit("")));
 
         let mut reset = status(&[]);
         if let LoreCommand::RepositoryStatus(args) = &mut reset {

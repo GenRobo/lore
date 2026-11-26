@@ -742,6 +742,20 @@ impl RepositoryContext {
         view
     }
 
+    /// The identity recorded in this repository's configuration: what a command runs as
+    /// when the caller names none. A command the mount owner runs for another process
+    /// starts from the caller's globals, which carry no identity unless one was passed.
+    pub fn configured_identity(&self) -> Option<String> {
+        let dot_path = self
+            .require_metadata_path()
+            .ok()?
+            .join(self.format.dot_dir());
+        load_config(dot_path.join(CONFIG))
+            .ok()?
+            .identity
+            .filter(|identity| !identity.is_empty())
+    }
+
     /// Display the working-tree path for logging and error messages. Renders
     /// `<unset>` for path-less contexts so log lines remain readable when the
     /// working tree is intentionally absent.

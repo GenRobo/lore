@@ -38,20 +38,39 @@ pub fn setup_execution(
     ))
 }
 
+/// A command this process, which serves a mounted workspace, runs for another process.
+#[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
+#[derive(Clone)]
+struct MountedCommand {
+    owner: Arc<repository::served::Owner>,
+    /// Whether the command reads or changes the working tree or the staged state. A
+    /// command that does not (it lists branches, reads history, pushes revisions) needs no
+    /// agreement with the provider about what the filesystem holds.
+    working_tree: bool,
+}
+
 #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
 tokio::task_local! {
-    /// Set while this process, which serves a mounted workspace, runs a command for
-    /// another process: the repository calls below then use the owner's stores instead of
-    /// opening the repository.
-    static MOUNT_OWNER: Arc<repository::served::Owner>;
+    /// Set while a [`MountedCommand`] runs: the repository calls below then use the owner's
+    /// stores instead of opening the repository.
+    static MOUNTED: MountedCommand;
 }
 
 #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
 pub(crate) async fn mounted_scope<F: Future>(
     owner: Arc<repository::served::Owner>,
+    working_tree: bool,
     command: F,
 ) -> F::Output {
-    MOUNT_OWNER.scope(owner, command).await
+    MOUNTED
+        .scope(
+            MountedCommand {
+                owner,
+                working_tree,
+            },
+            command,
+        )
+        .await
 }
 
 /// How long a command waits for files open for writing to be closed. A writer's `close`
@@ -60,12 +79,16 @@ pub(crate) async fn mounted_scope<F: Future>(
 #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
 const WRITERS_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Run `command` against the stores of the mount `owner` serves, holding the owner's
-/// command gate: no other command runs, and the provider changes neither the filesystem
-/// nor the staged state, until the result is flushed and the projection is up to date.
+/// Run `command` against the stores of the mount its owner serves.
+///
+/// A command on the working tree holds the owner's command gate: the provider changes
+/// neither the filesystem nor the staged state until the result is flushed and the
+/// projection is up to date. Any other command leaves the gate alone — a push can take
+/// minutes, and nothing it reads is something a write through the mount changes — and is
+/// still the only command running: the owner answers one caller at a time.
 #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
 async fn mounted_call<F, Fut>(
-    owner: Arc<repository::served::Owner>,
+    mounted: MountedCommand,
     execution: Arc<ExecutionContext>,
     command: F,
 ) -> i32
@@ -75,6 +98,10 @@ where
 {
     use repository::served::Refusal;
 
+    let MountedCommand {
+        owner,
+        working_tree,
+    } = mounted;
     LORE_CONTEXT
         .scope(execution, async move {
             let result = async {
@@ -82,9 +109,12 @@ where
                 // waiting for writers, they must stay free to finish.
                 let deadline = Instant::now() + WRITERS_SETTLE;
                 let _gate = loop {
+                    if !working_tree {
+                        break None;
+                    }
                     let gate = owner.gate.lock().await;
                     match owner.provider.before().await {
-                        Ok(()) => break gate,
+                        Ok(()) => break Some(gate),
                         Err(Refusal::Writers(_)) if Instant::now() < deadline => {
                             drop(gate);
                             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -96,6 +126,22 @@ where
                 };
                 let context = execution_context();
                 let globals = context.globals();
+                // The caller's default identity is the one this repository was cloned or
+                // logged in with: the owner's, since both are the same OS user.
+                if context.user_id().await.is_empty() {
+                    let identity = match owner.repository.configured_identity() {
+                        Some(identity) => identity,
+                        None => match owner.repository.remote_status().await {
+                            repository::RemoteStatus::Connected(remote) => {
+                                remote.identity().to_owned()
+                            }
+                            _ => String::new(),
+                        },
+                    };
+                    if !identity.is_empty() {
+                        context.set_user_id(&identity).await;
+                    }
+                }
                 let repository = Arc::new(
                     owner
                         .repository
@@ -105,7 +151,11 @@ where
                 // Report success only once the stores are flushed. Bring the projection up
                 // to date even when the command failed: it may have moved an anchor first.
                 let flush = repository.flush(globals.sync_data()).await;
-                let reconcile = owner.provider.after().await;
+                let reconcile = if working_tree {
+                    owner.provider.after().await
+                } else {
+                    Ok(())
+                };
                 flush?;
                 reconcile.map_err(RepositoryError::internal)?;
                 Ok::<_, RepositoryError>(detail)
@@ -154,8 +204,8 @@ where
         Err(status) => return status,
     };
     #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
-    if let Ok(owner) = MOUNT_OWNER.try_with(Arc::clone) {
-        return mounted_call(owner, execution, |repo| async move {
+    if let Ok(mounted) = MOUNTED.try_with(Clone::clone) {
+        return mounted_call(mounted, execution, |repo| async move {
             LoreErrorDetail::from_result(command(repo, args).await)
         })
         .await;
@@ -217,8 +267,8 @@ where
         Err(status) => return status,
     };
     #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
-    if let Ok(owner) = MOUNT_OWNER.try_with(Arc::clone) {
-        return mounted_call(owner, execution, |repo| async move {
+    if let Ok(mounted) = MOUNTED.try_with(Clone::clone) {
+        return mounted_call(mounted, execution, |repo| async move {
             let Some(token) = repo.try_write_token().map(RepositoryWriteToken::share) else {
                 return LoreErrorDetail::from_error(&RepositoryError::internal(
                     "mount owner has no write token",

@@ -26,7 +26,14 @@ mod session;
 pub(crate) use session::connect;
 pub(crate) use session::invoke;
 
+/// Start answering commands for `owner`'s repository. A mount never fails because its
+/// endpoint could not be placed: it then serves none, and says so once.
 pub(crate) fn start(owner: Arc<Owner>) -> Result<Box<dyn Send + Sync>, String> {
-    session::start(owner)
-        .map_err(|err| format!("starting mounted workspace command listener: {err}"))
+    Ok(session::start(owner).unwrap_or_else(|err| {
+        lore_revision::lore_warn!(
+            "This mount answers no repository commands: until it is unmounted, other \
+             processes are refused with \"in use by another process\" ({err})"
+        );
+        Box::new(())
+    }))
 }
