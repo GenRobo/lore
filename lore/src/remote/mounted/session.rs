@@ -453,6 +453,14 @@ mod tests {
         }
     }
 
+    /// The directory of a repository, as far as an endpoint is concerned: it has the dot
+    /// directory the owner records its endpoint in.
+    fn repository_in(dir: &tempfile::TempDir) -> PathBuf {
+        let repository = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        std::fs::create_dir(repository.join(".lore")).expect("dot directory");
+        repository
+    }
+
     fn status() -> LoreCommand {
         LoreCommand::RepositoryStatus(LoreRepositoryStatusArgs {
             staged: 1,
@@ -474,7 +482,7 @@ mod tests {
         Fut: Future<Output = ()> + Send,
     {
         let dir = tempfile::tempdir().expect("tempdir");
-        let repository = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        let repository = repository_in(&dir);
         crate::runtime().block_on(async {
             let mut listener = ipc::Listener::bind(&key(&repository), &repository).expect("bind");
             let peer = lore_base::lore_spawn!(async move {
@@ -531,7 +539,7 @@ mod tests {
     #[test]
     fn a_command_no_owner_runs_is_never_sent() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let repository = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        let repository = repository_in(&dir);
         crate::runtime().block_on(async {
             let _listener = ipc::Listener::bind(&key(&repository), &repository).expect("bind");
             assert!(
@@ -624,7 +632,7 @@ mod tests {
     #[test]
     fn a_caller_of_another_build_is_refused_by_the_owner() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let repository = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        let repository = repository_in(&dir);
         crate::runtime().block_on(async {
             let mut listener = ipc::Listener::bind(&key(&repository), &repository).expect("bind");
             let callers_view = repository.clone();

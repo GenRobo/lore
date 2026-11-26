@@ -3,26 +3,37 @@
 //! Unix transport: a socket in a directory only the mounting user can enter, with the
 //! kernel's word for who is on the other end.
 //!
-//! The socket goes in the first of these that is safe, and a caller looks in all of them:
+//! The socket goes in the first of these that is safe:
 //!
-//! 1. `$XDG_RUNTIME_DIR/lore-mount/<key>`, when the variable names a directory the user owns
+//! 1. `<repository>/<dot directory>/mount-ipc/s`, when that path fits a socket address;
+//! 2. `$XDG_RUNTIME_DIR/lore-mount/<key>`, when the variable names a directory the user owns
 //!    with no access for anyone else;
-//! 2. `<repository>/<dot directory>/mount-ipc/s`, when that path fits a socket address;
 //! 3. `/tmp/lore-mount-<uid>/<key>`, when `/tmp` is root-owned and sticky.
 //!
 //! Each of the three directories is created 0700 and must be a real directory the user
-//! owns. Where the socket is found is never what makes a peer trusted: both ends check the
-//! other's uid on the connection itself. A place that fails these checks is skipped, so a
-//! host with none of them has no endpoint — its mount works, and commands from other
-//! processes meet the repository lock.
+//! owns. A place that fails these checks is skipped, so a host with none of them has no
+//! endpoint — its mount works, and commands from other processes meet the repository lock.
+//!
+//! The owner then records the path it bound in `<repository>/<dot directory>/mount-endpoint`,
+//! and that record is the only thing a caller reads: finding the owner depends on where the
+//! repository is, never on the caller's environment or working directory. The record is a
+//! hint and nothing more. It must be a regular file of this user that nobody else can
+//! read or write, the socket it names must be this user's, and both ends check the other's
+//! uid on the connection itself; the owner then compares the repository the request names
+//! with its own. A record left behind by a mount that died names a socket nobody answers.
 use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::io::ErrorKind;
+use std::io::Read;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -34,6 +45,8 @@ pub(super) type Server = UnixStream;
 
 /// The longest path a `sockaddr_un` holds on every supported Unix, without its NUL.
 const SOCKET_PATH_MAX: usize = 103;
+/// The file in the repository's dot directory that names the bound socket.
+const RECORD: &str = "mount-endpoint";
 
 fn uid() -> u32 {
     // SAFETY: geteuid takes no pointers and cannot fail.
@@ -46,50 +59,97 @@ fn private(path: &Path) -> bool {
         .is_ok_and(|info| info.is_dir() && info.uid() == uid() && info.mode() & 0o077 == 0)
 }
 
-/// The directory for sockets below `parent`: created 0700 when `create` is set, and usable
-/// only if it then passes [`private`].
-fn private_child(parent: &Path, name: &str, create: bool) -> Option<PathBuf> {
+/// The directory for sockets below `parent`: created 0700, and usable only if it then
+/// passes [`private`].
+fn private_child(parent: &Path, name: &str) -> Option<PathBuf> {
     let directory = parent.join(name);
-    if create {
-        let _ = fs::DirBuilder::new().mode(0o700).create(&directory);
-    }
+    let _ = fs::DirBuilder::new().mode(0o700).create(&directory);
     private(&directory).then_some(directory)
+}
+
+fn dot_directory(metadata: &Path) -> PathBuf {
+    metadata.join(lore_revision::repository::RepositoryFormat::detect(metadata).dot_dir())
+}
+
+/// Record `socket` as the endpoint of the repository at `metadata`: written whole under
+/// another name and renamed into place, so a caller reads the old record, the new one or
+/// none, and never a link someone else put there.
+fn write_record(metadata: &Path, socket: &Path) -> io::Result<PathBuf> {
+    let record = dot_directory(metadata).join(RECORD);
+    let temporary = record.with_extension(std::process::id().to_string());
+    let _ = fs::remove_file(&temporary);
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(socket.as_os_str().as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temporary, &record));
+    if let Err(err) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(err);
+    }
+    Ok(record)
+}
+
+/// The socket the owner of the repository at `metadata` recorded. Read from the opened
+/// file, which must be a regular file of this user that no one else can read or write.
+fn read_record(metadata: &Path) -> io::Result<PathBuf> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dot_directory(metadata).join(RECORD))?;
+    let info = file.metadata()?;
+    if !info.is_file() || info.uid() != uid() || info.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "unsafe mounted workspace endpoint record",
+        ));
+    }
+    let mut path = Vec::new();
+    Read::by_ref(&mut file)
+        .take(SOCKET_PATH_MAX as u64 + 1)
+        .read_to_end(&mut path)?;
+    let path = PathBuf::from(OsString::from_vec(path));
+    if path.as_os_str().len() > SOCKET_PATH_MAX || !path.is_absolute() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid mounted workspace endpoint record",
+        ));
+    }
+    Ok(path)
 }
 
 /// The places a socket for the repository at `metadata` may be, best first. `runtime` is
 /// the value of `XDG_RUNTIME_DIR` and `tmp` the system temporary directory; both are
 /// parameters so the choice can be tested.
-fn locations(
-    key: &str,
-    metadata: &Path,
-    runtime: Option<&OsStr>,
-    tmp: &Path,
-    create: bool,
-) -> Vec<PathBuf> {
+fn locations(key: &str, metadata: &Path, runtime: Option<&OsStr>, tmp: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
+    // Beside the repository's own metadata: there whenever the repository is.
+    let dot = dot_directory(metadata);
+    let beside = dot.join("mount-ipc").join("s");
+    if beside.as_os_str().as_bytes().len() <= SOCKET_PATH_MAX
+        && let Some(directory) = private_child(&dot, "mount-ipc")
+    {
+        found.push(directory.join("s"));
+    }
     // The session's own runtime directory: per user, and gone with the session.
     if let Some(runtime) = runtime.map(Path::new)
         && runtime.is_absolute()
         && private(runtime)
-        && let Some(directory) = private_child(runtime, "lore-mount", create)
+        && let Some(directory) = private_child(runtime, "lore-mount")
     {
         found.push(directory.join(key));
-    }
-    // Beside the repository's own metadata: there whenever the repository is.
-    let dot =
-        metadata.join(lore_revision::repository::RepositoryFormat::detect(metadata).dot_dir());
-    let beside = dot.join("mount-ipc").join("s");
-    if beside.as_os_str().as_bytes().len() <= SOCKET_PATH_MAX
-        && let Some(directory) = private_child(&dot, "mount-ipc", create)
-    {
-        found.push(directory.join("s"));
     }
     // A root-owned sticky /tmp: no other user can replace this user's directory in it
     // between the ownership check and the bind or connect that follows. macOS symlinks it.
     if let Ok(base) = fs::canonicalize(tmp)
         && fs::metadata(&base)
             .is_ok_and(|info| info.is_dir() && info.uid() == 0 && info.mode() & 0o1000 != 0)
-        && let Some(directory) = private_child(&base, &format!("lore-mount-{}", uid()), create)
+        && let Some(directory) = private_child(&base, &format!("lore-mount-{}", uid()))
     {
         found.push(directory.join(key));
     }
@@ -97,9 +157,9 @@ fn locations(
     found
 }
 
-fn system_locations(key: &str, metadata: &Path, create: bool) -> Vec<PathBuf> {
+fn system_locations(key: &str, metadata: &Path) -> Vec<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR");
-    locations(key, metadata, runtime.as_deref(), Path::new("/tmp"), create)
+    locations(key, metadata, runtime.as_deref(), Path::new("/tmp"))
 }
 
 fn authenticate(stream: &UnixStream) -> io::Result<()> {
@@ -125,39 +185,38 @@ async fn connect_at(path: &Path) -> io::Result<Client> {
     Ok(stream)
 }
 
-/// Connect to the owner of the repository at `metadata`, wherever it placed its socket.
-pub(super) async fn connect(key: &str, metadata: &Path) -> io::Result<Client> {
-    let mut last = io::Error::new(ErrorKind::NotFound, "no mounted workspace endpoint");
-    for path in system_locations(key, metadata, false) {
-        match connect_at(&path).await {
-            Ok(stream) => return Ok(stream),
-            Err(err) => last = err,
-        }
-    }
-    Err(last)
+/// Connect to the owner of the repository at `metadata`, at the socket it recorded there.
+pub(super) async fn connect(_key: &str, metadata: &Path) -> io::Result<Client> {
+    connect_at(&read_record(metadata)?).await
 }
 
 pub(super) struct Listener {
     socket: UnixListener,
     path: PathBuf,
+    /// The record naming `path`, when this listener serves a repository.
+    record: Option<PathBuf>,
 }
 
 impl Listener {
     /// Listen at the first safe location. Fails when there is none: the caller then
     /// serves no endpoint.
     pub(super) fn bind(key: &str, metadata: &Path) -> io::Result<Self> {
-        Self::bind_at(
-            system_locations(key, metadata, true)
+        let mut listener = Self::bind_at(
+            system_locations(key, metadata)
                 .first()
                 .map(PathBuf::as_path),
-        )
+        )?;
+        // Dropping the listener on failure removes the socket: an endpoint no caller can
+        // find is not left behind.
+        listener.record = Some(write_record(metadata, &listener.path)?);
+        Ok(listener)
     }
 
     fn bind_at(path: Option<&Path>) -> io::Result<Self> {
         let path = path.ok_or_else(|| {
             io::Error::other(
                 "no directory private to this user is available for the endpoint \
-                 (XDG_RUNTIME_DIR, the repository's metadata directory, or a sticky /tmp)",
+                 (the repository's metadata directory, XDG_RUNTIME_DIR, or a sticky /tmp)",
             )
         })?;
         if let Ok(info) = fs::symlink_metadata(path) {
@@ -181,6 +240,7 @@ impl Listener {
         Ok(Self {
             socket: UnixListener::bind(path)?,
             path: path.to_owned(),
+            record: None,
         })
     }
 
@@ -194,6 +254,9 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        if let Some(record) = &self.record {
+            let _ = fs::remove_file(record);
+        }
     }
 }
 
@@ -239,14 +302,14 @@ mod tests {
     }
 
     #[test]
-    fn the_runtime_directory_comes_first_then_the_repository_then_tmp() {
+    fn the_repository_comes_first_then_the_runtime_directory_then_tmp() {
         let host = host();
         let runtime = Some(host.runtime.as_os_str());
-        let found = locations(KEY, &host.repository, runtime, Path::new("/tmp"), true);
+        let found = locations(KEY, &host.repository, runtime, Path::new("/tmp"));
         let beside = host.repository.join(".lore/mount-ipc/s");
-        assert_eq!(found[0], host.runtime.join("lore-mount").join(KEY));
-        assert_eq!(found[1], beside);
-        assert_eq!(mode(found[0].parent().expect("parent")), 0o700);
+        assert_eq!(found[0], beside);
+        assert_eq!(found[1], host.runtime.join("lore-mount").join(KEY));
+        assert_eq!(mode(found[1].parent().expect("parent")), 0o700);
         assert_eq!(mode(beside.parent().expect("parent")), 0o700);
         // Whether the real /tmp qualifies depends on the host; when it does it is last.
         if let Some(tmp) = found.get(2) {
@@ -254,9 +317,77 @@ mod tests {
             assert_eq!(mode(tmp.parent().expect("parent")), 0o700);
         }
 
-        // Without a runtime directory the repository's own comes first.
-        let found = locations(KEY, &host.repository, None, &host.unsafe_tmp, true);
-        assert_eq!(found, [beside]);
+        // A repository too deep for a socket address has its endpoint in the runtime
+        // directory, and without one in a safe /tmp or nowhere.
+        let deep = host.repository.join("d".repeat(SOCKET_PATH_MAX));
+        fs::create_dir_all(deep.join(".lore")).expect("repository");
+        let found = locations(KEY, &deep, runtime, &host.unsafe_tmp);
+        assert_eq!(found, [host.runtime.join("lore-mount").join(KEY)]);
+    }
+
+    #[test]
+    fn a_caller_finds_the_owner_through_the_record_alone() {
+        let host = host();
+        let deep = host.repository.join("d".repeat(SOCKET_PATH_MAX));
+        fs::create_dir_all(deep.join(".lore")).expect("repository");
+        let runtime = Some(host.runtime.as_os_str());
+        let socket = locations(KEY, &deep, runtime, &host.unsafe_tmp).remove(0);
+        crate::runtime().block_on(async {
+            assert_eq!(
+                connect(KEY, &deep).await.expect_err("no record").kind(),
+                ErrorKind::NotFound
+            );
+            let mut listener = Listener::bind_at(Some(&socket)).expect("bind");
+            let record = write_record(&deep, &socket).expect("record");
+            listener.record = Some(record.clone());
+            assert_eq!(record, deep.join(".lore/mount-endpoint"));
+            assert_eq!(mode(&record), 0o600);
+            // Nothing the caller is given names the runtime directory.
+            assert!(connect(KEY, &deep).await.is_ok());
+            drop(listener);
+            assert!(!record.exists(), "a clean shutdown removes the record");
+
+            // A mount that died leaves both behind: the record names a dead socket.
+            drop(std::os::unix::net::UnixListener::bind(&socket).expect("bind"));
+            write_record(&deep, &socket).expect("record");
+            assert_eq!(
+                connect(KEY, &deep).await.expect_err("stale").kind(),
+                ErrorKind::ConnectionRefused
+            );
+        });
+    }
+
+    #[test]
+    fn a_record_that_is_not_private_to_the_user_is_not_followed() {
+        let host = host();
+        let socket = locations(KEY, &host.repository, None, &host.unsafe_tmp).remove(0);
+        let record = host.repository.join(".lore/mount-endpoint");
+        crate::runtime().block_on(async {
+            let _listener = Listener::bind_at(Some(&socket)).expect("bind");
+            write_record(&host.repository, &socket).expect("record");
+            assert!(connect(KEY, &host.repository).await.is_ok());
+
+            // Readable or writable by others.
+            fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).expect("chmod");
+            let refusal = connect(KEY, &host.repository).await.expect_err("open");
+            assert_eq!(refusal.kind(), ErrorKind::PermissionDenied);
+
+            // A link to a record, even a good one.
+            let real = record.with_extension("real");
+            fs::rename(&record, &real).expect("rename");
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).expect("chmod");
+            std::os::unix::fs::symlink(&real, &record).expect("symlink");
+            assert!(connect(KEY, &host.repository).await.is_err());
+
+            // A relative path, and one too long to be a socket address.
+            fs::remove_file(&record).expect("remove");
+            for content in ["mount-ipc/s".to_owned(), format!("/{}", "s".repeat(200))] {
+                fs::write(&record, content).expect("write");
+                fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).expect("chmod");
+                let refusal = connect(KEY, &host.repository).await.expect_err("invalid");
+                assert_eq!(refusal.kind(), ErrorKind::InvalidData);
+            }
+        });
     }
 
     #[test]
@@ -273,13 +404,14 @@ mod tests {
             link.as_os_str(),
             OsStr::new("relative/run"),
         ] {
-            let found = locations(KEY, &host.repository, Some(runtime), &host.unsafe_tmp, true);
+            let found = locations(KEY, &host.repository, Some(runtime), &host.unsafe_tmp);
             assert_eq!(found, [host.repository.join(".lore/mount-ipc/s")]);
+            assert!(!Path::new(runtime).join("lore-mount").exists());
         }
         // An endpoint directory someone else could have prepared is not used either.
         let prepared = host.repository.join(".lore/mount-ipc");
         fs::set_permissions(&prepared, fs::Permissions::from_mode(0o777)).expect("chmod");
-        assert!(locations(KEY, &host.repository, None, &host.unsafe_tmp, true).is_empty());
+        assert!(locations(KEY, &host.repository, None, &host.unsafe_tmp).is_empty());
     }
 
     // A container whose /tmp is a shared volume without the sticky bit, no session runtime
@@ -289,7 +421,7 @@ mod tests {
         let host = host();
         let deep = host.repository.join("d".repeat(SOCKET_PATH_MAX));
         fs::create_dir_all(deep.join(".lore")).expect("repository");
-        assert!(locations(KEY, &deep, None, &host.unsafe_tmp, true).is_empty());
+        assert!(locations(KEY, &deep, None, &host.unsafe_tmp).is_empty());
         assert!(!deep.join(".lore/mount-ipc").join("s").exists());
 
         crate::runtime().block_on(async {
@@ -305,7 +437,7 @@ mod tests {
     #[test]
     fn a_live_endpoint_is_not_replaced_and_a_dead_one_is() {
         let host = host();
-        let path = locations(KEY, &host.repository, None, &host.unsafe_tmp, true).remove(0);
+        let path = locations(KEY, &host.repository, None, &host.unsafe_tmp).remove(0);
         crate::runtime().block_on(async {
             let live = Listener::bind_at(Some(&path)).expect("bind");
             let second = Listener::bind_at(Some(&path))
@@ -333,7 +465,7 @@ mod tests {
     #[test]
     fn something_that_is_not_our_socket_is_never_used_or_removed() {
         let host = host();
-        let path = locations(KEY, &host.repository, None, &host.unsafe_tmp, true).remove(0);
+        let path = locations(KEY, &host.repository, None, &host.unsafe_tmp).remove(0);
         fs::write(&path, b"not a socket").expect("write");
         crate::runtime().block_on(async {
             assert_eq!(

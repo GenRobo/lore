@@ -68,17 +68,22 @@ fn text(output: &Output) -> String {
     )
 }
 
-/// The endpoint of the repository at `repository` when the session has no runtime
-/// directory, derived here independently of the CLI: a socket in a directory of the
-/// repository's own metadata.
+/// The endpoint of the repository at `repository`, derived here independently of the CLI:
+/// a socket in a directory of the repository's own metadata.
 fn endpoint(repository: &Path) -> (PathBuf, PathBuf) {
     let directory = repository.join(".lore/mount-ipc");
     let socket = directory.join("s");
     (directory, socket)
 }
 
-/// The same endpoint when the session has a runtime directory: a socket there, named
-/// after the canonical repository directory.
+/// Where the owner of the repository at `repository` records the socket it bound.
+fn record(repository: &Path) -> PathBuf {
+    repository.join(".lore/mount-endpoint")
+}
+
+/// The endpoint of a repository whose path is too long for a socket address, when the
+/// session has a runtime directory: a socket there, named after the canonical repository
+/// directory.
 fn runtime_endpoint(runtime: &Path, repository: &Path) -> PathBuf {
     let canonical = fs::canonicalize(repository).expect("canonical repository");
     let name = blake3::hash(canonical.as_os_str().as_encoded_bytes()).to_hex()[..32].to_owned();
@@ -99,13 +104,18 @@ struct Workspace {
 impl Workspace {
     /// `None` when FUSE is unavailable and the test must be skipped.
     fn seeded(files: &[(&str, &str)]) -> Option<Self> {
+        Self::seeded_at("repository", files)
+    }
+
+    /// The same, with the repository in the directory `name`.
+    fn seeded_at(name: &str, files: &[(&str, &str)]) -> Option<Self> {
         if !fuse_available() {
             return None;
         }
         let dir = tempfile::tempdir().expect("tempdir");
         let base = fs::canonicalize(dir.path()).expect("canonical tempdir");
         let workspace = Self {
-            repository: base.join("repository"),
+            repository: base.join(name),
             view: base.join("view"),
             elsewhere: base.join("elsewhere"),
             provider: None,
@@ -734,17 +744,24 @@ fn a_deleted_file_is_staged_by_name() {
     workspace.unmount();
 }
 
-// The session's runtime directory is the first place an endpoint goes.
+// Finding the owner depends on where the repository is and on nothing else. Here the
+// repository's path is too long for a socket address, so the owner binds in its session's
+// runtime directory; a caller with another runtime directory, or none, in another working
+// directory, reaches it through the record in the repository's metadata.
 #[test]
-fn the_endpoint_prefers_the_session_runtime_directory() {
-    let Some(mut workspace) = Workspace::seeded(&[("edit.bin", "original\n")]) else {
+fn a_caller_needs_only_the_repository_to_find_the_owner() {
+    let Some(mut workspace) = Workspace::seeded_at(&"r".repeat(100), &[("edit.bin", "original\n")])
+    else {
         return;
     };
     let runtime = workspace.base().join("run");
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&runtime)
-        .expect("runtime directory");
+    let other = workspace.base().join("other-run");
+    for directory in [&runtime, &other] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(directory)
+            .expect("runtime directory");
+    }
     workspace.runtime = Some(runtime.clone());
     workspace.mount("overlay", &[]);
 
@@ -754,16 +771,87 @@ fn the_endpoint_prefers_the_session_runtime_directory() {
     let directory = fs::symlink_metadata(socket.parent().expect("parent")).expect("directory");
     assert_eq!(directory.mode() & 0o777, 0o700);
     assert!(!endpoint(&workspace.repository).1.exists());
-    assert!(workspace.scan().contains(CLEAN));
+    let recorded = record(&workspace.repository);
+    let info = fs::symlink_metadata(&recorded).expect("endpoint record");
+    assert!(info.is_file());
+    assert_eq!(info.mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::read(&recorded).expect("record"),
+        socket.as_os_str().as_encoded_bytes()
+    );
 
-    // A caller whose session has no runtime directory cannot find that endpoint, and is
-    // refused by the lock like any other second process.
-    workspace.runtime = None;
-    let refusal = workspace.refused(&workspace.repository, &["status", "--scan"]);
-    assert!(refusal.contains(LOCKED), "{refusal}");
-    workspace.runtime = Some(runtime);
+    workspace.write("edit.bin", "edited\n");
+    for caller in [None, Some(other.clone()), Some(runtime.clone())] {
+        workspace.runtime = caller;
+        for cwd in [&workspace.elsewhere, &workspace.view, &workspace.repository] {
+            let scan = workspace.ok(cwd, &["status", "--scan"]);
+            // The path is shown as that caller would name it.
+            assert!(
+                scan.contains("edit.bin") && scan.contains("1 modified"),
+                "{scan}"
+            );
+        }
+    }
+    assert!(!other.join("lore-mount").exists());
+
     workspace.unmount();
     assert!(!socket.exists());
+    assert!(!recorded.exists(), "the record goes away with the mount");
+}
+
+// A record that outlives its owner names a socket nobody answers, and one that names the
+// owner of another repository gets the caller nothing from it: no state of that
+// repository, and no second store of this one.
+#[test]
+fn a_stale_endpoint_record_fails_closed() {
+    let Some(mut served) = Workspace::seeded(&[("served.bin", "served\n")]) else {
+        return;
+    };
+    let Some(mut other) = Workspace::seeded(&[("other.bin", "other\n")]) else {
+        return;
+    };
+    served.mount("overlay", &[]);
+    served.write("served.bin", "edited\n");
+    let live = fs::read(record(&served.repository)).expect("record");
+
+    // The record of the other repository names the served one's owner.
+    fs::write(record(&other.repository), &live).expect("write record");
+    fs::set_permissions(
+        record(&other.repository),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("chmod");
+    for command in [&["status", "--scan"][..], &["commit", "elsewhere"]] {
+        let refusal = other.refused(&other.repository, command);
+        assert!(
+            refusal.contains("repository mismatch"),
+            "{command:?}: {refusal}"
+        );
+        assert!(!refusal.contains("served.bin"), "{refusal}");
+    }
+    assert!(served.scan().contains("M served.bin"));
+
+    // The owner dies without cleaning up: its record and its socket stay.
+    let mut provider = served.provider.take().expect("mounted");
+    provider.kill().expect("kill the owner");
+    provider.wait().expect("owner exit");
+    let _ = Command::new("fusermount3")
+        .args(["-u", "-z"])
+        .arg(&served.view)
+        .status();
+    assert_eq!(fs::read(record(&served.repository)).expect("record"), live);
+    // Nobody answers at either record: both callers open their repository themselves,
+    // under its lock, as if there had never been a mount.
+    assert!(other.scan().contains(CLEAN));
+    assert_eq!(lock_is_held(&served.repository), Some(false));
+    let revision = served.ok(&served.repository, &["--json", "status", "--revision-only"]);
+    assert!(revision.contains("repositoryStatusRevision"), "{revision}");
+
+    // The next mount replaces the record with its own.
+    other.mount("overlay", &[]);
+    assert_ne!(fs::read(record(&other.repository)).expect("record"), live);
+    assert!(other.scan().contains(CLEAN));
+    other.unmount();
 }
 
 // An open write handle can change a file after a command hashed it. The owner refuses
@@ -826,8 +914,20 @@ fn the_endpoint_is_private_to_the_user_and_named_after_the_repository() {
     assert!(info.file_type().is_socket());
     assert_eq!(info.uid(), uid);
 
+    // The record names that socket, and only its owner can read it.
+    let recorded = record(&workspace.repository);
+    let info = fs::symlink_metadata(&recorded).expect("endpoint record");
+    assert!(info.is_file());
+    assert_eq!(info.uid(), uid);
+    assert_eq!(info.mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::read(&recorded).expect("record"),
+        socket.as_os_str().as_encoded_bytes()
+    );
+
     workspace.unmount();
     assert!(!socket.exists(), "the endpoint goes away with the mount");
+    assert!(!recorded.exists(), "the record goes away with the mount");
 }
 
 // A peer that is not this build gets nothing: the command fails, says why, and reports no
@@ -843,6 +943,16 @@ fn an_owner_of_another_build_fails_the_command() {
         _ => {}
     }
     let listener = UnixListener::bind(&socket).expect("bind the endpoint");
+    fs::write(
+        record(&workspace.repository),
+        socket.as_os_str().as_encoded_bytes(),
+    )
+    .expect("record the endpoint");
+    fs::set_permissions(
+        record(&workspace.repository),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("chmod");
     let impostor = std::thread::spawn(move || {
         let mut sent_anything = false;
         for _ in 0..3 {
@@ -875,6 +985,7 @@ fn an_owner_of_another_build_fails_the_command() {
         "a request was sent to a peer of another build"
     );
     fs::remove_file(&socket).expect("remove the endpoint");
+    fs::remove_file(record(&workspace.repository)).expect("remove the record");
 
     // With no endpoint the command opens the repository itself, as it always did.
     assert!(workspace.scan().contains(CLEAN));
