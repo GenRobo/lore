@@ -129,6 +129,43 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
     content
 }
 
+/// One line of [`urdf`] as nobody has edited it.
+fn joint(line: usize) -> String {
+    format!("  <joint name=\"joint_{line}\" type=\"revolute\"/>")
+}
+
+/// A robot description with one joint on each of `lines` lines, the given ones (counted from
+/// one, after the opening tag) replaced: a text file that two people edit.
+fn urdf(lines: usize, edits: &[(usize, &str)]) -> Vec<u8> {
+    let mut text = String::from("<robot name=\"arm\">\n");
+    for line in 1..=lines {
+        match edits.iter().find(|(at, _)| *at == line) {
+            Some((_, replacement)) => text.push_str(replacement),
+            None => text.push_str(&joint(line)),
+        }
+        text.push('\n');
+    }
+    text.push_str("</robot>\n");
+    text.into_bytes()
+}
+
+/// What a merge leaves on a line both sides edited: both, around the line they started from.
+fn marked(ours: &str, base: &str, theirs: &str) -> String {
+    format!("<<<<<<< ours\n{ours}\n||||||| original\n{base}\n=======\n{theirs}\n>>>>>>> theirs")
+}
+
+/// The files a status reports as in conflict, sorted: `M  asset.bin (M)!`.
+fn conflicts_in(status: &str) -> Vec<String> {
+    let mut conflicts: Vec<String> = status
+        .lines()
+        .filter(|line| line.trim_end().ends_with('!'))
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .map(str::to_owned)
+        .collect();
+    conflicts.sort();
+    conflicts
+}
+
 fn directory_bytes(directory: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(directory) else {
         return 0;
@@ -634,15 +671,7 @@ impl Lab {
                 None => fs::remove_file(target).expect("delete in the checkout"),
             }
         }
-        let run = |args: &[&str]| {
-            let output = lore(&self.base, &self.author)
-                .args(args)
-                .output()
-                .expect("run lore");
-            let text = text(&output);
-            assert!(output.status.success(), "lore {args:?} failed:\n{text}");
-            text
-        };
+        let run = |args: &[&str]| self.author_ok(args);
         run(&["stage", "--scan", "."]);
         run(&["commit", message]);
         run(&["push"]);
@@ -653,6 +682,18 @@ impl Lab {
             .find(|event| event["tagName"] == "repositoryStatusRevision")
             .and_then(|event| event["data"]["revision"].as_str().map(str::to_owned))
             .unwrap_or_else(|| panic!("no revision in:\n{status}"))
+    }
+
+    /// Run a command in the other developer's full checkout that must succeed; returns what
+    /// it printed.
+    fn author_ok(&self, args: &[&str]) -> String {
+        let output = lore(&self.base, &self.author)
+            .args(args)
+            .output()
+            .expect("run lore");
+        let text = text(&output);
+        assert!(output.status.success(), "lore {args:?} failed:\n{text}");
+        text
     }
 
     /// What a fresh lazy clone of the server's `main`, on a mount of its own, reads.
@@ -724,15 +765,7 @@ impl Lab {
     fn conflicts(&mut self) -> Vec<String> {
         let status = self.ok(&["status"]);
         assert!(status.contains("Pending merge"), "{status}");
-        // `M  asset.bin (M)!`
-        let mut conflicts: Vec<String> = status
-            .lines()
-            .filter(|line| line.trim_end().ends_with('!'))
-            .filter_map(|line| line.split_whitespace().nth(1))
-            .map(str::to_owned)
-            .collect();
-        conflicts.sort();
-        conflicts
+        conflicts_in(&status)
     }
 
     fn assert_no_merge(&mut self) {
@@ -777,6 +810,15 @@ in_both_modes! {
     an_aborted_merge_leaves_the_workspace_as_it_was
     a_conflict_resolved_by_hand_commits_what_was_written
     a_change_made_while_a_merge_is_staged_stays_out_of_it
+    a_text_file_edited_on_different_lines_merges_without_a_conflict
+    a_sync_marks_a_text_file_both_edited_on_the_same_line
+    a_text_file_edited_on_the_same_line_is_marked_and_resolved_by_hand
+    a_marked_text_file_resolves_to_theirs
+    a_marked_text_file_resolves_to_mine
+    a_text_file_both_sides_changed_identically_is_no_conflict
+    an_aborted_text_merge_leaves_the_workspace_as_it_was
+    a_binary_both_sides_changed_is_left_in_conflict_without_its_content
+    a_lazy_merge_gives_what_a_full_checkout_gives
 }
 
 // GenRobo/GRID#3295, matrix row VFS13: a lazy workspace commits while the remote branch
@@ -1273,6 +1315,746 @@ fn a_change_made_while_a_merge_is_staged_stays_out_of_it(mode: Mode) {
     );
 }
 
+const SHOULDER: &str = "  <joint name=\"shoulder\" type=\"fixed\"/>";
+const WRIST: &str = "  <joint name=\"wrist\" type=\"continuous\"/>";
+const ELBOW_OURS: &str = "  <joint name=\"elbow\" type=\"prismatic\"/>";
+const ELBOW_THEIRS: &str = "  <joint name=\"elbow\" type=\"fixed\"/>";
+
+// GenRobo/GRID#3295: a robot description is text, and two people edit it. The local branch
+// and the remote one changed different lines of it, and `sync` merges the two line by line,
+// as a full checkout does: no conflict, no question. The merged file is an entry of the
+// overlay and is committed by its content. Nothing else is fetched: not the file nobody
+// changed.
+fn a_text_file_edited_on_different_lines_merges_without_a_conflict(mode: Mode) {
+    let cold = bytes(101, 3 << 20);
+    let Some(mut lab) = Lab::seeded(
+        mode,
+        &[
+            ("robot.urdf", &urdf(40, &[])),
+            ("assets/cold.bin", &cold),
+            ("other.bin", &bytes(100, 4096)),
+        ],
+    ) else {
+        return;
+    };
+    let ours = urdf(40, &[(3, SHOULDER)]);
+    let theirs = urdf(40, &[(30, WRIST)]);
+    let merged = urdf(40, &[(3, SHOULDER), (30, WRIST)]);
+    let (local, remote) = lab.diverge(&[("robot.urdf", &ours)], &[("robot.urdf", Some(&theirs))]);
+
+    let kept = lab.kept_bytes();
+    let sync = lab.ok(&["sync"]);
+    assert!(
+        sync.contains("merged line by line and written to the overlay: 1"),
+        "{sync}"
+    );
+    assert!(!sync.contains("Files in conflict"), "{sync}");
+    let fetched = lab.kept_bytes().saturating_sub(kept);
+    assert!(
+        fetched < MEBIBYTE,
+        "the merge fetched {fetched} bytes: the three versions of the text file are a few \
+         kilobytes, and the untouched file is 3 MiB"
+    );
+
+    let revision = lab.revision();
+    assert_eq!(lab.parents(), [remote, local]);
+    lab.assert_no_merge();
+    assert_eq!(lab.changes(), Vec::<String>::new());
+    assert_eq!(lab.read("robot.urdf").as_deref(), Some(&merged[..]));
+    assert_eq!(lab.lazy.overlay_files(), ["robot.urdf"]);
+    assert_eq!(
+        fs::read(lab.lazy.overlay.join("robot.urdf")).expect("the overlay entry"),
+        merged,
+        "the merged file is what the overlay holds"
+    );
+
+    lab.ok(&["push"]);
+    assert_eq!(lab.remote_head("main"), revision);
+    assert_eq!(
+        lab.fresh_clone_reads(&["robot.urdf", "assets/cold.bin"]),
+        [Some(merged), Some(cold)]
+    );
+    assert!(lab.ok(&["status", "--scan"]).contains(CLEAN));
+}
+
+// The same line edited here and on the remote branch: `sync` stages the merge, with the file
+// in conflict and marked. Between the markers `ours` is what this workspace committed,
+// whichever parent it becomes; the sides of `resolve` are the parents of the merge, of
+// which the remote revision is the first, so `mine` takes the remote file whole.
+fn a_sync_marks_a_text_file_both_edited_on_the_same_line(mode: Mode) {
+    let Some(mut lab) = Lab::seeded(
+        mode,
+        &[
+            ("robot.urdf", &urdf(40, &[])),
+            ("other.bin", &bytes(105, 4096)),
+        ],
+    ) else {
+        return;
+    };
+    let ours = urdf(40, &[(3, SHOULDER), (10, ELBOW_OURS)]);
+    let theirs = urdf(40, &[(10, ELBOW_THEIRS), (30, WRIST)]);
+    let elbow = marked(ELBOW_OURS, &joint(10), ELBOW_THEIRS);
+    let merged = urdf(40, &[(3, SHOULDER), (10, &elbow), (30, WRIST)]);
+    let (local, remote) = lab.diverge(&[("robot.urdf", &ours)], &[("robot.urdf", Some(&theirs))]);
+
+    let sync = lab.ok(&["sync"]);
+    assert!(sync.contains("Files in conflict:\nrobot.urdf\n"), "{sync}");
+    assert!(sync.contains("between conflict markers"), "{sync}");
+    assert_eq!(lab.conflicts(), ["robot.urdf"]);
+    assert_eq!(lab.revision(), local, "a merge in conflict records nothing");
+    assert_eq!(
+        String::from_utf8_lossy(&lab.read("robot.urdf").expect("the file in conflict")),
+        String::from_utf8_lossy(&merged)
+    );
+
+    lab.ok(&["branch", "merge", "resolve", "mine", "robot.urdf"]);
+    lab.assert_resolved();
+    assert_eq!(lab.read("robot.urdf").as_deref(), Some(&theirs[..]));
+    lab.ok(&["commit", "merge the remote branch"]);
+    assert_eq!(lab.parents(), [remote, local]);
+    assert_eq!(lab.changes(), Vec::<String>::new());
+    assert_eq!(lab.read("robot.urdf").as_deref(), Some(&theirs[..]));
+    lab.ok(&["push"]);
+    assert_eq!(lab.fresh_clone_reads(&["robot.urdf"]), [Some(theirs)]);
+}
+
+/// Two branches that edited `robot.urdf`: the same line, differently, and each a line of its
+/// own. Returns the lab on `main`; the file as `main` has it, as `feature` has it and as a
+/// merge of the two leaves it; and the two heads, `main` first.
+fn text_branches(mode: Mode) -> Option<(Lab, [Vec<u8>; 3], [String; 2])> {
+    let mut lab = Lab::seeded(
+        mode,
+        &[
+            ("robot.urdf", &urdf(40, &[])),
+            ("other.bin", &bytes(110, 4096)),
+        ],
+    )?;
+    let ours = urdf(40, &[(3, SHOULDER), (10, ELBOW_OURS)]);
+    let theirs = urdf(40, &[(10, ELBOW_THEIRS), (30, WRIST)]);
+    let elbow = marked(ELBOW_OURS, &joint(10), ELBOW_THEIRS);
+    let merged = urdf(40, &[(3, SHOULDER), (10, &elbow), (30, WRIST)]);
+    let (main, feature) = lab.branch_out(
+        &[("robot.urdf", Some(&theirs))],
+        &[("robot.urdf", Some(&ours))],
+    );
+    Some((lab, [ours, theirs, merged], [main, feature]))
+}
+
+/// [`text_branches`] with `lore branch merge feature` staged: the line both edited is in
+/// conflict, and the file carries both versions of it between the markers a full checkout
+/// writes, with the lines only one side edited already merged around them.
+fn marked_text_merge(mode: Mode) -> Option<(Lab, [Vec<u8>; 3], [String; 2])> {
+    let (mut lab, contents, heads) = text_branches(mode)?;
+    let merge = lab.ok(&["branch", "merge", "feature"]);
+    assert!(merge.contains("Files in conflict"), "{merge}");
+    assert!(merge.contains("robot.urdf"), "{merge}");
+    assert_eq!(lab.conflicts(), ["robot.urdf"]);
+    assert_eq!(
+        lab.revision(),
+        heads[0],
+        "a merge in conflict records nothing"
+    );
+    let read = lab.read("robot.urdf").expect("the file in conflict");
+    assert_eq!(
+        String::from_utf8_lossy(&read),
+        String::from_utf8_lossy(&contents[2])
+    );
+    assert_eq!(read, contents[2]);
+    assert_eq!(
+        lab.lazy.overlay_files(),
+        ["robot.urdf"],
+        "the marked file, and no copy of either side beside it"
+    );
+    let commit = lab.refused(&["commit", "too early"]);
+    assert!(
+        commit.contains("robot.urdf is still in conflict"),
+        "{commit}"
+    );
+    Some((lab, contents, heads))
+}
+
+/// Commit a merge of [`text_branches`] whose conflict is resolved, push it, and read it back
+/// from a fresh clone: `robot.urdf` must be `expected` everywhere.
+fn finish_text_merge(mut lab: Lab, expected: &[u8], [main, feature]: [String; 2]) {
+    lab.assert_resolved();
+    assert_eq!(lab.read("robot.urdf").as_deref(), Some(expected));
+    lab.ok(&["commit", "merge feature"]);
+    let merged = lab.revision();
+    assert_eq!(lab.parents(), [main, feature]);
+    lab.assert_no_merge();
+    assert_eq!(lab.changes(), Vec::<String>::new());
+    assert_eq!(lab.read("robot.urdf").as_deref(), Some(expected));
+    lab.ok(&["push"]);
+    assert_eq!(lab.remote_head("main"), merged);
+    assert_eq!(
+        lab.fresh_clone_reads(&["robot.urdf"]),
+        [Some(expected.to_vec())]
+    );
+}
+
+// The file is edited where it is marked, through the mount, and resolved as it then stands.
+// While it still carries a marker it is not resolved, and cannot be committed.
+fn a_text_file_edited_on_the_same_line_is_marked_and_resolved_by_hand(mode: Mode) {
+    let Some((mut lab, [_ours, _theirs, marked], heads)) = marked_text_merge(mode) else {
+        return;
+    };
+    let early = lab.run(&["branch", "merge", "resolve", "robot.urdf"]);
+    assert_eq!(lab.conflicts(), ["robot.urdf"], "{}", text(&early));
+    assert_eq!(lab.read("robot.urdf").as_deref(), Some(&marked[..]));
+
+    let by_hand = urdf(
+        40,
+        &[
+            (3, SHOULDER),
+            (10, "  <joint name=\"elbow\" type=\"planar\"/>"),
+            (30, WRIST),
+        ],
+    );
+    lab.write("robot.urdf", &by_hand);
+    lab.ok(&["branch", "merge", "resolve", "robot.urdf"]);
+    finish_text_merge(lab, &by_hand, heads);
+}
+
+// One side taken whole, after the merge marked the file: the marked file goes from the
+// overlay, and the file is that side's again, by its node.
+fn a_marked_text_file_resolves_to_theirs(mode: Mode) {
+    let Some((mut lab, [_ours, theirs, _marked], heads)) = marked_text_merge(mode) else {
+        return;
+    };
+    lab.ok(&["branch", "merge", "resolve", "theirs", "robot.urdf"]);
+    assert_eq!(
+        lab.lazy.overlay_files(),
+        Vec::<String>::new(),
+        "the marked file would mask the side that was chosen"
+    );
+    finish_text_merge(lab, &theirs, heads);
+}
+
+fn a_marked_text_file_resolves_to_mine(mode: Mode) {
+    let Some((mut lab, [ours, _theirs, _marked], heads)) = marked_text_merge(mode) else {
+        return;
+    };
+    lab.ok(&["branch", "merge", "resolve", "mine", "robot.urdf"]);
+    assert_eq!(
+        lab.lazy.overlay_files(),
+        Vec::<String>::new(),
+        "the marked file would mask the side that was chosen"
+    );
+    finish_text_merge(lab, &ours, heads);
+}
+
+// A file that is no text is a conflict between two whole files, and is left for a side to
+// be chosen without its content: of its three versions, 3 MiB each and none of them here
+// yet, the merge reads the first 4 KiB of this side's, which is what tells a full checkout
+// that the file is no text, and nothing more.
+fn a_binary_both_sides_changed_is_left_in_conflict_without_its_content(mode: Mode) {
+    let Some(mut lab) = Lab::seeded(
+        mode,
+        &[
+            ("scan.bin", &bytes(150, 3 << 20)),
+            ("other.bin", &bytes(153, 4096)),
+        ],
+    ) else {
+        return;
+    };
+    let (ours, theirs) = (bytes(151, 3 << 20), bytes(152, 3 << 20));
+    lab.author_ok(&["branch", "create", "feature"]);
+    lab.author_ok(&["branch", "switch", "feature"]);
+    lab.author_pushes(&[("scan.bin", Some(&theirs))], "feature");
+    lab.author_ok(&["branch", "switch", "main"]);
+    lab.author_pushes(&[("scan.bin", Some(&ours))], "main");
+    lab.ok(&["sync"]);
+
+    let kept = lab.kept_bytes();
+    lab.ok(&["branch", "merge", "feature"]);
+    assert_eq!(lab.conflicts(), ["scan.bin"]);
+    let fetched = lab.kept_bytes().saturating_sub(kept);
+    assert!(
+        fetched < MEBIBYTE,
+        "the merge fetched {fetched} bytes of a file it does not merge"
+    );
+    assert_eq!(lab.lazy.overlay_files(), Vec::<String>::new());
+
+    lab.ok(&["branch", "merge", "resolve", "theirs", "scan.bin"]);
+    lab.assert_resolved();
+    lab.ok(&["commit", "merge feature"]);
+    assert_eq!(lab.read("scan.bin").as_deref(), Some(&theirs[..]));
+    assert_eq!(lab.changes(), Vec::<String>::new());
+}
+
+// Both branches made the same edit. There is nothing to merge in the file, and its content
+// is not read for it.
+fn a_text_file_both_sides_changed_identically_is_no_conflict(mode: Mode) {
+    let Some(mut lab) = Lab::seeded(
+        mode,
+        &[
+            ("robot.urdf", &urdf(40, &[])),
+            ("other.bin", &bytes(120, 4096)),
+        ],
+    ) else {
+        return;
+    };
+    let (same, added) = (urdf(40, &[(10, ELBOW_OURS)]), bytes(121, 5000));
+    let (main, feature) = lab.branch_out(
+        &[("robot.urdf", Some(&same)), ("feature.bin", Some(&added))],
+        &[("robot.urdf", Some(&same))],
+    );
+    let merge = lab.ok(&["branch", "merge", "feature"]);
+    assert!(!merge.contains("Files in conflict"), "{merge}");
+    assert!(!merge.contains("merged line by line"), "{merge}");
+    let merged = lab.revision();
+    assert_eq!(lab.parents(), [main, feature]);
+    lab.assert_no_merge();
+    assert_eq!(lab.changes(), Vec::<String>::new());
+    assert_eq!(lab.read("robot.urdf").as_deref(), Some(&same[..]));
+    assert_eq!(lab.read("feature.bin").as_deref(), Some(&added[..]));
+    lab.ok(&["push"]);
+    assert_eq!(lab.remote_head("main"), merged);
+    assert_eq!(
+        lab.fresh_clone_reads(&["robot.urdf", "feature.bin"]),
+        [Some(same), Some(added)]
+    );
+}
+
+// A merge that merged one text file without a conflict and marked another is aborted: with
+// both as the merge left them, and again after the marked one was edited and resolved. Both
+// times the revision, the files and the status are what they were before the merge, and the
+// merge can be made afresh.
+fn an_aborted_text_merge_leaves_the_workspace_as_it_was(mode: Mode) {
+    let Some(mut lab) = Lab::seeded(
+        mode,
+        &[
+            ("clean.urdf", &urdf(40, &[])),
+            ("marked.urdf", &urdf(40, &[])),
+            ("other.bin", &bytes(130, 4096)),
+        ],
+    ) else {
+        return;
+    };
+    let (clean_ours, clean_theirs) = (urdf(40, &[(3, SHOULDER)]), urdf(40, &[(30, WRIST)]));
+    let clean_merged = urdf(40, &[(3, SHOULDER), (30, WRIST)]);
+    let (marked_ours, marked_theirs) = (
+        urdf(40, &[(10, ELBOW_OURS)]),
+        urdf(40, &[(10, ELBOW_THEIRS)]),
+    );
+    let elbow = marked(ELBOW_OURS, &joint(10), ELBOW_THEIRS);
+    let marked_merged = urdf(40, &[(10, &elbow)]);
+    let (main, feature) = lab.branch_out(
+        &[
+            ("clean.urdf", Some(&clean_theirs)),
+            ("marked.urdf", Some(&marked_theirs)),
+        ],
+        &[
+            ("clean.urdf", Some(&clean_ours)),
+            ("marked.urdf", Some(&marked_ours)),
+        ],
+    );
+    let merge = |lab: &mut Lab| {
+        lab.ok(&["branch", "merge", "feature"]);
+        assert_eq!(lab.conflicts(), ["marked.urdf"]);
+        assert_eq!(lab.read("clean.urdf").as_deref(), Some(&clean_merged[..]));
+        assert_eq!(lab.read("marked.urdf").as_deref(), Some(&marked_merged[..]));
+    };
+    let as_it_was = |lab: &mut Lab| {
+        lab.assert_no_merge();
+        assert_eq!(lab.revision(), main);
+        assert_eq!(lab.parents().len(), 1);
+        assert_eq!(lab.read("clean.urdf").as_deref(), Some(&clean_ours[..]));
+        assert_eq!(lab.read("marked.urdf").as_deref(), Some(&marked_ours[..]));
+        assert_eq!(lab.changes(), Vec::<String>::new());
+        for file in lab.lazy.overlay_files() {
+            let held = fs::read(lab.lazy.overlay.join(&file)).expect("overlay entry");
+            assert_eq!(
+                lab.read(&file).as_deref(),
+                Some(&held[..]),
+                "{file} of the overlay is not what the merge wrote"
+            );
+        }
+    };
+
+    merge(&mut lab);
+    lab.ok(&["branch", "merge", "abort"]);
+    as_it_was(&mut lab);
+
+    merge(&mut lab);
+    lab.write("marked.urdf", &urdf(40, &[(10, WRIST)]));
+    lab.ok(&["branch", "merge", "resolve", "marked.urdf"]);
+    lab.assert_resolved();
+    lab.ok(&["branch", "merge", "abort"]);
+    as_it_was(&mut lab);
+
+    merge(&mut lab);
+    lab.ok(&["branch", "merge", "resolve", "theirs", "marked.urdf"]);
+    lab.assert_resolved();
+    lab.ok(&["commit", "merge feature"]);
+    assert_eq!(lab.parents(), [main, feature]);
+    assert_eq!(lab.changes(), Vec::<String>::new());
+    lab.ok(&["push"]);
+    assert_eq!(
+        lab.fresh_clone_reads(&["clean.urdf", "marked.urdf"]),
+        [Some(clean_merged), Some(marked_theirs)]
+    );
+}
+
+/// One file of the comparison with a full checkout: what the revision the two branches
+/// share holds at the path, what `main` holds and what `feature` holds. `None` is no file.
+struct Case {
+    path: &'static str,
+    base: Option<Vec<u8>>,
+    ours: Option<Vec<u8>>,
+    theirs: Option<Vec<u8>>,
+}
+
+/// `count` lines `value_N: N`, each ended by `ending`, the given ones replaced.
+fn values(count: usize, ending: &str, edits: &[(usize, &str)]) -> Vec<u8> {
+    let mut text = String::new();
+    for line in 1..=count {
+        match edits.iter().find(|(at, _)| *at == line) {
+            Some((_, replacement)) => text.push_str(replacement),
+            None => text.push_str(&format!("value_{line}: {line}")),
+        }
+        text.push_str(ending);
+    }
+    text.into_bytes()
+}
+
+/// Every way two branches can have changed one file that a merge treats differently.
+fn merge_cases() -> Vec<Case> {
+    let case = |path, base: Option<Vec<u8>>, ours: Option<Vec<u8>>, theirs: Option<Vec<u8>>| Case {
+        path,
+        base,
+        ours,
+        theirs,
+    };
+    let robot = |edits: &[(usize, &str)]| Some(urdf(40, edits));
+    let with = |head: &[u8], rest: Vec<u8>| Some([head, &rest[..]].concat());
+    let png = b"\x89PNG\r\n\x1a\n";
+    // Text for more than the 4 KiB that decide whether a file is text, then bytes that are
+    // no text at all.
+    let late = |edits: &[(usize, &str)]| {
+        with(
+            &values(300, "\n", edits),
+            vec![0xFF, 0xFE, 0x00, 0xC0, b'\n'],
+        )
+    };
+    // A character of three bytes that starts on the last of those 4 KiB.
+    let straddling = |first: &str, last: &str| {
+        let mut text = format!("{first}\n");
+        while text.len() < 4095 - 17 {
+            text.push_str("filler filler ok\n");
+        }
+        text.push_str(&"x".repeat(4095 - text.len()));
+        text.push_str("\u{20ac}\n");
+        text.push_str(&String::from_utf8_lossy(&values(20, "\n", &[])));
+        text.push_str(last);
+        text.push('\n');
+        Some(text.into_bytes())
+    };
+    let script = |edits: &[(usize, &str)]| with(b"#!/bin/sh\n", values(20, "\n", edits));
+    vec![
+        case(
+            "different-lines.urdf",
+            robot(&[]),
+            robot(&[(3, SHOULDER)]),
+            robot(&[(30, WRIST)]),
+        ),
+        case(
+            "same-line.urdf",
+            robot(&[]),
+            robot(&[(10, ELBOW_OURS)]),
+            robot(&[(10, ELBOW_THEIRS)]),
+        ),
+        case(
+            "same-line-and-others.urdf",
+            robot(&[]),
+            robot(&[(3, SHOULDER), (10, ELBOW_OURS)]),
+            robot(&[(10, ELBOW_THEIRS), (30, WRIST)]),
+        ),
+        case(
+            "adjacent-lines.urdf",
+            robot(&[]),
+            robot(&[(10, ELBOW_OURS)]),
+            robot(&[(11, WRIST)]),
+        ),
+        case(
+            "identical-change.urdf",
+            robot(&[]),
+            robot(&[(10, ELBOW_OURS)]),
+            robot(&[(10, ELBOW_OURS)]),
+        ),
+        case(
+            "one-side-has-more.urdf",
+            robot(&[]),
+            robot(&[(3, SHOULDER), (10, ELBOW_OURS)]),
+            robot(&[(10, ELBOW_OURS)]),
+        ),
+        case(
+            "added-on-both.yaml",
+            None,
+            Some(b"a: 1\nb: 2\n".to_vec()),
+            Some(b"a: 1\nc: 3\n".to_vec()),
+        ),
+        case(
+            "added-the-same.yaml",
+            None,
+            Some(b"a: 1\nb: 2\n".to_vec()),
+            Some(b"a: 1\nb: 2\n".to_vec()),
+        ),
+        case("deleted-here.urdf", robot(&[]), None, robot(&[(30, WRIST)])),
+        case(
+            "deleted-there.urdf",
+            robot(&[]),
+            robot(&[(3, SHOULDER)]),
+            None,
+        ),
+        case(
+            "crlf.usda",
+            Some(values(40, "\r\n", &[])),
+            Some(values(40, "\r\n", &[(3, "ours: 3")])),
+            Some(values(40, "\r\n", &[(30, "theirs: 30")])),
+        ),
+        case(
+            "no-final-newline.yaml",
+            Some(b"a: 1\nb: 2\nc: 3\nd: 4\ne: 5\nf: 6\ng: 7".to_vec()),
+            Some(b"a: ours\nb: 2\nc: 3\nd: 4\ne: 5\nf: 6\ng: 7".to_vec()),
+            Some(b"a: 1\nb: 2\nc: 3\nd: 4\ne: 5\nf: 6\ng: theirs".to_vec()),
+        ),
+        case(
+            "binary.bin",
+            Some(bytes(140, 5000)),
+            Some(bytes(141, 5000)),
+            Some(bytes(142, 5000)),
+        ),
+        case(
+            "png-header.txt",
+            with(png, urdf(40, &[])),
+            with(png, urdf(40, &[(3, SHOULDER)])),
+            with(png, urdf(40, &[(30, WRIST)])),
+        ),
+        case(
+            "empty-here.txt",
+            robot(&[]),
+            Some(Vec::new()),
+            robot(&[(30, WRIST)]),
+        ),
+        case(
+            "empty-base.txt",
+            Some(Vec::new()),
+            Some(b"a: 1\n".to_vec()),
+            Some(b"b: 2\n".to_vec()),
+        ),
+        case(
+            "late-binary.txt",
+            late(&[]),
+            late(&[(3, "ours: 3")]),
+            late(&[(250, "theirs: 250")]),
+        ),
+        case(
+            "character-on-the-boundary.txt",
+            straddling("first", "last"),
+            straddling("first of ours", "last"),
+            straddling("first", "last of theirs"),
+        ),
+        case(
+            "script.sh",
+            script(&[]),
+            script(&[(2, "echo ours")]),
+            script(&[(18, "echo theirs")]),
+        ),
+        case(
+            "theirs-binary.dat",
+            robot(&[]),
+            robot(&[(3, SHOULDER)]),
+            Some(bytes(143, 2000)),
+        ),
+        case(
+            "ours-binary.dat",
+            robot(&[]),
+            Some(bytes(144, 2000)),
+            robot(&[(30, WRIST)]),
+        ),
+    ]
+}
+
+/// Whether the file is executable; `None` where there is none.
+fn executable(path: &Path) -> Option<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = fs::metadata(path).ok()?;
+    Some(metadata.permissions().mode() & 0o100 != 0)
+}
+
+// The same two branches are merged in a full checkout and in the lazy workspace. After the
+// merge, and again after every conflict was resolved to `theirs` and the merge committed,
+// each file reads the same in both, byte for byte, and the same files are in conflict. What
+// the lazy workspace then pushes is, in a fresh full checkout, what the full checkout that
+// merged has on disk, executable files included.
+//
+// One difference is pinned here: beside a file it leaves in conflict a full checkout writes
+// the versions it merged (`~mine`, `~theirs`, `~base`), and a lazy workspace writes none.
+fn a_lazy_merge_gives_what_a_full_checkout_gives(mode: Mode) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cases = merge_cases();
+    let seed: Vec<(&str, &[u8])> = cases
+        .iter()
+        .filter(|case| case.path != "script.sh")
+        .filter_map(|case| Some((case.path, case.base.as_deref()?)))
+        .collect();
+    let Some(mut lab) = Lab::seeded(mode, &seed) else {
+        return;
+    };
+    // The script is executable before the branches part.
+    let script = lab.author.join("script.sh");
+    let content = cases.iter().find(|case| case.path == "script.sh");
+    let content = content.and_then(|case| case.base.as_deref()).expect("case");
+    fs::write(&script, content).expect("write the script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+    lab.author_pushes(&[], "an executable script");
+    assert_eq!(executable(&script), Some(true));
+
+    fn side(
+        cases: &[Case],
+        side: fn(&Case) -> &Option<Vec<u8>>,
+    ) -> Vec<(&'static str, Option<&[u8]>)> {
+        cases
+            .iter()
+            .filter(|case| *side(case) != case.base)
+            .map(|case| (case.path, side(case).as_deref()))
+            .collect()
+    }
+    lab.author_ok(&["branch", "create", "feature"]);
+    lab.author_ok(&["branch", "switch", "feature"]);
+    lab.author_pushes(&side(&cases, |case| &case.theirs), "feature");
+    lab.author_ok(&["branch", "switch", "main"]);
+    lab.author_pushes(&side(&cases, |case| &case.ours), "main");
+
+    let on_disk = |lab: &Lab| -> Vec<Option<Vec<u8>>> {
+        cases
+            .iter()
+            .map(|case| fs::read(lab.author.join(case.path)).ok())
+            .collect()
+    };
+    let through_the_mount = |lab: &mut Lab| -> Vec<Option<Vec<u8>>> {
+        cases.iter().map(|case| lab.read(case.path)).collect()
+    };
+    let same = |lazy: &[Option<Vec<u8>>], full: &[Option<Vec<u8>>], when: &str| {
+        for (case, (lazy, full)) in cases.iter().zip(lazy.iter().zip(full)) {
+            let path = case.path;
+            assert_eq!(
+                lazy.as_deref().map(String::from_utf8_lossy),
+                full.as_deref().map(String::from_utf8_lossy),
+                "{path} {when}: the lazy workspace (left) and the full checkout (right)"
+            );
+            assert_eq!(lazy, full, "{path} {when}, byte for byte");
+        }
+    };
+
+    // The full checkout merges.
+    lab.author_ok(&["branch", "merge", "feature"]);
+    let full_conflicts = conflicts_in(&lab.author_ok(&["status"]));
+    let full_merged = on_disk(&lab);
+
+    // The lazy workspace merges the same two revisions.
+    lab.ok(&["sync"]);
+    lab.ok(&["branch", "merge", "feature"]);
+    let lazy_conflicts = lab.conflicts();
+    let lazy_merged = through_the_mount(&mut lab);
+
+    same(&lazy_merged, &full_merged, "after the merge");
+    assert_eq!(lazy_conflicts, full_conflicts);
+    // The cases are what their names say: these are in conflict, the others merged.
+    assert_eq!(
+        full_conflicts,
+        [
+            "added-on-both.yaml",
+            "adjacent-lines.urdf",
+            "binary.bin",
+            "deleted-here.urdf",
+            "deleted-there.urdf",
+            "empty-base.txt",
+            "empty-here.txt",
+            "ours-binary.dat",
+            "png-header.txt",
+            "same-line-and-others.urdf",
+            "same-line.urdf",
+            "theirs-binary.dat",
+        ]
+    );
+    let content = |path: &str| {
+        let index = cases
+            .iter()
+            .position(|case| case.path == path)
+            .expect("case");
+        String::from_utf8_lossy(lazy_merged[index].as_deref().unwrap_or_default()).into_owned()
+    };
+    assert!(content("same-line.urdf").contains("<<<<<<< ours\n"));
+    assert!(!content("different-lines.urdf").contains("<<<<<<<"));
+    assert!(content("different-lines.urdf").contains(SHOULDER));
+    assert!(content("different-lines.urdf").contains(WRIST));
+    assert!(content("late-binary.txt").contains('\u{fffd}'));
+
+    // What a full checkout writes beside a file in conflict, a lazy workspace does not.
+    let beside = |files: Vec<String>| -> Vec<String> {
+        files
+            .into_iter()
+            .filter(|name| name.contains('~'))
+            .collect()
+    };
+    let full_beside = beside(
+        fs::read_dir(&lab.author)
+            .expect("list the checkout")
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect(),
+    );
+    assert!(
+        full_beside.contains(&"same-line.urdf~theirs".to_owned()),
+        "{full_beside:?}"
+    );
+    assert_eq!(beside(lab.lazy.overlay_files()), Vec::<String>::new());
+    assert_eq!(lab.read("same-line.urdf~theirs"), None);
+
+    // Every conflict is resolved to the same side in both, and both commit.
+    let mut resolve = vec!["branch", "merge", "resolve", "theirs"];
+    resolve.extend(full_conflicts.iter().map(String::as_str));
+    lab.author_ok(&resolve);
+    lab.author_ok(&["commit", "merge feature"]);
+    lab.ok(&resolve);
+    lab.assert_resolved();
+    lab.ok(&["commit", "merge feature"]);
+    let full_committed = on_disk(&lab);
+    same(
+        &through_the_mount(&mut lab),
+        &full_committed,
+        "after the commit",
+    );
+    assert_eq!(lab.changes(), Vec::<String>::new());
+
+    // What the lazy workspace committed, as a full checkout of it has it.
+    lab.ok(&["push"]);
+    let clone = lab.base.join("full-clone");
+    let output = lore(&lab.base, &lab.base)
+        .args(["clone", &lab.url])
+        .arg(&clone)
+        .output()
+        .expect("run lore clone");
+    assert!(output.status.success(), "lore clone:\n{}", text(&output));
+    for (case, full) in cases.iter().zip(&full_committed) {
+        let path = case.path;
+        assert_eq!(
+            fs::read(clone.join(path)).ok(),
+            *full,
+            "{path} as the lazy workspace pushed it"
+        );
+        assert_eq!(
+            executable(&clone.join(path)),
+            executable(&lab.author.join(path)),
+            "{path}: executable"
+        );
+    }
+    assert_eq!(executable(&clone.join("script.sh")), Some(true));
+}
+
 // A file that is open through the mount while a merge would change what it reads: the
 // merge is refused, naming it, and nothing has changed. A file the merge leaves alone stays
 // open and reads on across it.
@@ -1401,4 +2183,46 @@ fn a_read_only_mount_refuses_to_merge() {
             "{command:?}: {refusal}"
         );
     }
+}
+
+// A file both sides edited is rewritten by the merge that merges it line by line, and put
+// back by the abort of that merge: each is refused while the file is open through the
+// mount, names it and changes nothing.
+#[test]
+fn a_text_merge_is_refused_while_the_file_it_rewrites_is_open() {
+    let Some((mut lab, [ours, _theirs, marked], [main, _feature])) = text_branches(Mode::Live)
+    else {
+        return;
+    };
+    let open = fs::File::open(lab.lazy.view.join("robot.urdf")).expect("open");
+    let refusal = lab.refused(&["branch", "merge", "feature"]);
+    assert!(
+        refusal.contains("Files open through the mount would change with the merge: robot.urdf"),
+        "{refusal}"
+    );
+    assert!(refusal.contains("Nothing was changed"), "{refusal}");
+    lab.assert_no_merge();
+    assert_eq!(lab.revision(), main);
+    assert_eq!(lab.changes(), Vec::<String>::new());
+    drop(open);
+    assert_eq!(lab.read("robot.urdf").as_deref(), Some(&ours[..]));
+
+    lab.ok(&["branch", "merge", "feature"]);
+    assert_eq!(lab.conflicts(), ["robot.urdf"]);
+    assert_eq!(lab.read("robot.urdf").as_deref(), Some(&marked[..]));
+    let open = fs::File::open(lab.lazy.view.join("robot.urdf")).expect("open");
+    let refusal = lab.refused(&["branch", "merge", "abort"]);
+    assert!(
+        refusal.contains("Files open through the mount would change when the merge is aborted")
+            && refusal.contains("robot.urdf"),
+        "{refusal}"
+    );
+    assert_eq!(lab.conflicts(), ["robot.urdf"]);
+    drop(open);
+    assert_eq!(lab.read("robot.urdf").as_deref(), Some(&marked[..]));
+
+    lab.ok(&["branch", "merge", "abort"]);
+    lab.assert_no_merge();
+    assert_eq!(lab.read("robot.urdf").as_deref(), Some(&ours[..]));
+    assert_eq!(lab.changes(), Vec::<String>::new());
 }
