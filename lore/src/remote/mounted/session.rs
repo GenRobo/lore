@@ -275,9 +275,17 @@ async fn execute(
     message: MessageToServer,
 ) -> io::Result<()> {
     let (frames, mut pending) = mpsc::channel(2);
+    // The errors the command has logged for its caller: see `call::mounted_call`.
+    let told = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let errors = told.clone();
     let callback: LoreEventCallback = Some(Box::new(move |event| {
         if matches!(event, LoreEvent::End(_)) || frames.is_closed() {
             return;
+        }
+        if let LoreEvent::Log(log) = event
+            && log.level == LoreLogLevel::Error
+        {
+            errors.lock().push(log.message.to_string());
         }
         let frame = encode(&BorrowedEvent::Event(event), EVENT_LIMIT);
         // Events are emitted synchronously from the multi-threaded runtime. Hold at most
@@ -300,6 +308,7 @@ async fn execute(
     let command = Box::pin(crate::call::mounted_scope(
         owner,
         fence,
+        told,
         message.invoke(callback),
     ));
     let (status, stream) = tokio::join!(command, forward);

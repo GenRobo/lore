@@ -48,6 +48,8 @@ struct MountedCommand {
     /// pushes revisions) needs no agreement with the provider about what the filesystem
     /// holds.
     fence: Option<repository::served::Fence>,
+    /// The errors the command has logged for its caller so far.
+    told: Arc<parking_lot::Mutex<Vec<String>>>,
 }
 
 #[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
@@ -61,14 +63,44 @@ tokio::task_local! {
 pub(crate) async fn mounted_scope<F: Future>(
     owner: Arc<repository::served::Owner>,
     fence: Option<repository::served::Fence>,
+    told: Arc<parking_lot::Mutex<Vec<String>>>,
     command: F,
 ) -> F::Output {
     let provider = owner.provider.clone();
     repository::served::scope(
         provider,
-        MOUNTED.scope(MountedCommand { owner, fence }, command),
+        MOUNTED.scope(MountedCommand { owner, fence, told }, command),
     )
     .await
+}
+
+/// What to tell the caller of a command that failed as not authenticated: that the login the
+/// owner runs on has expired or is missing, and the command that renews it. `None` after
+/// any other failure, and where the login is good: what is refused then is the grant.
+#[cfg(all(feature = "vfs", any(windows, target_os = "linux")))]
+async fn login_to_renew(
+    repository: &RepositoryContext,
+    detail: &LoreErrorDetail,
+) -> Option<String> {
+    let refused = lore_base::error::NotAuthenticated;
+    // A command may wrap the refusal in an error of its own, which keeps its text.
+    if detail.error_code != FfiError::ffi_code(&refused)
+        && !detail.message.as_str().contains(&refused.to_string())
+    {
+        return None;
+    }
+    match repository.remote_status().await {
+        repository::RemoteStatus::Connected(remote) => remote
+            .login_problem()
+            .await
+            .map(|problem| problem.describe(remote.remote_url())),
+        _ => repository.configured_remote_url().map(|remote_url| {
+            format!(
+                "The login for {remote_url} has expired or is missing: log in with `lore auth \
+                 login {remote_url}`"
+            )
+        }),
+    }
 }
 
 /// Tells the provider when a command ends without the provider having brought its
@@ -110,7 +142,7 @@ where
 {
     use repository::served::Refusal;
 
-    let MountedCommand { owner, fence } = mounted;
+    let MountedCommand { owner, fence, told } = mounted;
     LORE_CONTEXT
         .scope(execution, async move {
             let result = async {
@@ -173,10 +205,17 @@ where
                 Ok::<_, RepositoryError>(detail)
             }
             .await;
-            execution_context()
-                .dispatcher
-                .complete(result.unwrap_or_else(|err| LoreErrorDetail::from_error(&err)))
-                .await
+            let detail = result.unwrap_or_else(|err| LoreErrorDetail::from_error(&err));
+            // The transport says that a login has expired once a second at most, to whoever
+            // was running then: a kernel request, or the command before this one. A command
+            // that failed for it tells its own caller, once.
+            if let Some(renew) = login_to_renew(&owner.repository, &detail).await {
+                let said = told.lock().contains(&renew);
+                if !said {
+                    lore_revision::lore_error!("{renew}");
+                }
+            }
+            execution_context().dispatcher.complete(detail).await
         })
         .await
 }
