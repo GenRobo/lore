@@ -48,10 +48,12 @@ use tower::Service;
 use tower::ServiceBuilder;
 use url::Url;
 
+use crate::auth::exchange::RENEW_TIMEOUT;
 use crate::auth::exchange::auth_exchange;
 use crate::auth::exchange::auth_exchange_custom_resource;
-use crate::auth::exchange::is_token_live;
+use crate::auth::exchange::is_expired;
 use crate::auth::exchange::renew_authorization;
+use crate::auth::exchange::token_expiry;
 use crate::connection::CALL_RETRY_MAX_ATTEMPTS;
 use crate::connection::CALL_RETRY_MAX_DELAY;
 use crate::connection::CALL_RETRY_START_DELAY;
@@ -108,15 +110,56 @@ enum AuthScope {
     Resource(String),
 }
 
+impl AuthScope {
+    async fn exchange(
+        &self,
+        auth_url: &str,
+        remote_domain: &str,
+        identity: &str,
+    ) -> (String, String, String) {
+        match self {
+            Self::Repository(repository) => {
+                auth_exchange(auth_url, remote_domain, identity, *repository).await
+            }
+            Self::Resource(resource) => {
+                auth_exchange_custom_resource(auth_url, remote_domain, identity, resource).await
+            }
+            Self::None => (String::new(), String::new(), String::new()),
+        }
+    }
+}
+
+/// A connection keeps its original identity and resource across renewals. Serialize exchanges
+/// for this binding so a slow periodic refresh cannot overwrite a newer on-demand result.
+#[derive(Default)]
+struct BoundExchange {
+    auth_url: String,
+    identity: String,
+    scope: AuthScope,
+    lock: Mutex<()>,
+}
+
+impl BoundExchange {
+    async fn tokens(&self, remote_domain: &str) -> (String, String, String) {
+        // Only the initial exchange may select an identity from the store.
+        if self.identity.is_empty() {
+            return (String::new(), String::new(), String::new());
+        }
+        self.scope
+            .exchange(&self.auth_url, remote_domain, &self.identity)
+            .await
+    }
+}
+
 #[derive(Default)]
 pub struct GRPCAuth {
     pub remote_domain: String,
     pub authentication_token: String,
     pub authorization_token: String,
     pub refresher: Option<JoinHandle<()>>,
-    auth_url: String,
-    identity: String,
-    scope: AuthScope,
+    authentication_expires: u64,
+    authorization_expires: u64,
+    exchange: Arc<BoundExchange>,
 }
 
 impl GRPCAuth {
@@ -124,30 +167,38 @@ impl GRPCAuth {
         auth_url: &str,
         remote_domain: &str,
         identity: &str,
-        repository: RepositoryId,
+        scope: AuthScope,
     ) -> Arc<parking_lot::RwLock<Self>> {
         let remote_domain = remote_domain.to_string();
 
         let (authentication_token, authorization_token, resolved_identity) =
-            auth_exchange(auth_url, &remote_domain, identity, repository).await;
+            scope.exchange(auth_url, &remote_domain, identity).await;
 
+        let exchange = Arc::new(BoundExchange {
+            auth_url: auth_url.to_string(),
+            identity: if identity.is_empty() {
+                resolved_identity
+            } else {
+                identity.to_string()
+            },
+            scope,
+            lock: Mutex::new(()),
+        });
         let auth = Arc::new(parking_lot::RwLock::new(GRPCAuth {
             remote_domain: remote_domain.clone(),
+            authentication_expires: token_expiry(&authentication_token).unwrap_or_default(),
+            authorization_expires: token_expiry(&authorization_token).unwrap_or_default(),
             authentication_token,
             authorization_token,
             refresher: None,
-            auth_url: auth_url.to_string(),
-            identity: resolved_identity.clone(),
-            scope: AuthScope::Repository(repository),
+            exchange: exchange.clone(),
         }));
 
         let auth_ref = Arc::downgrade(&auth);
         let refresher = Some(lore_spawn!(grpc_auth_refresher(
             auth_ref,
-            auth_url.to_string(),
+            exchange,
             remote_domain,
-            resolved_identity,
-            repository,
         )));
 
         {
@@ -158,45 +209,52 @@ impl GRPCAuth {
         auth
     }
 
-    /// Builds a `GRPCAuth` whose authorization token is scoped to an arbitrary
-    /// caller-supplied resource identifier. Used for endpoints whose authz
-    /// model is not repository-based.
-    async fn new_for_custom_resource(
-        auth_url: &str,
-        remote_domain: &str,
-        identity: &str,
-        resource_id: &str,
-    ) -> Arc<parking_lot::RwLock<Self>> {
-        let remote_domain = remote_domain.to_string();
-
-        let (authentication_token, authorization_token, resolved_identity) =
-            auth_exchange_custom_resource(auth_url, &remote_domain, identity, resource_id).await;
-
-        let auth = Arc::new(parking_lot::RwLock::new(GRPCAuth {
-            remote_domain: remote_domain.clone(),
-            authentication_token,
-            authorization_token,
-            refresher: None,
-            auth_url: auth_url.to_string(),
-            identity: resolved_identity.clone(),
-            scope: AuthScope::Resource(resource_id.to_string()),
-        }));
-
-        let auth_ref = Arc::downgrade(&auth);
-        let refresher = Some(lore_spawn!(grpc_auth_refresher_custom_resource(
-            auth_ref,
-            auth_url.to_string(),
-            remote_domain,
-            resolved_identity,
-            resource_id.to_string(),
-        )));
-
-        {
-            let mut auth = auth.write();
-            auth.refresher = refresher;
+    fn set_tokens(&mut self, authentication: String, authorization: String) {
+        if self.authentication_token != authentication {
+            self.authentication_expires = token_expiry(&authentication).unwrap_or_default();
+            self.authentication_token = authentication;
         }
+        if self.authorization_token != authorization {
+            self.authorization_expires = token_expiry(&authorization).unwrap_or_default();
+            self.authorization_token = authorization;
+        }
+    }
 
-        auth
+    // Repository discovery uses the login itself. Revision operations use a scoped grant.
+    fn rpc_token_expired(&self) -> bool {
+        match &self.exchange.scope {
+            AuthScope::Repository(id) if id.is_zero() => is_expired(self.authentication_expires),
+            _ => is_expired(self.authorization_expires),
+        }
+    }
+
+    /// Read the new login before issuing an RPC, never by replaying a mutation.
+    async fn prepare_rpc(auth: &GRPCAuthRef) -> Result<(), ProtocolError> {
+        let (exchange, domain) = {
+            let current = auth.read();
+            if current.exchange.auth_url.is_empty() || !current.rpc_token_expired() {
+                return Ok(());
+            }
+            (current.exchange.clone(), current.remote_domain.clone())
+        };
+        tokio::time::timeout(RENEW_TIMEOUT, async {
+            let _guard = exchange.lock.lock().await;
+            if !auth.read().rpc_token_expired() {
+                return Ok(());
+            }
+            let (authentication, authorization, _) = exchange.tokens(&domain).await;
+            let mut current = auth.write();
+            current.set_tokens(authentication, authorization);
+            if is_expired(current.authentication_expires) {
+                Err(ProtocolError::from(lore_base::error::NotAuthenticated))
+            } else if current.rpc_token_expired() {
+                Err(ProtocolError::from(lore_base::error::NotAuthorized))
+            } else {
+                Ok(())
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err(ProtocolError::from(lore_base::error::NotAuthorized)))
     }
 
     /// Replace `expired`, an authorization token a server reported expired, with a new one from
@@ -205,50 +263,27 @@ impl GRPCAuth {
     /// timeout, when the exchange yields no token, because the identity or its grant has lapsed,
     /// or no live one.
     pub async fn renew(auth: &GRPCAuthRef, expired: &str) -> Result<(), ProtocolError> {
-        let (auth_url, remote_domain, identity, scope) = {
+        let (exchange, domain) = {
             let current = auth.read();
-            if current.authorization_token != expired && is_token_live(&current.authorization_token)
-            {
-                return Ok(());
-            }
-            (
-                current.auth_url.clone(),
-                current.remote_domain.clone(),
-                current.identity.clone(),
-                current.scope.clone(),
-            )
+            (current.exchange.clone(), current.remote_domain.clone())
         };
-
-        let (authentication_token, authorization_token) = renew_authorization(expired, || {
-            let (auth_url, remote_domain, identity, scope) = (
-                auth_url.clone(),
-                remote_domain.clone(),
-                identity.clone(),
-                scope.clone(),
-            );
-            async move {
-                match scope {
-                    AuthScope::Repository(repository) => {
-                        auth_exchange(&auth_url, &remote_domain, &identity, repository).await
-                    }
-                    AuthScope::Resource(resource) => {
-                        auth_exchange_custom_resource(
-                            &auth_url,
-                            &remote_domain,
-                            &identity,
-                            &resource,
-                        )
-                        .await
-                    }
-                    AuthScope::None => (String::new(), String::new(), identity),
+        tokio::time::timeout(RENEW_TIMEOUT, async {
+            let _guard = exchange.lock.lock().await;
+            {
+                let current = auth.read();
+                if current.authorization_token != expired
+                    && !is_expired(current.authorization_expires)
+                {
+                    return Ok(());
                 }
             }
+            let (authentication, authorization) =
+                renew_authorization(expired, || exchange.tokens(&domain)).await?;
+            auth.write().set_tokens(authentication, authorization);
+            Ok(())
         })
-        .await?;
-        let mut current = auth.write();
-        current.authentication_token = authentication_token;
-        current.authorization_token = authorization_token;
-        Ok(())
+        .await
+        .unwrap_or_else(|_| Err(ProtocolError::from(lore_base::error::NotAuthorized)))
     }
 }
 
@@ -256,10 +291,8 @@ pub type GRPCAuthRef = Arc<parking_lot::RwLock<GRPCAuth>>;
 
 async fn grpc_auth_refresher(
     auth: Weak<parking_lot::RwLock<GRPCAuth>>,
-    auth_url: String,
+    exchange: Arc<BoundExchange>,
     remote_domain: String,
-    identity: String,
-    repository: RepositoryId,
 ) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -269,35 +302,12 @@ async fn grpc_auth_refresher(
             return;
         };
 
-        let (authentication_token, authorization_token, _) =
-            auth_exchange(&auth_url, &remote_domain, &identity, repository).await;
-
-        let mut auth = auth.write();
-        auth.authentication_token = authentication_token;
-        auth.authorization_token = authorization_token;
-    }
-}
-
-async fn grpc_auth_refresher_custom_resource(
-    auth: Weak<parking_lot::RwLock<GRPCAuth>>,
-    auth_url: String,
-    remote_domain: String,
-    identity: String,
-    resource_id: String,
-) {
-    loop {
-        tokio::time::sleep(Duration::from_secs(60)).await;
-
-        let Some(auth) = auth.upgrade() else {
-            return;
-        };
-
-        let (authentication_token, authorization_token, _) =
-            auth_exchange_custom_resource(&auth_url, &remote_domain, &identity, &resource_id).await;
-
-        let mut auth = auth.write();
-        auth.authentication_token = authentication_token;
-        auth.authorization_token = authorization_token;
+        let _guard = exchange.lock.lock().await;
+        if let Ok((authentication, authorization, _)) =
+            tokio::time::timeout(RENEW_TIMEOUT, exchange.tokens(&remote_domain)).await
+        {
+            auth.write().set_tokens(authentication, authorization);
+        }
     }
 }
 
@@ -572,7 +582,7 @@ impl GRPCConnection {
             auth_url,
             self.remote_url.host_str().unwrap_or_default(),
             identity,
-            repository,
+            AuthScope::Repository(repository),
         )
         .await;
 
@@ -600,11 +610,11 @@ impl GRPCConnection {
             return auth.clone();
         }
 
-        let auth = GRPCAuth::new_for_custom_resource(
+        let auth = GRPCAuth::new(
             auth_url,
             self.remote_url.host_str().unwrap_or_default(),
             identity,
-            resource,
+            AuthScope::Resource(resource.to_string()),
         )
         .await;
 

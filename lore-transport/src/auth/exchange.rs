@@ -198,10 +198,19 @@ const RENEW_START_BACKOFF_MS: u64 = 250;
 const RENEW_MAX_BACKOFF_MS: u64 = 2_000;
 const RENEW_MAX_ATTEMPTS: usize = 12;
 
+/// JWT expiry in the milliseconds used by `is_expired`. This is only a scheduling hint;
+/// deciding whether the token authorizes a request is the server's job.
+pub(crate) fn token_expiry(token: &str) -> Option<u64> {
+    insecure_decode_token(token)
+        .ok()?
+        .claims
+        .expires
+        .checked_mul(1000)
+}
+
 /// Whether `token` is a JWT whose expiry has not passed on this client's clock.
 pub fn is_token_live(token: &str) -> bool {
-    lore_credential::user_info_from_token(token.to_string())
-        .is_some_and(|info| !is_expired(info.expires))
+    token_expiry(token).is_some_and(|expires| !is_expired(expires))
 }
 
 /// Exchange again until `exchange` yields an authorization token that is live and is not

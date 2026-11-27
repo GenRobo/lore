@@ -18,6 +18,7 @@ use tokio_stream::StreamExt;
 use super::AuthorizedService;
 use super::AuthzInterceptor;
 use super::Channel;
+use super::GRPCAuth;
 use super::GRPCAuthRef;
 use super::REVISION_LIST_STRATEGY_HEADER;
 use super::RequestScopedCounter;
@@ -35,20 +36,32 @@ use crate::types::RevisionListStart;
 #[derive(Clone)]
 pub struct RevisionService {
     client: RevisionServiceClient<AuthorizedService>,
+    auth: GRPCAuthRef,
     repository: RepositoryId,
     pub request_inflight: Arc<AtomicU64>,
 }
 
 impl RevisionService {
     pub fn new(channel: Channel, repository: RepositoryId, auth: GRPCAuthRef) -> Self {
-        let client =
-            RevisionServiceClient::with_interceptor(channel, AuthzInterceptor { repository, auth });
+        let client = RevisionServiceClient::with_interceptor(
+            channel,
+            AuthzInterceptor {
+                repository,
+                auth: auth.clone(),
+            },
+        );
 
         Self {
             client,
+            auth,
             repository,
             request_inflight: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    async fn client(&self) -> Result<RevisionServiceClient<AuthorizedService>, ProtocolError> {
+        GRPCAuth::prepare_rpc(&self.auth).await?;
+        Ok(self.client.clone())
     }
 
     pub async fn branch_create(
@@ -72,7 +85,7 @@ impl RevisionService {
                 stack: stack.iter().map(model_v1::BranchPoint::from).collect(),
             };
 
-            let mut client = self.client.clone();
+            let mut client = self.client().await?;
 
             match client.branch_create(request).await {
                 Ok(response) => {
@@ -98,7 +111,7 @@ impl RevisionService {
         let _response = loop {
             let request = revision_v1::BranchDeleteRequest { id: branch.into() };
 
-            let mut client = self.client.clone();
+            let mut client = self.client().await?;
 
             match client.branch_delete(request).await {
                 Ok(response) => {
@@ -124,7 +137,7 @@ impl RevisionService {
                 include_deleted: false,
             };
 
-            let mut client = self.client.clone();
+            let mut client = self.client().await?;
 
             match client.branch_list(request).await {
                 Ok(response) => {
@@ -181,7 +194,7 @@ impl RevisionService {
             };
             let request = revision_v1::BranchGetRequest { query: Some(query) };
 
-            let mut client = self.client.clone();
+            let mut client = self.client().await?;
 
             match client.branch_get(request).await {
                 Ok(response) => match response.into_inner().branch {
@@ -240,7 +253,7 @@ impl RevisionService {
                 fast_forward_merge,
             };
 
-            let mut client = self.client.clone();
+            let mut client = self.client().await?;
             match client.branch_push(request).await {
                 Ok(response) => {
                     break response.into_inner();
@@ -282,7 +295,7 @@ impl RevisionService {
             };
             let request = revision_v1::RevisionListRequest { start: Some(start) };
 
-            let mut client = self.client.clone();
+            let mut client = self.client().await?;
 
             match client.revision_list(request).await {
                 Ok(response) => {
@@ -326,7 +339,7 @@ impl RevisionService {
         let response = loop {
             let request = revision_v1::BranchMetadataGetRequest { id: branch.into() };
 
-            let mut client = self.client.clone();
+            let mut client = self.client().await?;
 
             match client.branch_metadata_get(request).await {
                 Ok(response) => {
@@ -358,7 +371,7 @@ impl RevisionService {
                 updated: new.into(),
             };
 
-            let mut client = self.client.clone();
+            let mut client = self.client().await?;
 
             match client.branch_metadata_set(request).await {
                 Ok(response) => {

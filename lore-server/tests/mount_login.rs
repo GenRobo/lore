@@ -60,6 +60,7 @@ use support::client_environment;
 use support::connect;
 use support::deploy;
 use support::developer;
+use support::exchange_policy;
 use support::grid_token;
 use support::set_exchange_policy;
 use support::store_identity;
@@ -405,6 +406,76 @@ fn log_in_again_in_another_process(auth_url: &str, identity: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn first_branch_create_after_another_process_logs_in_uses_the_fresh_login() {
+    client_environment();
+    let origin = runtime().block_on(Origin::start());
+    let remote = format!("grpc://127.0.0.1:{}", origin.port);
+    let repository: RepositoryId = rand::random();
+    runtime().block_on(origin.seed(repository, "writer-login"));
+    let identity = "writer-login";
+    let (execution, _) = client(identity);
+
+    runtime().block_on(LORE_CONTEXT.scope(execution, async {
+        set_exchange_policy(&origin.broker.url, |policy| policy.ttl = 600);
+        let login = grid_token(
+            identity,
+            "github",
+            false,
+            &[("urc-*", &["read", "write"])],
+            LOGIN_TTL,
+        );
+        store_identity(&origin.broker.url, identity, &login).await;
+
+        // Push keeps two gRPC clients: revision writes use a scoped grant; repository
+        // metadata lookup uses the login. Neither may need the minute refresher.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let connection = connect(&remote, identity, repository).await;
+            let catalog = connection.repository().await.expect("repository service");
+            let metadata = catalog
+                .query(Some(repository), None)
+                .await
+                .expect("metadata with original login");
+            let revision = connection
+                .revision(repository)
+                .await
+                .expect("revision service");
+            revision
+                .branch_create(rand::random(), "before", "", identity, &[])
+                .await
+                .expect("write with the original login");
+            let issued = exchange_policy(&origin.broker.url).issued;
+            tokio::time::sleep(Duration::from_secs(LOGIN_TTL + 1)).await;
+            log_in_again_in_another_process(&origin.broker.url, identity);
+
+            // No sync, merge, reconnect, or retry between the login and this mutation.
+            let branch = rand::random();
+            revision
+                .branch_create(branch, "after", "", identity, &[])
+                .await
+                .expect("the first write after login");
+            // The verifier allows clock leeway. A write accepted with the old session token
+            // inside that window is not evidence that this process picked up the login.
+            assert_eq!(exchange_policy(&origin.broker.url).issued, issued + 1);
+            let visible = catalog
+                .query(Some(repository), None)
+                .await
+                .expect("metadata with fresh login");
+            assert_eq!(visible.metadata, metadata.metadata);
+            assert_eq!(
+                revision
+                    .branch_query(None, Some("after"))
+                    .await
+                    .expect("remote branch")
+                    .id,
+                branch
+            );
+        })
+        .await
+        .expect("the writer must not wait for the periodic refresh");
+    }));
 }
 
 #[test]

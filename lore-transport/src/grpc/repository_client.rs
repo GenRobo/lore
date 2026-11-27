@@ -11,6 +11,7 @@ use tokio_stream::StreamExt;
 use super::AuthenticatedService;
 use super::AuthnInterceptor;
 use super::Channel;
+use super::GRPCAuth;
 use super::GRPCAuthRef;
 use super::grpc_retry;
 use super::handle_error;
@@ -21,13 +22,22 @@ use crate::types::RepositoryData;
 #[derive(Clone)]
 pub struct RepositoryService {
     client: RepositoryServiceClient<AuthenticatedService>,
+    auth: GRPCAuthRef,
 }
 
 impl RepositoryService {
     pub fn new(channel: Channel, auth: GRPCAuthRef) -> Self {
-        let client = RepositoryServiceClient::with_interceptor(channel, AuthnInterceptor { auth });
+        let client = RepositoryServiceClient::with_interceptor(
+            channel,
+            AuthnInterceptor { auth: auth.clone() },
+        );
 
-        Self { client }
+        Self { client, auth }
+    }
+
+    async fn client(&self) -> Result<RepositoryServiceClient<AuthenticatedService>, ProtocolError> {
+        GRPCAuth::prepare_rpc(&self.auth).await?;
+        Ok(self.client.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -52,7 +62,7 @@ impl RepositoryService {
                 creator: Some(creator.to_string()),
             };
 
-            let mut client = self.client.clone();
+            let mut client = self.client().await?;
 
             match client.repository_create(request).await {
                 Ok(response) => {
@@ -79,7 +89,7 @@ impl RepositoryService {
         let _response = loop {
             let request = repository_v1::RepositoryDeleteRequest { id: id.into() };
 
-            let mut client = self.client.clone();
+            let mut client = self.client().await?;
 
             match client.repository_delete(request).await {
                 Ok(response) => {
@@ -116,7 +126,7 @@ impl RepositoryService {
             };
             let request = repository_v1::RepositoryGetRequest { query: Some(query) };
 
-            let mut client = self.client.clone();
+            let mut client = self.client().await?;
 
             match client.repository_get(request).await {
                 Ok(response) => {
@@ -144,7 +154,7 @@ impl RepositoryService {
         let repositories = loop {
             let request = repository_v1::RepositoryListRequest { creator: None };
 
-            let mut client = self.client.clone();
+            let mut client = self.client().await?;
 
             match client.repository_list(request).await {
                 Ok(response) => {
@@ -188,7 +198,7 @@ impl RepositoryService {
         let response = loop {
             let request = repository_v1::RepositoryMetadataGetRequest { id: id.into() };
 
-            let mut client = self.client.clone();
+            let mut client = self.client().await?;
 
             match client.repository_metadata_get(request).await {
                 Ok(response) => {
@@ -217,7 +227,7 @@ impl RepositoryService {
                 updated: new.into(),
             };
 
-            let mut client = self.client.clone();
+            let mut client = self.client().await?;
 
             match client.repository_metadata_set(request).await {
                 Ok(response) => {
