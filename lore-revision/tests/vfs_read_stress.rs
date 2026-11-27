@@ -340,6 +340,13 @@ mod tests {
         dyn Fn(&Address, Fragment, Bytes) -> Result<(Fragment, Bytes), ProtocolError> + Send + Sync,
     >;
 
+    /// A single in-process fetch can be held at an await point and released by the test.
+    #[cfg(target_os = "linux")]
+    struct PendingFetch {
+        arrived: std::sync::mpsc::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    }
+
     /// The remote: serves fragments out of the origin's store, optionally late and tampered with.
     struct OriginStorage {
         store: Arc<dyn ImmutableStore>,
@@ -349,6 +356,8 @@ mod tests {
         jitter: bool,
         gets: AtomicU64,
         tamper: Mutex<Option<Tamper>>,
+        #[cfg(target_os = "linux")]
+        pending: Mutex<Option<PendingFetch>>,
     }
 
     fn unserved(what: &str) -> ProtocolError {
@@ -375,6 +384,14 @@ mod tests {
             address: &Address,
         ) -> Result<(Fragment, Bytes), ProtocolError> {
             let count = self.gets.fetch_add(1, Ordering::Relaxed);
+            #[cfg(target_os = "linux")]
+            {
+                let pending = self.pending.lock().take();
+                if let Some(pending) = pending {
+                    let _ = pending.arrived.send(());
+                    let _ = pending.release.await;
+                }
+            }
             let found = match self
                 .store
                 .clone()
@@ -544,6 +561,8 @@ mod tests {
             jitter,
             gets: AtomicU64::new(0),
             tamper: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            pending: Mutex::new(None),
         });
         lore_transport::connection::add(
             &scheme,
@@ -1388,6 +1407,73 @@ mod tests {
         );
         let bytes = std::fs::read(root.join("tiny.txt")).expect("tiny.txt reads");
         assert_eq!(bytes, origin.file("tiny.txt"));
+    }
+
+    /// One worker makes the scheduling dependency observable with one legitimate cold
+    /// read. Nothing outside this temporary mount or the in-process origin is contacted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overlay_reads_while_one_projected_fetch_is_pending() {
+        use std::os::unix::fs::FileExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+
+        use lore_revision::vfs::fuse::LoreFuse;
+
+        if !fuse_available() {
+            return;
+        }
+        let origin = build_origin();
+        let reader = cold_reader(&origin, false, false);
+        let overlay = generate_tempdir();
+        let mountpoint = generate_tempdir();
+        let local = b"already in the overlay\n";
+        std::fs::write(overlay.path().join("local.txt"), local).expect("seed overlay");
+        let fuse = LoreFuse::new(
+            reader.repository.clone(),
+            reader.state.clone(),
+            None,
+            Some(overlay.path().to_path_buf()),
+            origin.execution.clone(),
+        );
+        let mut config = fuser::Config::default();
+        config.n_threads = Some(1);
+        let _session = fuser::Session::new(fuse, mountpoint.path(), &config)
+            .expect("mount temporary test directory")
+            .spawn()
+            .expect("start single FUSE worker");
+
+        // Open before holding the fetch: it is a data read, not a lookup, that must yield.
+        let root = mountpoint.path();
+        let name = "assets/c.bin";
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(root.join(name))
+            .expect("open projected file");
+        std::thread::scope(|scope| {
+            let (arrived, fetching) = mpsc::channel();
+            let (resume, release) = tokio::sync::oneshot::channel();
+            *reader.storage.pending.lock() = Some(PendingFetch { arrived, release });
+            let remote = scope.spawn(|| {
+                let mut bytes = [0; 4096];
+                file.read_exact_at(&mut bytes, 0).map(|()| bytes)
+            });
+            let within = Duration::from_secs(5);
+            fetching.recv_timeout(within).expect("fetch reached origin");
+            let (done, answer) = mpsc::channel();
+            scope.spawn(move || {
+                let _ = done.send(std::fs::read(root.join("local.txt")));
+            });
+            let answer = answer.recv_timeout(within);
+            let still_fetching = !remote.is_finished();
+            // Release before asserting so a regression cannot strand the single worker.
+            let _ = resume.send(());
+            assert_eq!(answer.expect("overlay read was held up").unwrap(), local);
+            assert!(still_fetching, "the cold read should still need the origin");
+            let bytes = remote.join().expect("reader").expect("projected read");
+            assert_eq!(bytes.as_slice(), &origin.file(name)[..bytes.len()]);
+        });
     }
 
     /// Opening a projected file for writing copies it into the overlay first. When that copy

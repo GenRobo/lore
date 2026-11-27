@@ -26,7 +26,6 @@ use std::io::Write;
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -73,6 +72,7 @@ use lore_base::fs::lock::FSLock;
 use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::runtime::runtime;
+use parking_lot::Condvar;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 
@@ -126,6 +126,12 @@ const TRANSPORT_HEADROOM: Duration = Duration::from_secs(2);
 /// without waiting is asked again in full.
 const FAILED_READ_STANDS: Duration = Duration::from_secs(1);
 
+/// How long a read-only request may keep its FUSE worker before handing off the reply.
+const WORKER_WAIT: Duration = Duration::from_millis(20);
+/// Per-mount bound on requests waiting on threads of their own. Further requests stay
+/// on their FUSE worker, with the same deadline.
+const LATE_REQUESTS: usize = 256;
+
 fn read_timeout() -> Duration {
     std::env::var(READ_TIMEOUT_ENV)
         .ok()
@@ -151,6 +157,24 @@ impl<E: std::fmt::Display> std::fmt::Display for Unserved<E> {
                 "the server did not answer within {} s ({READ_TIMEOUT_ENV})",
                 bound.as_secs()
             ),
+        }
+    }
+}
+
+/// Await the same scoped request on either side of a handoff. The deadline never restarts.
+fn wait_for<T: Send + 'static, E: Send + 'static>(
+    mut work: BoxFuture<'static, Result<T, E>>,
+    until: Instant,
+    bound: Duration,
+) -> Result<T, Unserved<E>> {
+    let answer =
+        runtime().block_on(async { tokio::time::timeout_at(until.into(), work.as_mut()).await });
+    match answer {
+        Ok(answer) => answer.map_err(Unserved::Failed),
+        Err(_) => {
+            // Do not abandon a command half written on a stream shared by other requests.
+            drop(lore_spawn!(work));
+            Err(Unserved::Unanswered(bound))
         }
     }
 }
@@ -250,9 +274,6 @@ pub struct LoreFuse {
     command_wait: Duration,
     /// How long one kernel request waits for the server: see [`READ_TIMEOUT`].
     read_timeout: Duration,
-    /// Until when the last failed read of a file stands for the reads that follow it, by
-    /// inode: see [`FAILED_READ_STANDS`].
-    read_failures: Mutex<HashMap<u64, Instant>>,
     /// Kernel mount options applied when the mount is established.
     mount_options: VfsMountOptions,
 }
@@ -271,10 +292,8 @@ struct Mutation<'a> {
 
 struct FuseWorkspace {
     projection: Mutex<Projection>,
-    /// Held shared by a callback from the moment it reads the projection or the overlay
-    /// until it has answered, and exclusively while the projection is replaced: an answer
-    /// made from the old revision has reached the kernel before the new one is served, so
-    /// the invalidation that follows the replacement finds it.
+    /// Shared until a callback answers or registers a deferred reply. Replacement holds
+    /// this exclusively and drains deferred replies before publishing the next projection.
     epoch: RwLock<()>,
     inodes: Mutex<InodeTable>,
     open_handles: Mutex<HashMap<u64, OpenHandle>>,
@@ -291,8 +310,14 @@ struct FuseWorkspace {
     /// A completed overlay change with an unrecorded action makes "clean" unknowable.
     tracking_error: Mutex<Option<String>>,
     /// Whether the session is over: set by [`FuseWorkspace::end`], and held shared by every
-    /// kernel callback for as long as it answers.
+    /// callback until it answers or registers a deferred reply.
     over: RwLock<bool>,
+    /// Deferred replies are registered under the shared `over` and `epoch` locks. Closing
+    /// the session or replacing the projection can then wait for their replies to land.
+    late: Mutex<usize>,
+    none_late: Condvar,
+    /// Until when the last failed read stands for repeated reads of that inode.
+    read_failures: Mutex<HashMap<u64, Instant>>,
     /// Set by `serve` for a CLI mount: other processes may then run repository commands
     /// through this one, from before the mount appears until the session is over.
     /// Library mounts run no command listener.
@@ -370,6 +395,9 @@ impl LoreFuse {
                 gate: Arc::default(),
                 tracking_error: Mutex::new(None),
                 over: RwLock::new(false),
+                late: Mutex::new(0),
+                none_late: Condvar::new(),
+                read_failures: Mutex::new(HashMap::new()),
                 commands: Mutex::new(None),
                 reconcile_stop: AtomicBool::new(false),
                 reconcile_handle: Mutex::new(None),
@@ -380,7 +408,6 @@ impl LoreFuse {
             callback_writer: Mutex::new(()),
             command_wait: FSLock::acquire_timeout(),
             read_timeout: read_timeout(),
-            read_failures: Mutex::new(HashMap::new()),
             mount_options: VfsMountOptions::default(),
         }
     }
@@ -515,41 +542,23 @@ impl LoreFuse {
         LORE_CONTEXT.sync_scope(self.execution.clone(), || lore_error!("{message}"));
     }
 
-    /// Whether a read of this file failed, after waiting, so recently that this one is not
-    /// made to wait for the same answer (see [`FAILED_READ_STANDS`]).
-    fn read_failed_just_now(&self, inode: u64) -> bool {
-        let mut failures = self.read_failures.lock();
-        match failures.get(&inode) {
-            Some(until) if Instant::now() < *until => true,
-            Some(_) => {
-                failures.remove(&inode);
-                false
-            }
-            None => false,
-        }
+    /// Scope work to the mount and give the transport a slightly earlier deadline so it
+    /// can report the cause. Both the FUSE worker and any handoff use the same end time.
+    fn timed<T: Send + 'static, E: Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T, E>> + Send + 'static,
+    ) -> (BoxFuture<'static, Result<T, E>>, Instant) {
+        let bound = self.read_timeout;
+        let until = Instant::now() + bound;
+        let deadline = until - (bound / 5).min(TRANSPORT_HEADROOM);
+        let work = Box::pin(LORE_CONTEXT.scope(
+            self.execution.clone(),
+            lore_transport::deadline::scope(deadline, work),
+        ));
+        (work, until)
     }
 
-    /// Note that a read of this file failed after it `waited`.
-    fn read_failed(&self, inode: u64, waited: Duration) {
-        let now = Instant::now();
-        let mut failures = self.read_failures.lock();
-        failures.retain(|_, until| now < *until);
-        failures.insert(inode, now + waited.min(FAILED_READ_STANDS));
-    }
-
-    /// Run `work` for one kernel request that may need the server: a lookup, an attribute
-    /// request, a directory listing, a read. It fails as unanswered once the request has
-    /// waited [`READ_TIMEOUT`], whatever it waits for.
-    ///
-    /// The transport is told of the deadline, a little short of that (see
-    /// `lore_transport::deadline`), and ends its own waits there: for a lost connection to
-    /// come back, or for an answer. The request then fails with what the transport found.
-    /// Work that is still not done when the time is up is not dropped, which could leave a
-    /// command half written on a stream that other requests share: it is left to finish in
-    /// the background, and its result is discarded.
-    ///
-    /// Work that needs nothing from the server is not affected: it runs on the calling
-    /// thread and returns as soon as it is done.
+    /// Mutations retain their worker and ordering permit throughout hydration.
     fn hydrate<T, E>(
         &self,
         work: impl Future<Output = Result<T, E>> + Send + 'static,
@@ -558,20 +567,57 @@ impl LoreFuse {
         T: Send + 'static,
         E: Send + 'static,
     {
-        let bound = self.read_timeout;
-        let deadline = Instant::now() + bound - (bound / 5).min(TRANSPORT_HEADROOM);
-        let mut work: Pin<Box<dyn Future<Output = Result<T, E>> + Send>> =
-            Box::pin(LORE_CONTEXT.scope(
-                self.execution.clone(),
-                lore_transport::deadline::scope(deadline, work),
-            ));
-        let answer = runtime().block_on(async { tokio::time::timeout(bound, work.as_mut()).await });
-        match answer {
-            Ok(answer) => answer.map_err(Unserved::Failed),
-            Err(_) => {
-                drop(lore_spawn!(work));
-                Err(Unserved::Unanswered(bound))
+        let (work, until) = self.timed(work);
+        wait_for(work, until, self.read_timeout)
+    }
+
+    /// Finish fast read-only requests inline. If one is still pending after the worker's
+    /// slice, transfer the already-polled future and its kernel reply together. The caller
+    /// holds `over` and `epoch` shared until this function returns.
+    fn answer<T, E>(
+        &self,
+        work: impl Future<Output = Result<T, E>> + Send + 'static,
+        finish: impl FnOnce(Result<T, Unserved<E>>) + Send + 'static,
+    ) where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        // Only errors need the mount's log route. Do not enter another task-local scope
+        // for the common case of an inline, successful reply.
+        let finish = move |answer: Result<T, Unserved<E>>, execution: &Arc<ExecutionContext>| {
+            if answer.is_err() {
+                LORE_CONTEXT.sync_scope(execution.clone(), || finish(answer));
+            } else {
+                finish(answer);
             }
+        };
+        let bound = self.read_timeout;
+        let (mut work, until) = self.timed(work);
+        let soon = (Instant::now() + WORKER_WAIT).min(until);
+        let early =
+            runtime().block_on(async { tokio::time::timeout_at(soon.into(), work.as_mut()).await });
+        if let Ok(answer) = early {
+            return finish(answer.map_err(Unserved::Failed), &self.execution);
+        }
+        let Some(late) = Late::new(&self.workspace) else {
+            return finish(wait_for(work, until, bound), &self.execution);
+        };
+
+        // A failed spawn drops its closure. Keep ownership of the reply on the worker
+        // until the new thread can claim it, so even that case replies exactly once.
+        let request = Arc::new(Mutex::new(Some((work, finish))));
+        let handed = request.clone();
+        let execution = self.execution.clone();
+        let started = thread::Builder::new()
+            .name("lore-fuse-late".into())
+            .spawn(move || {
+                let (work, finish) = handed.lock().take().expect("new thread owns the reply");
+                finish(wait_for(work, until, bound), &execution);
+                drop(late);
+            });
+        if started.is_err() {
+            let (work, finish) = request.lock().take().expect("worker still owns the reply");
+            finish(wait_for(work, until, bound), &self.execution);
         }
     }
 
@@ -623,19 +669,35 @@ impl LoreFuse {
         Ok(resolved.map(|resolved| self.projected_attr(inode, resolved.kind(), resolved.size())))
     }
 
-    /// Answer an attribute request with [`Self::current_attr`]: `ENOENT` for a path that exists
-    /// nowhere, `EIO` when that could not be determined.
-    fn reply_current_attr(&self, inode: u64, relative: &str, reply: ReplyAttr) {
-        match self.current_attr(inode, relative) {
-            Ok(Some(attr)) => reply.attr(&TTL, &attr),
-            Ok(None) => reply.error(Errno::ENOENT),
-            Err(err) => {
-                self.log_error(format_args!(
-                    "vfs attributes of {relative} could not be read: {err}"
-                ));
-                reply.error(Errno::EIO);
-            }
+    /// Answer from the overlay inline; only the projected lookup may need a handoff.
+    fn reply_current_attr(&self, inode: u64, relative: String, reply: ReplyAttr) {
+        if let Some(backing) = self.backing_path(&relative)
+            && let Ok(metadata) = std::fs::symlink_metadata(backing)
+        {
+            return reply.attr(&TTL, &attr_from_metadata(inode, &metadata));
         }
+        if self.is_whiteout(&relative) {
+            return reply.error(Errno::ENOENT);
+        }
+        let (layers, revision_ms) = {
+            let projection = self.workspace.projection.lock();
+            (projection.layers.clone(), projection.revision_ms)
+        };
+        let path = relative.clone();
+        self.answer(
+            async move { core::try_resolve(&layers, &path).await },
+            move |resolved| match resolved {
+                Ok(Some(node)) => reply.attr(
+                    &TTL,
+                    &file_attr(inode, node.kind(), node.size(), revision_ms),
+                ),
+                Ok(None) => reply.error(Errno::ENOENT),
+                Err(err) => {
+                    lore_error!("vfs attributes of {relative} could not be read: {err}");
+                    reply.error(Errno::EIO);
+                }
+            },
+        );
     }
 
     /// Materialize a projected file into the backing (overlay) directory so writes can modify it
@@ -845,12 +907,64 @@ impl Drop for LoreFuse {
     }
 }
 
+/// Registers a handed-off request until its reply is sent, including on unwind.
+struct Late(Arc<FuseWorkspace>);
+
+impl Late {
+    fn new(workspace: &Arc<FuseWorkspace>) -> Option<Self> {
+        let mut late = workspace.late.lock();
+        if *late == LATE_REQUESTS {
+            return None;
+        }
+        *late += 1;
+        Some(Self(workspace.clone()))
+    }
+}
+
+impl Drop for Late {
+    fn drop(&mut self) {
+        let mut late = self.0.late.lock();
+        *late -= 1;
+        if *late == 0 {
+            self.0.none_late.notify_all();
+        }
+    }
+}
+
 impl FuseWorkspace {
     /// Held by a kernel callback for as long as it answers from the workspace. `None` once
     /// the session is over: nothing of the workspace or the repository is touched again.
     fn serving(&self) -> Option<parking_lot::RwLockReadGuard<'_, bool>> {
         let over = self.over.read();
         (!*over).then_some(over)
+    }
+
+    /// Whether a read of this file failed, after waiting, so recently that this one is not
+    /// made to wait for the same answer (see [`FAILED_READ_STANDS`]).
+    fn read_failed_just_now(&self, inode: u64) -> bool {
+        let mut failures = self.read_failures.lock();
+        match failures.get(&inode) {
+            Some(until) if Instant::now() < *until => true,
+            Some(_) => {
+                failures.remove(&inode);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Note that a read of this file failed after it `waited`.
+    fn read_failed(&self, inode: u64, waited: Duration) {
+        let now = Instant::now();
+        let mut failures = self.read_failures.lock();
+        failures.retain(|_, until| now < *until);
+        failures.insert(inode, now + waited.min(FAILED_READ_STANDS));
+    }
+
+    /// No new reply can be handed off once the session is over or `epoch` is exclusive.
+    fn wait_for_replies(&self) {
+        self.none_late
+            .wait_while(&mut self.late.lock(), |late| *late != 0);
     }
 
     /// End the session. No further command of another process is answered, once the one in
@@ -863,6 +977,7 @@ impl FuseWorkspace {
         let mut commands = self.commands.lock();
         drop(commands.take());
         *self.over.write() = true;
+        self.wait_for_replies();
         self.reconcile_stop.store(true, Ordering::Relaxed);
         // Join rather than detach: the poller reads the repository, and holds strong
         // references to it that the caller's completion check expects released. It polls
@@ -948,16 +1063,20 @@ impl FuseWorkspace {
                 whiteouts.extend(carried_deletions(repository).await?);
             }
         }
-        // Wait for the callbacks that are answering from what is being replaced.
-        let _epoch = self.epoch.write();
-        *self.projection.lock() = Projection {
+        self.replace_projection(Projection {
             layers: new_layers,
             revision_ms: timestamp,
             anchors: Some(revision),
             staged_revision: staged,
             whiteouts,
-        };
+        });
         Ok(())
+    }
+
+    fn replace_projection(&self, next: Projection) {
+        let _epoch = self.epoch.write();
+        self.wait_for_replies();
+        *self.projection.lock() = next;
     }
 
     fn register(
@@ -1382,21 +1501,28 @@ impl Filesystem for LoreFuse {
             return;
         }
 
-        match self.resolve(&relative) {
-            Ok(Some(resolved)) => {
-                let inode = self.workspace.inodes.lock().intern(&relative);
-                reply.entry(
-                    &TTL,
-                    &self.projected_attr(inode, resolved.kind(), resolved.size()),
-                    Generation(0),
-                );
-            }
-            Ok(None) => reply.error(Errno::ENOENT),
-            Err(err) => {
-                self.log_error(format_args!("vfs lookup failed for {relative}: {err}"));
-                reply.error(Errno::EIO);
-            }
-        }
+        let workspace = self.workspace.clone();
+        let layers = self.current_layers();
+        let path = relative.clone();
+        self.answer(
+            async move { core::try_resolve(&layers, &path).await },
+            move |resolved| match resolved {
+                Ok(Some(node)) => {
+                    let inode = workspace.inodes.lock().intern(&relative);
+                    let revision_ms = workspace.projection.lock().revision_ms;
+                    reply.entry(
+                        &TTL,
+                        &file_attr(inode, node.kind(), node.size(), revision_ms),
+                        Generation(0),
+                    );
+                }
+                Ok(None) => reply.error(Errno::ENOENT),
+                Err(err) => {
+                    lore_error!("vfs lookup failed for {relative}: {err}");
+                    reply.error(Errno::EIO);
+                }
+            },
+        );
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
@@ -1419,7 +1545,7 @@ impl Filesystem for LoreFuse {
         };
 
         let _epoch = self.workspace.epoch.read();
-        self.reply_current_attr(ino.0, &relative, reply);
+        self.reply_current_attr(ino.0, relative, reply);
     }
 
     fn readdir(
@@ -1478,35 +1604,40 @@ impl Filesystem for LoreFuse {
 
         // Projected entries fill in the rest, minus anything deleted this session. A projection
         // that cannot be read fails the listing: a short one would pass for the whole directory.
-        let projected = match self.enumerate(&relative) {
-            Ok(projected) => projected,
-            Err(err) => {
-                self.log_error(format_args!("vfs readdir failed for {relative}: {err}"));
-                reply.error(Errno::EIO);
-                return;
-            }
-        };
-        for entry in projected {
-            let child = join_path(&relative, &entry.name);
-            if self.is_whiteout(&child) {
-                continue;
-            }
-            if !seen.insert(entry.name.clone()) {
-                continue;
-            }
-            let child_inode = self.workspace.inodes.lock().intern(&child);
-            listing.push((child_inode, entry_kind_to_file_type(entry.kind), entry.name));
-        }
-
-        for (index, (child_inode, kind, name)) in
-            listing.into_iter().enumerate().skip(offset as usize)
-        {
-            // The offset is a resume cookie: the index of the *next* entry to emit.
-            if reply.add(INodeNo(child_inode), (index + 1) as u64, kind, name) {
-                break;
-            }
-        }
-        reply.ok();
+        let workspace = self.workspace.clone();
+        let layers = self.current_layers();
+        let path = relative.clone();
+        self.answer(
+            async move { core::try_enumerate(&layers, &path).await },
+            move |projected| {
+                let projected = match projected {
+                    Ok(projected) => projected,
+                    Err(err) => {
+                        lore_error!("vfs readdir failed for {relative}: {err}");
+                        return reply.error(Errno::EIO);
+                    }
+                };
+                for entry in projected {
+                    let child = join_path(&relative, &entry.name);
+                    if workspace.projection.lock().whiteouts.contains(&child)
+                        || !seen.insert(entry.name.clone())
+                    {
+                        continue;
+                    }
+                    let child_inode = workspace.inodes.lock().intern(&child);
+                    listing.push((child_inode, entry_kind_to_file_type(entry.kind), entry.name));
+                }
+                for (index, (child_inode, kind, name)) in
+                    listing.into_iter().enumerate().skip(offset as usize)
+                {
+                    // The offset is a resume cookie: the index of the *next* entry to emit.
+                    if reply.add(INodeNo(child_inode), (index + 1) as u64, kind, name) {
+                        break;
+                    }
+                }
+                reply.ok();
+            },
+        );
     }
 
     fn read(
@@ -1552,7 +1683,7 @@ impl Filesystem for LoreFuse {
 
         // A read that waited for the server and failed is not waited for twice: the kernel
         // asks again at once, for the page that a failed readahead was to bring.
-        if self.read_failed_just_now(ino.0) {
+        if self.workspace.read_failed_just_now(ino.0) {
             reply.error(Errno::EIO);
             return;
         }
@@ -1565,37 +1696,38 @@ impl Filesystem for LoreFuse {
             Content(Vec<u8>),
         }
         let started = Instant::now();
+        let workspace = self.workspace.clone();
         let layers = self.current_layers();
         let path = relative.clone();
-        let window = self.hydrate(async move {
-            let Some(resolved) = core::try_resolve(&layers, &path)
-                .await
-                .map_err(|err| err.to_string())?
-            else {
-                return Ok(Window::Missing);
-            };
-            if resolved.kind() == EntryKind::Directory {
-                return Ok(Window::Directory);
-            }
-            let mut buffer = vec![0u8; size as usize];
-            let read = core::read_range(&resolved, offset, &mut buffer)
-                .await
-                .map_err(|err| err.to_string())?;
-            buffer.truncate(read);
-            Ok::<_, String>(Window::Content(buffer))
-        });
-        match window {
-            Ok(Window::Content(buffer)) => reply.data(&buffer),
-            Ok(Window::Missing) => reply.error(Errno::ENOENT),
-            Ok(Window::Directory) => reply.error(Errno::EISDIR),
-            Err(err) => {
-                self.read_failed(ino.0, started.elapsed());
-                self.log_error(format_args!(
-                    "vfs projected read failed for {relative}: {err}"
-                ));
-                reply.error(Errno::EIO);
-            }
-        }
+        self.answer(
+            async move {
+                let Some(resolved) = core::try_resolve(&layers, &path)
+                    .await
+                    .map_err(|err| err.to_string())?
+                else {
+                    return Ok(Window::Missing);
+                };
+                if resolved.kind() == EntryKind::Directory {
+                    return Ok(Window::Directory);
+                }
+                let mut buffer = vec![0u8; size as usize];
+                let read = core::read_range(&resolved, offset, &mut buffer)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                buffer.truncate(read);
+                Ok::<_, String>(Window::Content(buffer))
+            },
+            move |window| match window {
+                Ok(Window::Content(buffer)) => reply.data(&buffer),
+                Ok(Window::Missing) => reply.error(Errno::ENOENT),
+                Ok(Window::Directory) => reply.error(Errno::EISDIR),
+                Err(err) => {
+                    workspace.read_failed(ino.0, started.elapsed());
+                    lore_error!("vfs projected read failed for {relative}: {err}");
+                    reply.error(Errno::EIO);
+                }
+            },
+        );
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
@@ -1741,7 +1873,8 @@ impl Filesystem for LoreFuse {
             }
         }
 
-        self.reply_current_attr(ino.0, &relative, reply);
+        let _epoch = self.workspace.epoch.read();
+        self.reply_current_attr(ino.0, relative, reply);
     }
 
     fn release(
@@ -2167,6 +2300,9 @@ mod tests {
             gate: Arc::default(),
             tracking_error: Mutex::new(None),
             over: RwLock::new(false),
+            late: Mutex::new(0),
+            none_late: Condvar::new(),
+            read_failures: Mutex::new(HashMap::new()),
             commands: Mutex::new(None),
             reconcile_stop: AtomicBool::new(false),
             reconcile_handle: Mutex::new(None),
@@ -2274,5 +2410,79 @@ mod tests {
         // Ending twice is ending once.
         workspace.end();
         assert!(workspace.serving().is_none());
+    }
+
+    #[test]
+    fn deferred_replies_are_bounded_and_return_their_slots() {
+        let workspace = Arc::new(workspace());
+        // These are accounting tokens only; no requests or threads are started.
+        let mut permits: Vec<_> = (0..LATE_REQUESTS)
+            .map(|_| Late::new(&workspace).expect("slot"))
+            .collect();
+        assert!(Late::new(&workspace).is_none());
+        drop(permits.pop());
+        assert!(Late::new(&workspace).is_some());
+        drop(permits);
+        assert_eq!(*workspace.late.lock(), 0);
+    }
+
+    #[test]
+    fn shutdown_and_projection_replacement_drain_deferred_replies() {
+        for shutdown in [false, true] {
+            let workspace = Arc::new(workspace());
+            let late = {
+                let _serving = workspace.serving().expect("session open");
+                let _epoch = workspace.epoch.read();
+                Late::new(&workspace).expect("slot")
+            };
+            let (done, completed) = mpsc::channel();
+            let worker = thread::spawn({
+                let workspace = workspace.clone();
+                move || {
+                    if shutdown {
+                        workspace.end();
+                    } else {
+                        workspace.replace_projection(Projection {
+                            layers: Arc::default(),
+                            revision_ms: 1,
+                            anchors: None,
+                            staged_revision: None,
+                            whiteouts: HashSet::new(),
+                        });
+                    }
+                    let _ = done.send(());
+                }
+            });
+            // Observe the fence, not an arbitrary sleep. No new callback can join the
+            // draining set once shutdown is visible or the writer owns the epoch.
+            let until = Instant::now() + Duration::from_secs(5);
+            let fenced = || {
+                if shutdown {
+                    workspace.serving().is_none()
+                } else {
+                    workspace.epoch.try_read().is_none()
+                }
+            };
+            while !fenced() {
+                assert!(Instant::now() < until, "the fence did not start");
+                assert_eq!(
+                    completed.recv_timeout(Duration::from_millis(10)),
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                    "the fence finished without draining replies"
+                );
+            }
+            assert_eq!(
+                completed.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "the fence returned before the deferred reply landed"
+            );
+            assert_eq!(workspace.projection.lock().revision_ms, 0);
+            drop(late);
+            completed
+                .recv_timeout(Duration::from_secs(5))
+                .expect("fence released");
+            worker.join().expect("fence");
+            assert_eq!(workspace.projection.lock().revision_ms, u64::from(!shutdown));
+        }
     }
 }
