@@ -885,7 +885,10 @@ pub async fn load_unpinned_push(
 
 /// Drop the note of [`store_unpinned_push`]: the head is pinned on the remote, or gone from it.
 pub async fn clear_unpinned_push(repository: Arc<RepositoryContext>, branch: BranchId) {
-    if load_unpinned_push(repository.clone(), branch).await.is_some() {
+    if load_unpinned_push(repository.clone(), branch)
+        .await
+        .is_some()
+    {
         let _ = mutable_store(repository, UNPINNED_PUSH, branch, Hash::default()).await;
     }
 }

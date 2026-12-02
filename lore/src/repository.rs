@@ -1059,9 +1059,13 @@ pub struct MountArgs {
 /// repository write token for the lifetime of the mount so edits made through it can be
 /// tracked.
 pub async fn mount(globals: LoreGlobalArgs, args: MountArgs, callback: LoreEventCallback) -> i32 {
-    repository_call_write(globals, callback, args, mount, |repository, _token, args| {
-        mount_impl(repository, args)
-    })
+    repository_call_write(
+        globals,
+        callback,
+        args,
+        mount,
+        |repository, _token, args| mount_impl(repository, args),
+    )
     .await
 }
 

@@ -179,7 +179,11 @@ mod tests {
             Ok(_) => panic!("second acquisition must not succeed while held"),
             Err(err) => err,
         };
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "unexpected error: {err}");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::TimedOut,
+            "unexpected error: {err}"
+        );
         assert!(
             elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(8),
             "acquisition should time out promptly, took {elapsed:?}"

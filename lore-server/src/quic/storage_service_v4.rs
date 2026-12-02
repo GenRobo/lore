@@ -186,9 +186,10 @@ impl QuicService for StorageServiceV4 {
                             return Err(MessageHandleError::MissingToken);
                         }
 
-                        let authorization = jwt_verifier.verify_token(&token_str).await.map_err(
-                            |err| MessageHandleError::AuthorizationFailure(err.to_string()),
-                        )?;
+                        let authorization =
+                            jwt_verifier.verify_token(&token_str).await.map_err(|err| {
+                                MessageHandleError::AuthorizationFailure(err.to_string())
+                            })?;
 
                         crate::auth::jwt::verify_authorization(&authorization, repository)
                             .map_err(|err| {
@@ -214,7 +215,13 @@ impl QuicService for StorageServiceV4 {
                 };
 
                 let session_map = self.session_map.clone();
-                match session_map.start(repository, correlation_id, user_id, write_allowed, expires_at) {
+                match session_map.start(
+                    repository,
+                    correlation_id,
+                    user_id,
+                    write_allowed,
+                    expires_at,
+                ) {
                     Ok((session_id, correlation_id)) => {
                         debug!(
                             session_id,
@@ -285,8 +292,7 @@ impl QuicService for StorageServiceV4 {
                     )
                 {
                     return Err(MessageHandleError::AuthorizationFailure(
-                        "write access to the repository is required for this operation"
-                            .to_string(),
+                        "write access to the repository is required for this operation".to_string(),
                     ));
                 }
 

@@ -244,7 +244,10 @@ mod tests {
                     return false;
                 };
                 let state = staged.unwrap_or_else(|| current.clone());
-                match state.find_node_link(repository.clone(), path.as_str()).await {
+                match state
+                    .find_node_link(repository.clone(), path.as_str())
+                    .await
+                {
                     Ok(link) if link.is_valid() => state
                         .node(repository.clone(), link.node)
                         .await
@@ -265,7 +268,9 @@ mod tests {
             eprintln!("skipping ProjFS mount test: ProjectedFSLib.dll is not available");
             return;
         }
-        let _guard = SERVE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _guard = SERVE_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
 
         let fixture = build_repository(&[
             ("readme.md", b"hello world"),
@@ -284,11 +289,9 @@ mod tests {
             fixture.state.clone(),
             fixture.execution.clone(),
         );
-        if !wait_for(Duration::from_secs(10), || mountpoint
-            .path()
-            .join("readme.md")
-            .exists())
-        {
+        if !wait_for(Duration::from_secs(10), || {
+            mountpoint.path().join("readme.md").exists()
+        }) {
             if serve_thread.is_finished() {
                 panic!("serve exited early: {:?}", serve_thread.join());
             }
@@ -306,7 +309,10 @@ mod tests {
             .flatten()
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
-        assert!(names.contains("readme.md"), "projected file missing: {names:?}");
+        assert!(
+            names.contains("readme.md"),
+            "projected file missing: {names:?}"
+        );
         assert!(names.contains("src"), "projected dir missing: {names:?}");
 
         // Lazy hydration of projected content.
@@ -452,7 +458,9 @@ mod tests {
             eprintln!("skipping ProjFS reconcile test: ProjectedFSLib.dll is not available");
             return;
         }
-        let _guard = SERVE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _guard = SERVE_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
 
         let fixture = build_repository(&[("readme.md", b"hello")]);
 
@@ -555,7 +563,9 @@ mod tests {
             eprintln!("skipping ProjFS soak: ProjectedFSLib.dll is not available");
             return;
         }
-        let _guard = SERVE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _guard = SERVE_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
 
         let iterations: usize = std::env::var("LORE_VFS_SOAK_ITERS")
             .ok()
@@ -564,7 +574,10 @@ mod tests {
 
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         for index in 0..10 {
-            files.push((format!("docs/d{index:02}.md"), format!("doc-{index} base").into_bytes()));
+            files.push((
+                format!("docs/d{index:02}.md"),
+                format!("doc-{index} base").into_bytes(),
+            ));
             files.push((
                 format!("assets/a{index:02}.txt"),
                 format!("asset-{index} base").into_bytes(),
@@ -704,7 +717,12 @@ mod tests {
 
         // Repository internals never leak into tracking.
         assert!(
-            !node_state(&fixture.repository, &fixture.execution, ".lore", is_dirty_any),
+            !node_state(
+                &fixture.repository,
+                &fixture.execution,
+                ".lore",
+                is_dirty_any
+            ),
             ".lore must not be tracked"
         );
         assert!(
@@ -764,14 +782,17 @@ mod tests {
             eprintln!("skipping ProjFS soak: ProjectedFSLib.dll is not available");
             return;
         }
-        let _guard = SERVE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _guard = SERVE_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
 
         let rounds: usize = std::env::var("LORE_VFS_SOAK_ROUNDS")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(4);
 
-        let fixture = build_repository(&[("baseline.txt", b"baseline r1"), ("stable.txt", b"stable")]);
+        let fixture =
+            build_repository(&[("baseline.txt", b"baseline r1"), ("stable.txt", b"stable")]);
 
         let mountpoint = generate_tempdir();
         let serve_thread = spawn_serve(
@@ -847,7 +868,9 @@ mod tests {
             eprintln!("skipping ProjFS null-anchor test: ProjectedFSLib.dll is not available");
             return;
         }
-        let _guard = SERVE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _guard = SERVE_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
 
         let fixture = build_repository(&[("readme.md", b"hello")]);
 
@@ -904,7 +927,9 @@ mod tests {
             eprintln!("skipping ProjFS soak: ProjectedFSLib.dll is not available");
             return;
         }
-        let _guard = SERVE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _guard = SERVE_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
 
         let fixture = build_repository(&[("readme.md", b"hello"), ("data/blob.bin", b"blob")]);
 
@@ -924,9 +949,12 @@ mod tests {
                 mutate_from_child(&format!(
                     "Set-Content -LiteralPath '{root}\\readme.md' -Value 'edited in place' -NoNewline"
                 ));
-                node_state(&fixture.repository, &fixture.execution, "readme.md", |node| {
-                    node.is_dirty_modify()
-                })
+                node_state(
+                    &fixture.repository,
+                    &fixture.execution,
+                    "readme.md",
+                    |node| node.is_dirty_modify(),
+                )
             }),
             "in-place edit should be tracked as dirty-modify"
         );

@@ -47,8 +47,12 @@ impl Default for BuildGuardConfig {
 pub(crate) enum Verdict {
     Allow,
     /// Mismatched, but the client asked for it and the server permits that.
-    AllowOverridden { client: String },
-    Deny { message: String },
+    AllowOverridden {
+        client: String,
+    },
+    Deny {
+        message: String,
+    },
 }
 
 /// Decide whether a peer may proceed, given its user agent.
@@ -230,10 +234,7 @@ mod tests {
             enforce: true,
             allow_client_override: false,
         };
-        assert!(matches!(
-            evaluate(&config, Some(&ua)),
-            Verdict::Deny { .. }
-        ));
+        assert!(matches!(evaluate(&config, Some(&ua)), Verdict::Deny { .. }));
     }
 
     #[test]
@@ -242,7 +243,10 @@ mod tests {
             enforce: false,
             allow_client_override: false,
         };
-        assert_eq!(evaluate(&config, Some(&ua_for("000000000000"))), Verdict::Allow);
+        assert_eq!(
+            evaluate(&config, Some(&ua_for("000000000000"))),
+            Verdict::Allow
+        );
         assert_eq!(evaluate(&config, None), Verdict::Allow);
     }
 

@@ -117,8 +117,7 @@ mod tests {
                     .expect("Failed to initialize repository");
 
                     // Load the ignore filter from disk exactly as a CLI open would.
-                    let filter =
-                        repository::load_filter(&working_path).expect("load filter");
+                    let filter = repository::load_filter(&working_path).expect("load filter");
                     let mut repository = RepositoryContext::new(
                         Some(working_path.clone()),
                         immutable,
@@ -403,8 +402,7 @@ mod tests {
     #[test]
     fn mountpoint_binding_splits_working_tree_from_metadata() {
         let mountpoint = generate_tempdir();
-        let workspace =
-            build_workspace_full(None, Some((mountpoint.to_path_buf(), true)));
+        let workspace = build_workspace_full(None, Some((mountpoint.to_path_buf(), true)));
 
         assert_eq!(
             workspace.repository.require_path().expect("working tree"),
@@ -444,15 +442,10 @@ mod tests {
     #[test]
     fn scan_and_sync_refuse_dead_mountpoint_binding() {
         let mountpoint = generate_tempdir();
-        let workspace =
-            build_workspace_full(None, Some((mountpoint.to_path_buf(), false)));
+        let workspace = build_workspace_full(None, Some((mountpoint.to_path_buf(), false)));
 
-        let error = stage_path(
-            &workspace,
-            workspace.execution.clone(),
-            mountpoint.path(),
-        )
-        .expect_err("a scan against a dead mountpoint binding must be refused");
+        let error = stage_path(&workspace, workspace.execution.clone(), mountpoint.path())
+            .expect_err("a scan against a dead mountpoint binding must be refused");
         assert!(
             error.contains("not") && error.contains("mounted"),
             "unexpected error: {error}"

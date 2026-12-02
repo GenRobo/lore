@@ -3537,7 +3537,9 @@ pub fn repository_remote(repository_path: impl AsRef<str>) -> Result<String, Rep
 }
 
 pub async fn gc(repository: Arc<RepositoryContext>) -> Result<(), RepositoryError> {
-    let dot_path = repository.require_metadata_path()?.join(repository.format.dot_dir());
+    let dot_path = repository
+        .require_metadata_path()?
+        .join(repository.format.dot_dir());
     let config_path = dot_path.join(CONFIG);
 
     let config = load_config(config_path.as_path())?;
