@@ -100,8 +100,7 @@ impl FSLock {
         std::env::var("LORE_LOCK_TIMEOUT_SECS")
             .ok()
             .and_then(|value| value.parse().ok())
-            .map(Duration::from_secs)
-            .unwrap_or(Duration::from_secs(10))
+            .map_or(Duration::from_secs(10), Duration::from_secs)
     }
 
     /// Whether a lock error means "currently held by someone else" (retryable until the

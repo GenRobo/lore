@@ -233,7 +233,7 @@ pub fn verify_write<T>(request: &tonic::Request<T>) -> Result<(), Status> {
         }
     };
     crate::auth::jwt::verify_write_authorization(authorization, repository)
-        .map_err(|_| write_denied())
+        .map_err(|_refused| write_denied())
 }
 
 /// Authorize the repository a request names in its body, for services whose interceptor only
@@ -259,7 +259,7 @@ pub fn authorize_body_repository(
         Access::Read => verify_authorization(token, repository),
         Access::Write => crate::auth::jwt::verify_write_authorization(token, repository),
     };
-    granted.map_err(|_| denied())
+    granted.map_err(|_refused| denied())
 }
 
 pub use lore_transport::grpc::STREAM_TOKEN_EXPIRED as TOKEN_EXPIRED;

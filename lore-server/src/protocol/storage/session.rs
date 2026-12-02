@@ -37,8 +37,7 @@ fn is_live(expires_at: u64, now: u64) -> bool {
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|since| since.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// A started session's authorization to read its repository, which a Copy on another session

@@ -220,9 +220,9 @@ pub fn verifier() -> JwtVerifier {
 pub struct BrokerState {
     /// Callers (`sub`) that may delete, as with `LORE_AUTH_ADMINS`.
     pub admins: HashSet<String>,
-    /// Replaces the computed CheckUserPermission answer.
+    /// Replaces the computed `CheckUserPermission` answer.
     pub check_answer: Option<Vec<auth::ResourcePermission>>,
-    /// Replaces the computed LookupUserPermissions answer.
+    /// Replaces the computed `LookupUserPermissions` answer.
     pub lookup_answer: Option<Vec<auth::ResourcePermission>>,
     pub checked: Vec<String>,
     pub created: Vec<String>,
@@ -230,8 +230,8 @@ pub struct BrokerState {
 }
 
 /// A ucs-auth broker double answering like GRID's hotfixed broker (`225da2718`): from the
-/// caller's own verified grants, with read and write only; CreateResource needs write on the
-/// id; DeleteResource needs an admin caller holding write on it.
+/// caller's own verified grants, with read and write only; `CreateResource` needs write on the
+/// id; `DeleteResource` needs an admin caller holding write on it.
 pub struct Broker {
     pub url: String,
     state: Arc<Mutex<BrokerState>>,
@@ -504,7 +504,7 @@ pub fn set_exchange_policy(auth_url: &str, update: impl FnOnce(&mut ExchangePoli
 }
 
 /// The Lore client's token exchange for the test broker's URL: like the broker's
-/// ExchangeUserTokenForMultiresourceToken, it verifies the identity and issues a session token
+/// `ExchangeUserTokenForMultiresourceToken`, it verifies the identity and issues a session token
 /// for one repository with the identity's own permission on it, never outliving the identity.
 struct SessionExchange;
 
@@ -899,7 +899,7 @@ impl Origin {
             .expect("connect to the router")
     }
 
-    /// Store a repository the way RepositoryCreate does, returning its metadata pointer.
+    /// Store a repository the way `RepositoryCreate` does, returning its metadata pointer.
     pub async fn seed(&self, id: RepositoryId, name: &str) -> Hash {
         let repository = Arc::new(RepositoryContext::new_server_context(
             self.immutable_store.clone(),
