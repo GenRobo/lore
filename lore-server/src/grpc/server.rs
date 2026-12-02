@@ -66,21 +66,24 @@ type GrpcRouter = tonic::transport::server::Router<
     Stack<
         BuildGuardLayer,
         Stack<
-        GrpcResponseTraceLayer,
-        Stack<
-            ServiceBuilder<Stack<GrpcMetricsLayer, tower::layer::util::Identity>>,
+            GrpcResponseTraceLayer,
             Stack<
-                LoreTracingLayer,
+                ServiceBuilder<Stack<GrpcMetricsLayer, tower::layer::util::Identity>>,
                 Stack<
+                    LoreTracingLayer,
                     Stack<
-                        TraceLayer<SharedClassifier<GrpcErrorsAsFailures>, MakeCorrelationIdSpan>,
-                        CorrelationIdLayer,
+                        Stack<
+                            TraceLayer<
+                                SharedClassifier<GrpcErrorsAsFailures>,
+                                MakeCorrelationIdSpan,
+                            >,
+                            CorrelationIdLayer,
+                        >,
+                        tower::layer::util::Identity,
                     >,
-                    tower::layer::util::Identity,
                 >,
             >,
         >,
-    >,
     >,
 >;
 
@@ -425,6 +428,9 @@ pub struct WantsHttp2Config {
 }
 
 impl GrpcServerBuilder<WantsHttp2Config> {
+    // Called positionally from lore-server, its tests and lore-integration-tests; grouping the
+    // settings into a struct would change that public signature.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_http2_config(
         self,
         http2_keep_alive_interval: Option<Duration>,

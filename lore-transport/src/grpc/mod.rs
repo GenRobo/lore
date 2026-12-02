@@ -626,7 +626,7 @@ pub const BUILD_MISMATCH_OVERRIDE_TOKEN: &str = "build-override/1";
 pub fn build_mismatch_override_requested() -> bool {
     matches!(
         std::env::var("LORE_ALLOW_BUILD_MISMATCH").as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE")
+        Ok("1" | "true" | "TRUE")
     )
 }
 
@@ -1741,7 +1741,10 @@ mod build_handshake_tests {
     fn a_user_agent_without_a_build_token_cannot_prove_a_match() {
         // Pre-handshake clients, and anything using the LORE_USER_AGENT escape
         // hatch, advertise no build: the server must treat this as unmatchable.
-        assert_eq!(build_sha_from_user_agent("lore-transport/0.8.6-nightly+0"), None);
+        assert_eq!(
+            build_sha_from_user_agent("lore-transport/0.8.6-nightly+0"),
+            None
+        );
         assert_eq!(build_sha_from_user_agent("grpc-go/1.2"), None);
         assert_eq!(build_sha_from_user_agent(""), None);
         // An empty build token is not a build.

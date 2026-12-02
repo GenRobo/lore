@@ -964,8 +964,13 @@ async fn push_revisions(
             if repository.is_link() {
                 // Noted in the workspace before the remote is asked, and written out: this
                 // push may not live to see the answer, and a note still in memory dies with it
-                branch::store_unpinned_push(repository.clone(), branch, link_base, current_revision)
-                    .await;
+                branch::store_unpinned_push(
+                    repository.clone(),
+                    branch,
+                    link_base,
+                    current_revision,
+                )
+                .await;
                 let _ = repository.flush(false).await;
             }
 
@@ -1215,8 +1220,7 @@ async fn withdraw_link_heads(moved: Vec<LinkHeadMove>) {
         let Ok(remote) = link.repository.remote().await else {
             continue;
         };
-        let Ok(status) =
-            branch::load_remote(remote.clone(), link.repository.id, link.branch).await
+        let Ok(status) = branch::load_remote(remote.clone(), link.repository.id, link.branch).await
         else {
             continue;
         };

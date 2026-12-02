@@ -258,7 +258,8 @@ mod tests {
     // write.
     #[test]
     fn resources_claim_permission_is_enforced() {
-        let repository = RepositoryId::from(Context::from_str("0102030405060708090a0b0c0d0e0f10").unwrap());
+        let repository =
+            RepositoryId::from(Context::from_str("0102030405060708090a0b0c0d0e0f10").unwrap());
         let resource_id = format!("urc-{repository}");
 
         let read_only = token_with_resources(vec![ResourcePermission {
@@ -290,7 +291,10 @@ mod tests {
                 resource_id: resource_id.clone(),
                 permission: vec![elevated.to_string()],
             }]);
-            assert!(verify_authorization(&token, repository).is_ok(), "{elevated} implies read");
+            assert!(
+                verify_authorization(&token, repository).is_ok(),
+                "{elevated} implies read"
+            );
             assert!(
                 verify_write_authorization(&token, repository).is_ok(),
                 "{elevated} implies write"

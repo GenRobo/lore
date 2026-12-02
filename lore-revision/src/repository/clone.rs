@@ -309,7 +309,7 @@ pub struct CloneOptions {
     /// a FUSE mount fully virtualizes its mountpoint, hiding the co-located `.lore` from the
     /// serving process, whose next path-based store access would re-enter its own mount and
     /// deadlock in the kernel — so the repository is created elsewhere (the caller relocates
-    /// it) and the mount serves this path. Unused on Windows, where ProjFS projects into the
+    /// it) and the mount serves this path. Unused on Windows, where `ProjFS` projects into the
     /// repository directory and passes real files through.
     pub virtual_mountpoint: Option<PathBuf>,
     /// Use direct file write
@@ -1324,16 +1324,14 @@ async fn clone_materialize(
                      repository directory (CloneOptions::virtual_mountpoint)"
                 );
                 return Err(NotSupported {
-                    operation: "Virtual clone on Linux requires a separate mountpoint"
-                        .to_string(),
+                    operation: "Virtual clone on Linux requires a separate mountpoint".to_string(),
                 }
                 .into());
             };
             let overlay = PathBuf::from(format!("{}-overlay", mountpoint.display()));
             std::fs::create_dir_all(&mountpoint)
                 .internal("Failed to create the mountpoint directory")?;
-            std::fs::create_dir_all(&overlay)
-                .internal("Failed to create the overlay directory")?;
+            std::fs::create_dir_all(&overlay).internal("Failed to create the overlay directory")?;
             crate::repository::write_mount_binding(
                 &_path.join(repository.format.dot_dir()),
                 &mountpoint,
@@ -1361,7 +1359,10 @@ async fn clone_materialize(
             }
             .into());
         }
-        #[cfg(all(feature = "vfs", not(any(target_family = "windows", target_os = "linux"))))]
+        #[cfg(all(
+            feature = "vfs",
+            not(any(target_family = "windows", target_os = "linux"))
+        ))]
         {
             lore_error!("Virtual repositories not yet supported on this platform");
             return Err(NotSupported {

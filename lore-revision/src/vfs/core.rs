@@ -476,7 +476,7 @@ fn refuse(address: Address, detail: std::fmt::Arguments<'_>) -> ImmutableError {
 /// Repository-relative paths of all staged dirty-delete nodes: files deleted since the served
 /// revision through any interface (the mount itself, the CLI, or a sync from elsewhere).
 /// Backends hide these from the projection so a delete is not undone by the projected entry
-/// reappearing — the FUSE backend seeds its whiteout set from this, the ProjFS backend its
+/// reappearing — the FUSE backend seeds its whiteout set from this, the `ProjFS` backend its
 /// hidden set (local deletes there are additionally tombstoned on disk by the OS).
 pub async fn staged_delete_paths(repository: Arc<RepositoryContext>) -> Vec<String> {
     let Ok((_current, Some(staged), _branch)) =

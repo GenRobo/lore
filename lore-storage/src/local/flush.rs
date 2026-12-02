@@ -215,7 +215,7 @@ mod tests {
             let gate = gate.clone();
             let passes = passes.clone();
             let ticket = gate.ticket();
-            waiting.push(tokio::spawn(async move {
+            waiting.push(lore_base::lore_spawn!(async move {
                 gate.durable(ticket, || async {
                     passes.fetch_add(1, Ordering::SeqCst);
                     Ok::<(), ()>(())

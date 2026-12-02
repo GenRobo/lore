@@ -48,7 +48,6 @@ use fuser::INodeNo;
 use fuser::KernelConfig;
 use fuser::LockOwner;
 use fuser::MountOption;
-use fuser::SessionACL;
 use fuser::OpenAccMode;
 use fuser::OpenFlags;
 use fuser::RenameFlags;
@@ -61,13 +60,13 @@ use fuser::ReplyEntry;
 use fuser::ReplyOpen;
 use fuser::ReplyWrite;
 use fuser::Request;
+use fuser::SessionACL;
 use fuser::TimeOrNow;
 use fuser::WriteFlags;
-use parking_lot::Mutex;
-
 use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::runtime::runtime;
+use parking_lot::Mutex;
 
 use crate::file::dirty::ExplicitDirty;
 use crate::interface::ExecutionContext;
@@ -389,9 +388,11 @@ impl LoreFuse {
             return;
         };
         let repository = self.base_module();
-        if let Err(err) =
-            self.block_on(crate::file::dirty::dirty_explicit(repository, vec![path], action))
-        {
+        if let Err(err) = self.block_on(crate::file::dirty::dirty_explicit(
+            repository,
+            vec![path],
+            action,
+        )) {
             lore_error!("vfs failed to mark {relative} dirty ({action:?}): {err}");
         }
     }
@@ -405,7 +406,9 @@ impl LoreFuse {
     fn child_relative(&self, parent: INodeNo, name: &OsStr) -> Option<String> {
         let name = name.to_str()?;
         let table = self.inodes.lock();
-        table.path(parent.0).map(|parent_path| join_path(parent_path, name))
+        table
+            .path(parent.0)
+            .map(|parent_path| join_path(parent_path, name))
     }
 
     /// Start a background thread that reconciles the mount to the branch anchor whenever it
@@ -513,7 +516,9 @@ async fn reseed_whiteouts(
     };
     let mut deleted = Vec::new();
     for path in paths {
-        if let Ok(link) = staged.find_node_link(repository.clone(), path.as_str()).await
+        if let Ok(link) = staged
+            .find_node_link(repository.clone(), path.as_str())
+            .await
             && link.is_valid()
             && let Ok(node) = staged.node(repository.clone(), link.node).await
             && node.is_dirty_delete()
@@ -650,7 +655,8 @@ impl Filesystem for LoreFuse {
         let execution = self.execution.clone();
         let repository = self.base_module();
         let _ = thread::spawn(move || {
-            runtime().block_on(LORE_CONTEXT.scope(execution, reseed_whiteouts(&whiteouts, repository)));
+            runtime()
+                .block_on(LORE_CONTEXT.scope(execution, reseed_whiteouts(&whiteouts, repository)));
         })
         .join();
         // Reconcile the served revision if the branch anchor advances while mounted.
@@ -1091,7 +1097,13 @@ impl Filesystem for LoreFuse {
         );
         match self.current_attr(inode, &relative) {
             Ok(Some(attr)) => {
-                reply.created(&TTL, &attr, Generation(0), FileHandle(fh), FopenFlags::empty());
+                reply.created(
+                    &TTL,
+                    &attr,
+                    Generation(0),
+                    FileHandle(fh),
+                    FopenFlags::empty(),
+                );
             }
             Ok(None) | Err(_) => reply.error(Errno::EIO),
         }
@@ -1276,7 +1288,10 @@ pub fn serve(
         });
     }
 
-    lore_info!("Serving Lore FUSE mount at {}", mountpoint.as_ref().display());
+    lore_info!(
+        "Serving Lore FUSE mount at {}",
+        mountpoint.as_ref().display()
+    );
     match fuse.run(mountpoint) {
         Ok(()) => lore_info!("Lore FUSE mount exited"),
         Err(err) => lore_error!("Lore FUSE mount failed: {err}"),

@@ -241,14 +241,23 @@ pub async fn dirty_explicit(
     for relative_path in &paths {
         match action {
             ExplicitDirty::Add => {
-                dirty_add(repository.clone(), state.clone(), relative_path, stats.clone()).await?;
+                dirty_add(
+                    repository.clone(),
+                    state.clone(),
+                    relative_path,
+                    stats.clone(),
+                )
+                .await?;
                 changed = true;
             }
             ExplicitDirty::Modify => {
                 let Some(link) =
                     resolve_dirty_link(&repository, &state, &state_current, relative_path).await
                 else {
-                    lore_trace!("dirty_explicit modify: no node for {}", relative_path.as_str());
+                    lore_trace!(
+                        "dirty_explicit modify: no node for {}",
+                        relative_path.as_str()
+                    );
                     continue;
                 };
                 state
@@ -261,7 +270,10 @@ pub async fn dirty_explicit(
                 let Some(link) =
                     resolve_dirty_link(&repository, &state, &state_current, relative_path).await
                 else {
-                    lore_trace!("dirty_explicit delete: no node for {}", relative_path.as_str());
+                    lore_trace!(
+                        "dirty_explicit delete: no node for {}",
+                        relative_path.as_str()
+                    );
                     continue;
                 };
                 dirty_delete(
