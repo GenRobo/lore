@@ -5149,7 +5149,7 @@ mod tests {
             for _ in 0..8 {
                 let store = store.clone();
                 let group = group.clone();
-                flushes.spawn(async move {
+                lore_base::lore_spawn!(flushes, async move {
                     store.flush(true).await.unwrap();
                     // Whichever flush ran the pass, none returns before it is through
                     assert!(!group.needs_flush(true));

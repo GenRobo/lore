@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Validation of the ucs-auth broker's CheckUserPermission and LookupUserPermissions answers,
+//! Validation of the ucs-auth broker's `CheckUserPermission` and `LookupUserPermissions` answers,
 //! capped by the caller's own verified token. Only `read` and `write` count in a broker answer:
 //! an entry with no permission, or only unknown ones, grants nothing, and a resource id that
 //! does not name a repository is ignored. A token without a `resources` claim grants nothing.
@@ -30,7 +30,7 @@ fn permits(permission: &[String], access: Access) -> bool {
     })
 }
 
-/// Whether a CheckUserPermission answer grants `access` on `repository`. Only an entry for
+/// Whether a `CheckUserPermission` answer grants `access` on `repository`. Only an entry for
 /// exactly that repository's resource id counts.
 pub fn check_grants(
     allowed: &[ResourcePermission],
@@ -73,16 +73,15 @@ pub fn list_scope(grants: &[ResourcePermission]) -> ListScope {
             scope.every_repository = true;
             continue;
         }
-        match parse_resource_id(&grant.resource_id) {
-            Some(repository) => {
-                if seen.insert(repository) {
-                    scope.repositories.push(repository);
-                }
+        if let Some(repository) = parse_resource_id(&grant.resource_id) {
+            if seen.insert(repository) {
+                scope.repositories.push(repository);
             }
-            None => warn!(
+        } else {
+            warn!(
                 resource_id = %grant.resource_id,
                 "Ignoring a broker grant that names no repository"
-            ),
+            );
         }
     }
     scope

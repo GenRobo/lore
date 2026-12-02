@@ -108,7 +108,7 @@ impl StorageOrigin {
         request
     }
 
-    fn put_request(&self) -> storage_v1::PutRequest {
+    fn put_request() -> storage_v1::PutRequest {
         let (fragment, address, payload) = lore_revision::fragment::generate_random();
         storage_v1::PutRequest {
             address: Some(address.into()),
@@ -200,7 +200,10 @@ async fn a_put_stream_refuses_new_work_after_its_token_expires() {
         .expect("open a Put stream")
         .into_inner();
 
-    requests.send(origin.put_request()).await.expect("send");
+    requests
+        .send(StorageOrigin::put_request())
+        .await
+        .expect("send");
     responses
         .message()
         .await
@@ -208,7 +211,10 @@ async fn a_put_stream_refuses_new_work_after_its_token_expires() {
         .expect("a response");
 
     outlive_the_token().await;
-    requests.send(origin.put_request()).await.expect("send");
+    requests
+        .send(StorageOrigin::put_request())
+        .await
+        .expect("send");
     let status = responses
         .message()
         .await

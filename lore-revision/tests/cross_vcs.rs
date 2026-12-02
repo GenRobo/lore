@@ -37,8 +37,7 @@ mod tests {
         std::process::Command::new("git")
             .arg("--version")
             .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false)
+            .is_ok_and(|output| output.status.success())
     }
 
     fn git(root: &Path, args: &[&str]) {
@@ -98,6 +97,8 @@ mod tests {
                 async move {
                     std::fs::create_dir_all(&working_path).expect("create working dir");
                     if let Some(content) = loreignore.as_deref() {
+                        #[allow(clippy::disallowed_methods)]
+                        // Test fixture, outside any repository.
                         std::fs::write(working_path.join(".loreignore"), content)
                             .expect("write .loreignore");
                     }
@@ -117,8 +118,7 @@ mod tests {
                     .expect("Failed to initialize repository");
 
                     // Load the ignore filter from disk exactly as a CLI open would.
-                    let filter =
-                        repository::load_filter(&working_path).expect("load filter");
+                    let filter = repository::load_filter(&working_path).expect("load filter");
                     let mut repository = RepositoryContext::new(
                         Some(working_path.clone()),
                         immutable,
@@ -403,8 +403,7 @@ mod tests {
     #[test]
     fn mountpoint_binding_splits_working_tree_from_metadata() {
         let mountpoint = generate_tempdir();
-        let workspace =
-            build_workspace_full(None, Some((mountpoint.to_path_buf(), true)));
+        let workspace = build_workspace_full(None, Some((mountpoint.to_path_buf(), true)));
 
         assert_eq!(
             workspace.repository.require_path().expect("working tree"),
@@ -444,15 +443,10 @@ mod tests {
     #[test]
     fn scan_and_sync_refuse_dead_mountpoint_binding() {
         let mountpoint = generate_tempdir();
-        let workspace =
-            build_workspace_full(None, Some((mountpoint.to_path_buf(), false)));
+        let workspace = build_workspace_full(None, Some((mountpoint.to_path_buf(), false)));
 
-        let error = stage_path(
-            &workspace,
-            workspace.execution.clone(),
-            mountpoint.path(),
-        )
-        .expect_err("a scan against a dead mountpoint binding must be refused");
+        let error = stage_path(&workspace, workspace.execution.clone(), mountpoint.path())
+            .expect_err("a scan against a dead mountpoint binding must be refused");
         assert!(
             error.contains("not") && error.contains("mounted"),
             "unexpected error: {error}"

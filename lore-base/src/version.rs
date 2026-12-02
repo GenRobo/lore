@@ -9,8 +9,8 @@ pub static LORE_LIBRARY_VERSION_CSTR: &str =
     concat!(env!("VERGEN_LORE_LIBRARY_VERSION_NAME"), "\0");
 
 /// Source commit this binary was built from, or "unknown" when the build had
-/// neither LORE_BUILD_SHA nor a git tree. This — not the version name — is what
-/// identifies a build: the version name is CARGO_PKG_VERSION plus a Lore revision
+/// neither `LORE_BUILD_SHA` nor a git tree. This — not the version name — is what
+/// identifies a build: the version name is `CARGO_PKG_VERSION` plus a Lore revision
 /// number that degrades to "0", so it is identical across a whole lineage.
 pub static LORE_BUILD_SHA: LazyLock<String> =
     LazyLock::new(|| env!("VERGEN_LORE_BUILD_SHA").to_owned());

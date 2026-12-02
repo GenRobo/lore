@@ -469,11 +469,12 @@ pub fn serve(
 
 /// Name of the per-mountpoint Win32 event `unmount` uses to signal the serving process.
 fn stop_event_name(mountpoint: &Path) -> Vec<u16> {
-    let canonical =
-        std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
+    let canonical = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
     let key = canonical.to_string_lossy().to_lowercase();
     let hash = xxhash_rust::xxh3::xxh3_64(key.as_bytes());
-    let mut wide: Vec<u16> = format!("Local\\LoreVfsStop-{hash:016x}").encode_utf16().collect();
+    let mut wide: Vec<u16> = format!("Local\\LoreVfsStop-{hash:016x}")
+        .encode_utf16()
+        .collect();
     wide.push(0);
     wide
 }
@@ -1172,7 +1173,9 @@ unsafe extern "system" fn get_placeholder_info(
 
 /// Build the ProjFS placeholder metadata for a resolved node: type, size, revision timestamps,
 /// and the provider/content identity ProjFS uses to detect stale placeholders.
-async fn placeholder_info_for(resolved: &ResolvedNode) -> ProjectedFileSystem::PRJ_PLACEHOLDER_INFO {
+async fn placeholder_info_for(
+    resolved: &ResolvedNode,
+) -> ProjectedFileSystem::PRJ_PLACEHOLDER_INFO {
     let timestamp = ms_filetime(resolved.revision_timestamp_ms().await) as i64;
 
     // Safety: This type is safe to zero initialize but not marked with default in windows_sys

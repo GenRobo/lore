@@ -186,9 +186,10 @@ impl QuicService for StorageServiceV4 {
                             return Err(MessageHandleError::MissingToken);
                         }
 
-                        let authorization = jwt_verifier.verify_token(&token_str).await.map_err(
-                            |err| MessageHandleError::AuthorizationFailure(err.to_string()),
-                        )?;
+                        let authorization =
+                            jwt_verifier.verify_token(&token_str).await.map_err(|err| {
+                                MessageHandleError::AuthorizationFailure(err.to_string())
+                            })?;
 
                         crate::auth::jwt::verify_authorization(&authorization, repository)
                             .map_err(|err| {
@@ -214,7 +215,13 @@ impl QuicService for StorageServiceV4 {
                 };
 
                 let session_map = self.session_map.clone();
-                match session_map.start(repository, correlation_id, user_id, write_allowed, expires_at) {
+                match session_map.start(
+                    repository,
+                    correlation_id,
+                    user_id,
+                    write_allowed,
+                    expires_at,
+                ) {
                     Ok((session_id, correlation_id)) => {
                         debug!(
                             session_id,
@@ -285,9 +292,24 @@ impl QuicService for StorageServiceV4 {
                     )
                 {
                     return Err(MessageHandleError::AuthorizationFailure(
-                        "write access to the repository is required for this operation"
-                            .to_string(),
+                        "write access to the repository is required for this operation".to_string(),
                     ));
+                }
+
+                // Under auth, a raw store never writes a key a checked RPC owns, nor any key on a
+                // store that cannot keep key types apart.
+                if self.jwt_verifier.is_some()
+                    && let crate::quic::storage_service::ParsedStorageRequest::MutableStoreOp(
+                        crate::protocol::storage::requests::MutableStoreOp { key_type, .. },
+                    )
+                    | crate::quic::storage_service::ParsedStorageRequest::MutableCas(
+                        crate::protocol::storage::requests::MutableCas { key_type, .. },
+                    ) = &parsed
+                    && !crate::auth::raw_mutable_write_allowed(*key_type)
+                {
+                    return Err(MessageHandleError::AuthorizationFailure(format!(
+                        "{key_type:?} keys cannot change through a raw store on this server"
+                    )));
                 }
 
                 // Dispatch to standalone handler functions with explicit session context

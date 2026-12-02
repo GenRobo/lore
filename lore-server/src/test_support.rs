@@ -231,9 +231,9 @@ fn verify_minted(token: &str) -> Option<AuthorizationToken> {
 pub(crate) struct BrokerState {
     /// Callers (`sub`) that may delete, as with `LORE_AUTH_ADMINS`.
     pub admins: HashSet<String>,
-    /// Replaces the computed CheckUserPermission `allowed_resource_permission`.
+    /// Replaces the computed `CheckUserPermission` `allowed_resource_permission`.
     pub check_answer: Option<Vec<auth::ResourcePermission>>,
-    /// Replaces the computed LookupUserPermissions `resource_permission`.
+    /// Replaces the computed `LookupUserPermissions` `resource_permission`.
     pub lookup_answer: Option<Vec<auth::ResourcePermission>>,
     /// Lets any admin delete, as the pre-hotfix broker did, without a write grant on the target.
     pub admin_deletes_anything: bool,
@@ -244,8 +244,8 @@ pub(crate) struct BrokerState {
 
 /// An in-process ucs-auth broker. Like GRID's (`225da2718`), it verifies the caller's bearer and
 /// answers from that token's own grants: Check returns each requested id the grants cover,
-/// exactly or via `urc-*`, with the caller's real permissions; CreateResource needs a write
-/// grant on the id; DeleteResource needs an admin caller that also holds a write grant on it.
+/// exactly or via `urc-*`, with the caller's real permissions; `CreateResource` needs a write
+/// grant on the id; `DeleteResource` needs an admin caller that also holds a write grant on it.
 pub(crate) struct FakeBroker {
     pub url: String,
     state: Arc<Mutex<BrokerState>>,

@@ -968,7 +968,7 @@ async fn get_token_encryption_key() -> Result<Encryption, TokenStoreError> {
 /// that has ended, seen from a job that outlived it), and making a new key resets every token.
 async fn load_encryption() -> Result<Encryption, TokenStoreError> {
     let encryption_key_nonce = get_secret_from_store(ENCRYPTION_KEY_TARGET).await?;
-    get_encryption(encryption_key_nonce).map_err(|_| {
+    get_encryption(encryption_key_nonce).map_err(|_unavailable| {
         lore_warn!("{KEY_UNAVAILABLE_MSG}");
         TokenStoreError::internal(KEY_UNAVAILABLE_MSG)
     })
