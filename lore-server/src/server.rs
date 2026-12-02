@@ -2408,7 +2408,7 @@ auth_url = "https://auth.test:9100"
             let settings = Settings::load(dir.to_str(), Some("startup")).expect("settings load");
             let outcome = tokio::time::timeout(
                 Duration::from_secs(30),
-                async_main(settings, ServerConfig::default()),
+                Box::pin(async_main(settings, ServerConfig::default())),
             )
             .await;
             let _ = std::fs::remove_dir_all(&dir);
