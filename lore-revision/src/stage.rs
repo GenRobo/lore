@@ -348,10 +348,6 @@ pub(crate) async fn process_link_updates(
     Ok(())
 }
 
-/// Stage changes from filesystem into the given state
-/// The base directory is the point where the relative path starts
-/// Only the relative path will be checked for case consistency
-#[allow(clippy::too_many_arguments)]
 /// Enforce the cross-VCS disjointness invariant: a file tracked by a git working tree
 /// covering this workspace must not be staged into Lore — once staged, a backward sync would
 /// overwrite or delete the git-tracked source. This holds even when the ignore allowlist is
@@ -376,6 +372,10 @@ fn ensure_not_git_tracked(
     Ok(())
 }
 
+/// Stage changes from filesystem into the given state
+/// The base directory is the point where the relative path starts
+/// Only the relative path will be checked for case consistency
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn stage_filesystem_path(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
