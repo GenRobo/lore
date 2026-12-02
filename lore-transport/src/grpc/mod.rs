@@ -626,7 +626,7 @@ pub const BUILD_MISMATCH_OVERRIDE_TOKEN: &str = "build-override/1";
 pub fn build_mismatch_override_requested() -> bool {
     matches!(
         std::env::var("LORE_ALLOW_BUILD_MISMATCH").as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE")
+        Ok("1" | "true" | "TRUE")
     )
 }
 

@@ -73,16 +73,15 @@ pub fn list_scope(grants: &[ResourcePermission]) -> ListScope {
             scope.every_repository = true;
             continue;
         }
-        match parse_resource_id(&grant.resource_id) {
-            Some(repository) => {
-                if seen.insert(repository) {
-                    scope.repositories.push(repository);
-                }
+        if let Some(repository) = parse_resource_id(&grant.resource_id) {
+            if seen.insert(repository) {
+                scope.repositories.push(repository);
             }
-            None => warn!(
+        } else {
+            warn!(
                 resource_id = %grant.resource_id,
                 "Ignoring a broker grant that names no repository"
-            ),
+            );
         }
     }
     scope

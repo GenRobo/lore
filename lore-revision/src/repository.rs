@@ -2188,23 +2188,20 @@ pub async fn load_and_connect_with_token(
             } else {
                 None
             };
-            match working_root {
-                Some(root) => {
-                    lore_debug!(
-                        "Working tree bound to {} (mount {})",
-                        root.display(),
-                        if live { "live" } else { "not served" }
-                    );
-                    repository.with_working_root(root, live)
-                }
-                None => {
-                    lore_warn!(
-                        "This repository's working tree is bound to the mountpoint {}, which \
-                         no longer exists; operating on the repository directory instead",
-                        binding.mountpoint.display()
-                    );
-                    repository
-                }
+            if let Some(root) = working_root {
+                lore_debug!(
+                    "Working tree bound to {} (mount {})",
+                    root.display(),
+                    if live { "live" } else { "not served" }
+                );
+                repository.with_working_root(root, live)
+            } else {
+                lore_warn!(
+                    "This repository's working tree is bound to the mountpoint {}, which \
+                     no longer exists; operating on the repository directory instead",
+                    binding.mountpoint.display()
+                );
+                repository
             }
         }
         _ => repository,

@@ -152,6 +152,22 @@ impl FSLock {
     }
 }
 
+impl Drop for FSLock {
+    fn drop(&mut self) {
+        #[cfg(target_family = "windows")]
+        {
+            // Safety: Calling OS functions
+            unsafe { FileSystem::UnlockFile(self.file.as_raw_handle(), 0, 0, !0, !0) };
+        }
+
+        #[cfg(not(target_family = "windows"))]
+        {
+            // Safety: Calling OS functions
+            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,21 +211,5 @@ mod tests {
         unsafe { std::env::remove_var("LORE_LOCK_TIMEOUT_SECS") };
         drop(reacquired);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-impl Drop for FSLock {
-    fn drop(&mut self) {
-        #[cfg(target_family = "windows")]
-        {
-            // Safety: Calling OS functions
-            unsafe { FileSystem::UnlockFile(self.file.as_raw_handle(), 0, 0, !0, !0) };
-        }
-
-        #[cfg(not(target_family = "windows"))]
-        {
-            // Safety: Calling OS functions
-            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-        }
     }
 }

@@ -1174,6 +1174,8 @@ async fn mount_impl(
     all(target_os = "linux", feature = "vfs"),
     all(target_family = "windows", feature = "vfs")
 )))]
+// Async to match the `vfs` builds' `mount_impl`, which the `mount` handler awaits.
+#[allow(clippy::unused_async)]
 async fn mount_impl(
     _repository: Arc<RepositoryContext>,
     _args: MountArgs,
