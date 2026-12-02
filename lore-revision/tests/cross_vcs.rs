@@ -97,6 +97,8 @@ mod tests {
                 async move {
                     std::fs::create_dir_all(&working_path).expect("create working dir");
                     if let Some(content) = loreignore.as_deref() {
+                        #[allow(clippy::disallowed_methods)]
+                        // Test fixture, outside any repository.
                         std::fs::write(working_path.join(".loreignore"), content)
                             .expect("write .loreignore");
                     }

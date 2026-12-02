@@ -2487,6 +2487,7 @@ pub fn read_mount_binding(dot_path: &Path) -> Option<MountBinding> {
 }
 
 /// Record the mount binding for a repository.
+#[allow(clippy::disallowed_methods)] // Authorized writer of the `.lore` mount-binding file.
 pub fn write_mount_binding(
     dot_path: &Path,
     mountpoint: &Path,
