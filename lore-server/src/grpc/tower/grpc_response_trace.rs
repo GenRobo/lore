@@ -17,6 +17,20 @@ use crate::grpc::is_code_considered_server_error;
 use crate::grpc::rpc_code_to_str;
 
 const GRPC_STATUS_HEADER: &str = "grpc-status";
+const GRPC_STATUS_MESSAGE_MAX_CHARS: usize = 300;
+
+/// The message a non-Ok response carries beside its code, shortened. The code alone does not say
+/// who refused: `Unknown` is also what the gRPC library answers when it cannot read a request off
+/// a connection that broke, and only the message tells that from a handler's refusal.
+fn status_message<B>(response: &Response<B>) -> String {
+    tonic::Status::from_header_map(response.headers()).map_or_else(String::new, |status| {
+        status
+            .message()
+            .chars()
+            .take(GRPC_STATUS_MESSAGE_MAX_CHARS)
+            .collect()
+    })
+}
 
 #[derive(Clone)]
 pub struct GrpcResponseTraceLayer;
@@ -103,6 +117,7 @@ where
                         _ if is_code_considered_server_error(&code) => {
                             tracing::warn!(
                                 rpc_status_code,
+                                rpc_status_message = %status_message(response),
                                 elapsed_ms,
                                 "Lore server error response"
                             );
@@ -111,6 +126,7 @@ where
                         _ => {
                             tracing::debug!(
                                 rpc_status_code,
+                                rpc_status_message = %status_message(response),
                                 elapsed_ms,
                                 "Lore user error response"
                             );
@@ -143,5 +159,31 @@ impl<F> PinnedDrop for GrpcMetricsFuture<F> {
 
             tracing::info!(elapsed_ms, "Lore server dropped request");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(message: &str) -> Response<()> {
+        tonic::Status::unknown(message).into_http()
+    }
+
+    #[test]
+    fn a_refusal_gives_its_message_decoded_and_shortened() {
+        let broken = "h2 protocol error: error reading a body from connection";
+        assert_eq!(status_message(&refused(broken)), broken);
+
+        let long = "é".repeat(GRPC_STATUS_MESSAGE_MAX_CHARS + 50);
+        assert_eq!(
+            status_message(&refused(&long)),
+            "é".repeat(GRPC_STATUS_MESSAGE_MAX_CHARS)
+        );
+    }
+
+    #[test]
+    fn a_response_without_a_status_gives_no_message() {
+        assert_eq!(status_message(&Response::new(())), "");
     }
 }
