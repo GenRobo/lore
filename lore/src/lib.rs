@@ -80,6 +80,15 @@ pub fn set_thread_limit(count: usize) -> bool {
     lore_base::runtime::set_thread_limit(count)
 }
 
+/// Sets the memory budget, in MiB, for the file fragments that reads and writes
+/// hold in flight at once. The default is 1024 MiB. Must be called before the
+/// first Lore operation; values are clamped to what the budget's semaphore can
+/// hold, and no single fragment asks for more than the whole budget. Returns
+/// `true` if applied, `false` if the budget was already fixed.
+pub fn set_fragment_memory_budget_mib(mib: usize) -> bool {
+    lore_storage::concurrency::set_fragment_budget_kib(mib.saturating_mul(1024))
+}
+
 pub fn log_file_path() -> LoreString {
     log::get_logs_path().into()
 }

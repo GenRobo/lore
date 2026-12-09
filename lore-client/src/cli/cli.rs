@@ -98,6 +98,10 @@ pub struct LoreCli {
     #[clap(global = true, long, value_name = "count")]
     pub compress_limit: Option<usize>,
 
+    /// Set memory budget in MiB for file fragments held in flight while reading and writing (default 1024)
+    #[clap(global = true, long, value_name = "MiB", value_parser = clap::value_parser!(u64).range(1..))]
+    pub fragment_memory_budget: Option<u64>,
+
     /// Set maximum total number of threads Lore sizes its pools for
     #[clap(global = true, hide = true, long, value_name = "count")]
     pub max_threads: Option<usize>,
@@ -407,3 +411,25 @@ pub fn lore_globals_from_args(cli: &LoreCli) -> LoreGlobalArgs {
 }
 
 // TODO(vri): Add command shortcuts
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::LoreCli;
+
+    #[test]
+    fn fragment_memory_budget_is_a_global_option_in_mib() {
+        let cli = LoreCli::try_parse_from(["lore", "status", "--fragment-memory-budget", "64"])
+            .expect("a budget after the subcommand is accepted");
+        assert_eq!(cli.fragment_memory_budget, Some(64));
+    }
+
+    #[test]
+    fn fragment_memory_budget_of_zero_is_refused() {
+        // A budget of nothing would let no fragment through.
+        assert!(
+            LoreCli::try_parse_from(["lore", "--fragment-memory-budget", "0", "status"]).is_err()
+        );
+    }
+}
