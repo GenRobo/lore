@@ -7,6 +7,12 @@ publish = false
 [lib]
 name = "lore_revision"
 
+# Installs a counting allocator before the first allocation and owns the
+# process-wide fragment budget, so it runs as its own process without libtest.
+[[test]]
+name = "content_compare_memory"
+harness = false
+
 [dependencies]
 async-stream = { workspace = true }
 async-trait = { workspace = true }
