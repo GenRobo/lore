@@ -1162,42 +1162,72 @@ impl AsRef<[u8]> for Mapped {
     }
 }
 
+/// A working-tree file opened for reading: its content, read whole into a heap
+/// buffer (a snapshot) if it is at most [`MMAP_READ_THRESHOLD`] bytes, else the
+/// open file and its size.
+pub(crate) enum OpenedFile {
+    Content(Bytes),
+    Large { file: std::fs::File, size: usize },
+}
+
+/// Open `path` for reading and read it whole if it is at most
+/// [`MMAP_READ_THRESHOLD`] bytes. The size is queried from the open handle to
+/// avoid a separate metadata syscall on the path.
+fn open_whole_or_large(path: &Path) -> std::io::Result<OpenedFile> {
+    use std::io::Read;
+
+    let mut file = open_for_read(path)?;
+
+    let size = file.metadata()?.len();
+
+    if size <= MMAP_READ_THRESHOLD {
+        let size = size as usize;
+        let mut buf = BytesMut::with_capacity(size);
+        // Safety: `with_capacity(size)` guarantees that the allocation holds
+        // at least `size` bytes. The following `read_exact` initialises every
+        // byte up to `size`, so no uninitialised memory is ever observed.
+        unsafe { buf.set_len(size) };
+        file.read_exact(&mut buf)?;
+        Ok(OpenedFile::Content(buf.freeze()))
+    } else {
+        let size = usize::try_from(size).map_err(std::io::Error::other)?;
+        Ok(OpenedFile::Large { file, size })
+    }
+}
+
+/// Open a file for reading on a blocking thread: see [`OpenedFile`].
+pub(crate) async fn open_read(path: &Path) -> std::io::Result<OpenedFile> {
+    let path = path.to_path_buf();
+    lore_base::lore_spawn_blocking!(move || open_whole_or_large(&path))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 /// Open a file for reading and return its content as [`Bytes`] along with a flag
 /// indicating whether the buffer is a live memory mapping.
 ///
 /// Files at or below [`MMAP_READ_THRESHOLD`] are read into a heap buffer (a snapshot);
 /// larger files are memory mapped (live — callers that require a stable view must
-/// copy the bytes themselves). The file size is queried from the open handle to
-/// avoid a separate metadata syscall on the path. All filesystem work runs on a
-/// blocking thread via [`lore_spawn_blocking!`].
+/// copy the bytes themselves). All filesystem work runs on a blocking thread via
+/// [`lore_spawn_blocking!`].
 pub async fn open_mmap_read(path: impl AsRef<Path>) -> Result<(Bytes, bool), std::io::Error> {
     let path = path.as_ref().to_path_buf();
     lore_base::lore_spawn_blocking!(move || -> std::io::Result<(Bytes, bool)> {
-        use std::io::Read;
-
-        let mut file = open_for_read(&path)?;
-
-        let size = file.metadata()?.len();
-
-        if size <= MMAP_READ_THRESHOLD {
-            let size = size as usize;
-            let mut buf = BytesMut::with_capacity(size);
-            // Safety: `with_capacity(size)` guarantees that the allocation holds
-            // at least `size` bytes. The following `read_exact` initialises every
-            // byte up to `size`, so no uninitialised memory is ever observed.
-            unsafe { buf.set_len(size) };
-            file.read_exact(&mut buf)?;
-            Ok((buf.freeze(), false))
-        } else {
-            let mmap = unsafe { Mmap::map(&file)? };
-            Ok((Bytes::from_owner(Mapped { mmap, _file: file }), true))
+        match open_whole_or_large(&path)? {
+            OpenedFile::Content(content) => Ok((content, false)),
+            OpenedFile::Large { file, .. } => {
+                let mmap = unsafe { Mmap::map(&file)? };
+                Ok((Bytes::from_owner(Mapped { mmap, _file: file }), true))
+            }
         }
     })
     .await
     .map_err(std::io::Error::other)?
 }
 
-/// Files at or below this size are read into a heap buffer rather than memory mapped.
+/// Files at or below this size are read whole into a heap buffer; larger ones
+/// are memory mapped by [`open_mmap_read`], or read this many bytes at a time
+/// when they are written to the store.
 pub const MMAP_READ_THRESHOLD: u64 = 4 * 1024 * 1024;
 
 #[cfg(test)]

@@ -8,6 +8,9 @@
 //! `lore --fragment-memory-budget` does. A write of 64 MiB and one of 256 MiB
 //! then hold the same live heap, within [`SIZE_DIFFERENCE_BOUND`], and neither
 //! holds more than [`LIVE_HEAP_BOUND`]; so do 2,000 small files written at once.
+//! Files of 64 MiB and 256 MiB written from disk grow the resident memory of
+//! the process, which counts the pages of a mapped file, by the same amount
+//! within [`SIZE_DIFFERENCE_BOUND`], and by no more than [`LIVE_HEAP_BOUND`].
 //!
 //! Like `fragment_memory_budget`, this test runs without the libtest harness
 //! and without the standard runtime's start-up, so that its C `main` installs
@@ -78,6 +81,18 @@ fn run(installed: bool) {
             large.abs_diff(small) < SIZE_DIFFERENCE_BOUND,
             "writes of 64 MiB and 256 MiB grew the live heap by {small} and {large} bytes; \
              they differ by {SIZE_DIFFERENCE_BOUND} bytes or more"
+        );
+
+        let small_file =
+            heap_budget::large_file_from_path(&store, buffer.slice(..64 * MIB), LIVE_HEAP_BOUND)
+                .await;
+        let large_file =
+            heap_budget::large_file_from_path(&store, buffer.slice(..256 * MIB), LIVE_HEAP_BOUND)
+                .await;
+        assert!(
+            large_file.abs_diff(small_file) < SIZE_DIFFERENCE_BOUND,
+            "files of 64 MiB and 256 MiB grew the resident memory by {small_file} and \
+             {large_file} bytes; they differ by {SIZE_DIFFERENCE_BOUND} bytes or more"
         );
 
         heap_budget::many_small_files(&store, buffer, SMALL_FILE_SIZE, LIVE_HEAP_BOUND).await;

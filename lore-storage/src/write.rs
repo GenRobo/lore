@@ -17,9 +17,11 @@ use zerocopy::FromZeros;
 use crate::STORE_RETRY_ATTEMPTS;
 use crate::compress::COMPRESSION_MODE;
 use crate::concurrency::file_count_limit_acquire;
+use crate::defragment::OpenedFile;
 use crate::error::StorageError;
 use crate::errors::SlowDown;
 use crate::fragment_engine::write_fragmented;
+use crate::fragment_engine::write_fragmented_file;
 use crate::fragment_flags::FragmentFlags;
 use crate::hash;
 use crate::immutable_store::ImmutableStore;
@@ -680,7 +682,10 @@ pub async fn write_content(
 
 /// Write content from a file.
 ///
-/// Takes a store, partition, and optional remote session directly.
+/// Takes a store, partition, and optional remote session directly. A file of at
+/// most [`MMAP_READ_THRESHOLD`](crate::defragment::MMAP_READ_THRESHOLD) bytes is
+/// read whole; a larger one is read that many bytes at a time, so that only the
+/// window and the chunks the memory budget admits are in memory at once.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_from_file(
     store: Arc<dyn ImmutableStore>,
@@ -694,38 +699,39 @@ pub async fn write_from_file(
     let _count_permit = file_count_limit_acquire()
         .await
         .forward::<StorageError>("permit failed")?;
-    {
-        let mut retry = crate::retry(10, 10_000, 10);
-        let (buffer, is_mmapped) = loop {
-            match crate::defragment::open_mmap_read(path).await {
-                Ok(result) => break result,
-                Err(err) => {
-                    if !retry.wait().await {
-                        return Err(StorageError::internal_with_context(
-                            err,
-                            &format!("open file: {}", path.display()),
-                        ));
-                    }
+    let mut retry = crate::retry(10, 10_000, 10);
+    let opened = loop {
+        match crate::defragment::open_read(path).await {
+            Ok(opened) => break opened,
+            Err(err) => {
+                if !retry.wait().await {
+                    return Err(StorageError::internal_with_context(
+                        err,
+                        &format!("open file: {}", path.display()),
+                    ));
                 }
             }
-        };
+        }
+    };
 
-        lore_base::lore_trace!(
-            "Opened file to read from for immutable data write: {} size {} mmap {}",
-            path.display(),
-            buffer.len(),
-            is_mmapped
-        );
-
-        if !buffer.is_empty() {
-            // Only mmapped buffers need to be cloned for consistent reads — an
-            // owned heap buffer is already a snapshot.
-            let mut flags = flags;
-            if is_mmapped {
-                flags.clone_buffer = true;
+    match opened {
+        OpenedFile::Content(buffer) => {
+            lore_base::lore_trace!(
+                "Read file whole for immutable data write: {} size {}",
+                path.display(),
+                buffer.len()
+            );
+            if buffer.is_empty() {
+                return Ok((
+                    Address {
+                        context,
+                        hash: Hash::new_zeroed(),
+                    },
+                    Fragment::new_zeroed(),
+                ));
             }
-
-            let (address, fragment) = write_content(
+            // An owned heap buffer is already a snapshot.
+            write_content(
                 store,
                 partition,
                 context,
@@ -734,17 +740,22 @@ pub async fn write_from_file(
                 remote_session,
                 tracker,
             )
-            .await?;
-
-            Ok((address, fragment))
-        } else {
-            Ok((
-                Address {
-                    context,
-                    hash: Hash::new_zeroed(),
-                },
-                Fragment::new_zeroed(),
-            ))
+            .await
+        }
+        OpenedFile::Large { file, size } => {
+            write_fragmented_file(
+                store,
+                partition,
+                context,
+                file,
+                path,
+                size,
+                crate::defragment::MMAP_READ_THRESHOLD as usize,
+                flags,
+                remote_session,
+                tracker,
+            )
+            .await
         }
     }
 }
@@ -2124,5 +2135,79 @@ mod tests {
             BUDGET_PERMITS,
             "all permits must be released back to the semaphore"
         );
+    }
+
+    /// A file of any size, read whole or a window at a time, is written with
+    /// the address its bytes have when written from one buffer.
+    #[tokio::test]
+    async fn write_from_file_has_the_address_of_the_same_buffer() {
+        let dir = TempDir::new("lore-storage-write-from-file-");
+        let (_buffer_dir, buffer_store) = make_test_store().await;
+        let (_file_dir, file_store) = make_test_store().await;
+        let partition = Partition::from([0x41; 16]);
+        let context = Context::from([0x42; 16]);
+        let path = dir.as_ref().join("content");
+
+        std::fs::write(&path, b"").expect("write the empty file");
+        let (address, fragment) = write_from_file(
+            file_store.clone(),
+            partition,
+            &path,
+            context,
+            WriteOptions::default(),
+            None,
+            None,
+        )
+        .await
+        .expect("write the empty file");
+        assert!(address.hash.is_zero());
+        assert_eq!(fragment.size_content, 0);
+
+        let window = crate::defragment::MMAP_READ_THRESHOLD as usize;
+        let largest_chunk = crate::compress::FRAGMENT_SIZE_THRESHOLD;
+        for size in [
+            1,
+            window - 1,
+            window,
+            window + 1,
+            2 * window,
+            2 * window + largest_chunk - 1,
+            (9 << 20) + 5,
+        ] {
+            let mut state = size as u64 | 1;
+            let content: Bytes = (0..size)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state as u8
+                })
+                .collect();
+            std::fs::write(&path, &content).expect("write the file");
+            let expected = write_content(
+                buffer_store.clone(),
+                partition,
+                context,
+                content,
+                WriteOptions::default(),
+                None,
+                None,
+            )
+            .await
+            .expect("write the buffer");
+            let actual = write_from_file(
+                file_store.clone(),
+                partition,
+                &path,
+                context,
+                WriteOptions::default(),
+                None,
+                None,
+            )
+            .await
+            .expect("write the file");
+            assert_eq!(actual.0, expected.0, "{size} bytes");
+            assert_eq!(actual.1.size_content, size as u64, "{size} bytes");
+        }
     }
 }

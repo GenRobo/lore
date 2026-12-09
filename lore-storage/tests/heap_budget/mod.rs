@@ -7,7 +7,8 @@
 //! A counting allocator under Lore's global allocator records the live heap and
 //! its largest value, and a store keeps every write waiting until the writes
 //! have taken everything they can, so the largest live heap shows what a write
-//! holds when the budget is in use.
+//! holds when the budget is in use. The resident memory of the process, which
+//! also counts the pages of a file it maps, is sampled alongside.
 
 use std::alloc::GlobalAlloc;
 use std::alloc::Layout;
@@ -115,22 +116,56 @@ pub fn install_counting_allocator() -> bool {
     })
 }
 
-/// Runs `work` while the store holds every write, and returns its output and
-/// the largest live heap it added.
+/// The resident memory of this process: its heap and the pages of the files it
+/// maps.
+struct Resident {
+    system: sysinfo::System,
+    pid: sysinfo::Pid,
+}
+
+impl Resident {
+    fn new() -> Self {
+        let mut resident = Self {
+            system: sysinfo::System::new(),
+            pid: sysinfo::get_current_pid().expect("the process id"),
+        };
+        resident.sample();
+        resident
+    }
+
+    fn sample(&mut self) -> usize {
+        self.system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[self.pid]),
+            false,
+            sysinfo::ProcessRefreshKind::nothing().with_memory(),
+        );
+        self.system
+            .process(self.pid)
+            .expect("this process")
+            .memory() as usize
+    }
+}
+
+/// Runs `work` while the store holds every write, and returns its output, the
+/// largest live heap it added and the largest resident memory it added.
 ///
 /// The store opens once the writes have stalled: one write waits in the
 /// store, and the largest live heap has not grown for [`SETTLE`]. A write
 /// that copies without waiting for the budget grows the heap past `bound`
-/// before that, so the store opens at once and the caller's check fails.
+/// before that, and a write that maps a whole file grows the resident memory
+/// past `bound`, so the store opens at once and the caller's check fails.
 async fn measure<T: Send + 'static>(
     store: &Arc<HeldStore>,
     bound: usize,
     work: impl Future<Output = T> + Send + 'static,
-) -> (T, usize) {
+) -> (T, usize, usize) {
     const SETTLE: Duration = Duration::from_millis(100);
     const STALL_LIMIT: Duration = Duration::from_secs(30);
 
     store.gate.send_replace(false);
+    let mut resident = Resident::new();
+    let resident_baseline = resident.sample();
+    let mut resident_peak = resident_baseline;
     let baseline = LIVE.load(Ordering::Relaxed);
     PEAK.store(baseline, Ordering::Relaxed);
 
@@ -142,12 +177,13 @@ async fn measure<T: Send + 'static>(
     let mut last_growth = Instant::now();
     loop {
         tokio::time::sleep(Duration::from_millis(1)).await;
+        resident_peak = resident_peak.max(resident.sample());
         let peak = PEAK.load(Ordering::Relaxed);
         if peak != last_peak {
             last_peak = peak;
             last_growth = Instant::now();
         }
-        if peak - baseline > bound {
+        if peak - baseline > bound || resident_peak.saturating_sub(resident_baseline) > bound {
             break;
         }
         if store.waiting.load(Ordering::Relaxed) > 0 && last_growth.elapsed() >= SETTLE {
@@ -165,7 +201,11 @@ async fn measure<T: Send + 'static>(
         .await
         .expect("work task")
         .expect("work task panicked");
-    (output, PEAK.load(Ordering::Relaxed) - baseline)
+    (
+        output,
+        PEAK.load(Ordering::Relaxed) - baseline,
+        resident_peak.saturating_sub(resident_baseline),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -317,9 +357,10 @@ fn context() -> Context {
     Context::from([0x52; 16])
 }
 
-/// One large buffer through `write_fragmented`, as `commit` writes a mapped
-/// file: the store holds at most the free budget in copies. Checks that the
-/// live heap grows by at most `bound`, and returns how much it grew.
+/// One large buffer through `write_fragmented` with a copy of each chunk, as a
+/// caller writes a buffer it shares: the store holds at most the free budget in
+/// copies. Checks that the live heap grows by at most `bound`, and returns how
+/// much it grew.
 pub async fn large_file(store: &Arc<HeldStore>, buffer: Bytes, bound: usize) -> usize {
     let size = buffer.len();
     // The same write without copies gives the address the copies must keep.
@@ -339,7 +380,7 @@ pub async fn large_file(store: &Arc<HeldStore>, buffer: Bytes, bound: usize) -> 
     .expect("write the buffer without copies");
 
     let task_store: Arc<dyn ImmutableStore> = store.clone();
-    let (written, peak) = measure(store, bound, async move {
+    let (written, peak, _) = measure(store, bound, async move {
         let flags = WriteOptions {
             clone_buffer: true,
             ..WriteOptions::default()
@@ -374,6 +415,71 @@ pub async fn large_file(store: &Arc<HeldStore>, buffer: Bytes, bound: usize) -> 
     peak
 }
 
+/// One large file through `write_from_file`, as `commit` writes a file: only a
+/// window of the file and the chunks the free budget admits are in memory, so
+/// the live heap and the resident memory, which counts the pages of a mapped
+/// file, each grow by at most `bound`. The file has the address of the same
+/// bytes written from one buffer. Returns how much the resident memory grew.
+pub async fn large_file_from_path(store: &Arc<HeldStore>, buffer: Bytes, bound: usize) -> usize {
+    let size = buffer.len();
+    let path = std::env::temp_dir().join(format!(
+        "lore-storage-heap-budget-{}-{}-mib",
+        std::process::id(),
+        size / MIB
+    ));
+    std::fs::write(&path, &buffer).expect("write the file");
+    let (expected, _) = lore_storage::write_fragmented(
+        store.clone(),
+        partition(),
+        context(),
+        buffer,
+        WriteOptions::default(),
+        false,
+        None,
+        None,
+    )
+    .await
+    .expect("write the buffer");
+
+    let task_store: Arc<dyn ImmutableStore> = store.clone();
+    let task_path = path.clone();
+    let (written, heap, resident) = measure(store, bound, async move {
+        lore_storage::write_from_file(
+            task_store,
+            partition(),
+            &task_path,
+            context(),
+            WriteOptions::default(),
+            None,
+            None,
+        )
+        .await
+    })
+    .await;
+    std::fs::remove_file(&path).expect("remove the file");
+    let (address, fragment) = written.expect("write the file");
+
+    println!(
+        "file of {} MiB: live heap grew by at most {:.1} MiB, resident memory by {:.1} MiB",
+        size / MIB,
+        heap as f64 / MIB as f64,
+        resident as f64 / MIB as f64
+    );
+    assert_eq!(address, expected, "the file has the address of its bytes");
+    assert_eq!(fragment.size_content, size as u64);
+    assert!(
+        heap <= bound,
+        "a file of {} MiB grew the live heap by {heap} bytes, over the bound of {bound}",
+        size / MIB
+    );
+    assert!(
+        resident <= bound,
+        "a file of {} MiB grew the resident memory by {resident} bytes, over the bound of {bound}",
+        size / MIB
+    );
+    resident
+}
+
 /// Many small buffers through `write_content` at once, as `commit` writes
 /// many mapped files: the store holds at most the free budget in copies.
 /// Checks that the live heap grows by at most `bound`, and returns how much it
@@ -398,7 +504,7 @@ pub async fn many_small_files(
         .collect();
 
     let task_store: Arc<dyn ImmutableStore> = store.clone();
-    let (written, peak) = measure(store, bound, async move {
+    let (written, peak, _) = measure(store, bound, async move {
         let flags = WriteOptions {
             clone_buffer: true,
             ..WriteOptions::default()
