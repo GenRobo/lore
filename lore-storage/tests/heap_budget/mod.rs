@@ -116,13 +116,98 @@ pub fn install_counting_allocator() -> bool {
     })
 }
 
+/// Set in the environment of the process that [`run_resident_cases`] starts.
+const RESIDENT_PROCESS: &str = "LORE_HEAP_BUDGET_RESIDENT_PROCESS";
+
+/// Runs this test binary again, in a process of its own, for its cases that
+/// check the resident memory, and checks that the process succeeds.
+///
+/// That process calls [`prepare_resident_process`] first, so no case before
+/// it leaves freed blocks in its heap; the cases that check only the live heap
+/// stay in this process with glibc's default settings.
+pub fn run_resident_cases() {
+    let status = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .env(RESIDENT_PROCESS, "1")
+        .status()
+        .expect("start the process for the resident memory cases");
+    assert!(
+        status.success(),
+        "the resident memory cases failed in their own process: {status}"
+    );
+}
+
+/// Whether this is the process that [`run_resident_cases`] starts, which runs
+/// only the cases that check the resident memory; call it first. If it is,
+/// from now on glibc gives each block of
+/// [`FRAGMENT_SIZE_MINIMUM`](lore_storage::FRAGMENT_SIZE_MINIMUM) bytes or
+/// more a mapping of its own, which it returns to the system when the block is
+/// freed. A chunk, its compressed form and a file window then add new pages
+/// to the resident memory while they live, and none after, so the resident
+/// memory a measurement adds is what its work holds.
+///
+/// With glibc's default, a freed block stays in the heap and a later block
+/// reuses its pages without growing the resident memory, and the size from
+/// which a block gets its own mapping rises when the first file window is
+/// freed. What the same write added to the resident memory then depended on
+/// what the cases before it left free in each thread's heap. The setting must
+/// apply from the start of the process: glibc serves a block from the free
+/// blocks of the heap before it maps one. It is not used for the cases that
+/// check only the live heap: their largest live heap depends on how chunk
+/// copies and compressions overlap in time, which the setting changes.
+pub fn prepare_resident_process() -> bool {
+    if std::env::var_os(RESIDENT_PROCESS).is_none() {
+        return false;
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `mallopt` only changes a setting of glibc's allocator. A fixed
+    // threshold also stops glibc from raising it.
+    unsafe {
+        libc::mallopt(
+            libc::M_MMAP_THRESHOLD,
+            lore_storage::FRAGMENT_SIZE_MINIMUM as libc::c_int,
+        );
+    }
+    true
+}
+
 /// The resident memory of this process: its heap and the pages of the files it
 /// maps.
+///
+/// On Linux it is the `Rss` of `/proc/self/smaps_rollup`, which counts the
+/// pages mapped when it is read. The count in `/proc/self/statm`, which
+/// `sysinfo` reads, is kept per CPU and read without what each CPU has not yet
+/// added to the total, so two reads of the same pages can differ.
+#[cfg(target_os = "linux")]
+struct Resident;
+
+#[cfg(target_os = "linux")]
+impl Resident {
+    fn new() -> Self {
+        Self
+    }
+
+    // The same method as on other systems, where it refreshes `sysinfo`.
+    #[allow(clippy::unused_self)]
+    fn sample(&mut self) -> usize {
+        let rollup = std::fs::read_to_string("/proc/self/smaps_rollup")
+            .expect("read /proc/self/smaps_rollup");
+        let kib: usize = rollup
+            .lines()
+            .find_map(|line| line.strip_prefix("Rss:"))
+            .and_then(|rss| rss.trim().strip_suffix("kB"))
+            .and_then(|kib| kib.trim().parse().ok())
+            .expect("Rss in /proc/self/smaps_rollup");
+        kib << 10
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 struct Resident {
     system: sysinfo::System,
     pid: sysinfo::Pid,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Resident {
     fn new() -> Self {
         let mut resident = Self {
@@ -580,6 +665,10 @@ pub async fn changed_file_hash(buffer: Bytes, bound: usize) -> usize {
     .await
     .expect("hash the changed buffer");
 
+    // A delayed flush of the store that starts while the hash runs holds the
+    // store until it has written. Remove the directory only after the last
+    // hold ends; a flush that starts later finds the store gone.
+    let held_store = Arc::downgrade(&store);
     let task_path = path.clone();
     let (hash, heap, resident) = measure_to_end(async move {
         lore_storage::hash_file(
@@ -593,6 +682,9 @@ pub async fn changed_file_hash(buffer: Bytes, bound: usize) -> usize {
         .await
     })
     .await;
+    while held_store.strong_count() > 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     std::fs::remove_dir_all(&dir).expect("remove the directory");
     let hash = hash.expect("hash the changed file");
 

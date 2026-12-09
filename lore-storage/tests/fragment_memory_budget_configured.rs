@@ -16,7 +16,8 @@
 //! Like `fragment_memory_budget`, this test runs without the libtest harness
 //! and without the standard runtime's start-up, so that its C `main` installs
 //! the counting allocator before anything allocates, and the process-wide
-//! budget belongs to this test alone.
+//! budget belongs to this test alone. The cases that check the resident memory
+//! run in a second process of this binary (`heap_budget::run_resident_cases`).
 
 #![no_main]
 
@@ -54,6 +55,7 @@ fn run(installed: bool) {
         installed,
         "the counting allocator must be installed before the first allocation"
     );
+    let resident_process = heap_budget::prepare_resident_process();
     assert!(
         lore_storage::set_fragment_budget_kib(BUDGET >> 10),
         "the budget is set before the first fragment"
@@ -74,6 +76,30 @@ fn run(installed: bool) {
         let store = HeldStore::new();
         let buffer = heap_budget::content(SMALL_FILE_COUNT * SMALL_FILE_SIZE);
 
+        if resident_process {
+            let small_file = heap_budget::large_file_from_path(
+                &store,
+                buffer.slice(..64 * MIB),
+                LIVE_HEAP_BOUND,
+            )
+            .await;
+            let large_file = heap_budget::large_file_from_path(
+                &store,
+                buffer.slice(..256 * MIB),
+                LIVE_HEAP_BOUND,
+            )
+            .await;
+            assert!(
+                large_file.abs_diff(small_file) < SIZE_DIFFERENCE_BOUND,
+                "files of 64 MiB and 256 MiB grew the resident memory by {small_file} and \
+                 {large_file} bytes; they differ by {SIZE_DIFFERENCE_BOUND} bytes or more"
+            );
+
+            heap_budget::changed_file_hash(buffer.slice(..64 * MIB), LIVE_HEAP_BOUND).await;
+            heap_budget::changed_file_hash(buffer.slice(..256 * MIB), LIVE_HEAP_BOUND).await;
+            return;
+        }
+
         let small =
             heap_budget::large_file(&store, buffer.slice(..64 * MIB), LIVE_HEAP_BOUND).await;
         let large =
@@ -84,22 +110,10 @@ fn run(installed: bool) {
              they differ by {SIZE_DIFFERENCE_BOUND} bytes or more"
         );
 
-        let small_file =
-            heap_budget::large_file_from_path(&store, buffer.slice(..64 * MIB), LIVE_HEAP_BOUND)
-                .await;
-        let large_file =
-            heap_budget::large_file_from_path(&store, buffer.slice(..256 * MIB), LIVE_HEAP_BOUND)
-                .await;
-        assert!(
-            large_file.abs_diff(small_file) < SIZE_DIFFERENCE_BOUND,
-            "files of 64 MiB and 256 MiB grew the resident memory by {small_file} and \
-             {large_file} bytes; they differ by {SIZE_DIFFERENCE_BOUND} bytes or more"
-        );
-
-        heap_budget::changed_file_hash(buffer.slice(..64 * MIB), LIVE_HEAP_BOUND).await;
-        heap_budget::changed_file_hash(buffer.slice(..256 * MIB), LIVE_HEAP_BOUND).await;
-
         heap_budget::many_small_files(&store, buffer, SMALL_FILE_SIZE, LIVE_HEAP_BOUND).await;
     });
-    println!("configured fragment memory budget: ok");
+    if !resident_process {
+        heap_budget::run_resident_cases();
+        println!("configured fragment memory budget: ok");
+    }
 }
