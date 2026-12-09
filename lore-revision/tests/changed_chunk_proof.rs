@@ -393,20 +393,31 @@ async fn check(
     content: &[u8],
     first_leaf: Hash,
 ) -> (bool, Hash, bool) {
-    let path = dir.join(FILE);
-    std::fs::write(&path, content).expect("write the file");
+    std::fs::write(dir.join(FILE), content).expect("write the file");
     let node = Node {
         flags: NodeFlags::File.bits(),
         size: SIZE as u64,
         address,
         ..Default::default()
     };
-    let metadata = std::fs::metadata(&path).expect("file metadata");
+    check_file(repository, store, dir, &node, first_leaf).await
+}
+
+/// Check the file as it is against `node`: whether it is modified, its hash,
+/// and whether the full comparison read `first_leaf`.
+async fn check_file(
+    repository: &Arc<RepositoryContext>,
+    store: &ProbeStore,
+    dir: &Path,
+    node: &Node,
+    first_leaf: Hash,
+) -> (bool, Hash, bool) {
+    let metadata = std::fs::metadata(dir.join(FILE)).expect("file metadata");
     let (mtime, size) = lore_revision::util::fs::file_mtime_and_size(&metadata);
     store.read.lock().unwrap().clear();
     let (modified, hash) = is_file_modified(
         repository.clone(),
-        &node,
+        node,
         mtime,
         size,
         &RelativePath::new_from_initial_path(FILE).unwrap(),
@@ -459,6 +470,45 @@ async fn changed_bytes_under_a_long_list_are_modified_without_the_full_compariso
         assert!(modified, "the changed file is modified");
         assert_eq!(hash, expected, "the hash of the changed file");
         assert!(!compared, "the stored content was compared in full");
+    })
+    .await;
+}
+
+/// One working file, unchanged on disk, checked against the nodes of the
+/// same path in two revisions. The first revision has other bytes, stored as
+/// Lore writes a file, so the file is proven modified. The second has the
+/// same bytes cut another way, so the file is unmodified, and only the full
+/// comparison can tell it: what the first check proved must not count here.
+#[tokio::test]
+async fn proof_against_one_revision_does_not_decide_another() {
+    with_repository(|repository, store, dir| async move {
+        let first = content();
+        let working = changed(first.clone(), CHANGED_AT);
+        let older = store_written(&repository, &dir, rand::random(), &first).await;
+        let older_first_leaf = leaves_of(&repository, older).await[0].hash;
+        let (newer, newer_leaves) = store_two_lists(&repository, rand::random(), &working).await;
+        std::fs::write(dir.join(FILE), &working).expect("write the file");
+        let node = |parent, name_hash, address| Node {
+            flags: NodeFlags::File.bits(),
+            parent,
+            name_hash,
+            size: SIZE as u64,
+            address,
+            ..Default::default()
+        };
+        let older_node = node(1, 0x0123_4567_89ab_cdef, older);
+        let newer_node = node(7, 0xfedc_ba98_7654_3210, newer);
+
+        let (modified, _, compared) =
+            check_file(&repository, &store, &dir, &older_node, older_first_leaf).await;
+        assert!(modified, "the file is modified from the older revision");
+        assert!(!compared, "the older content was compared in full");
+
+        let (modified, hash, compared) =
+            check_file(&repository, &store, &dir, &newer_node, newer_leaves[0].hash).await;
+        assert!(!modified, "the file is modified from the newer revision");
+        assert_ne!(hash, newer.hash, "the file is cut as the newer content");
+        assert!(compared, "the newer content was not compared");
     })
     .await;
 }
