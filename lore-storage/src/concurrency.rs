@@ -173,7 +173,7 @@ pub fn fragment_permit_count(content_size: usize) -> u32 {
 
 /// Permits for a fragment of `content_size` bytes under a budget of
 /// `budget_kib` permits, never more than the budget.
-fn permit_count_within_budget(content_size: usize, budget_kib: usize) -> u32 {
+pub(crate) fn permit_count_within_budget(content_size: usize, budget_kib: usize) -> u32 {
     // Clamp before casting to u32 to avoid overflow for content sizes >= 4 TiB
     content_size
         .div_ceil(1024)

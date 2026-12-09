@@ -13,16 +13,21 @@ use tokio::fs::File;
 use tokio::io::AsyncSeekExt;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::channel;
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::concurrency::FRAGMENT_MINIMUM_COST_KIB;
 use crate::concurrency::fragment_budget_kib;
 use crate::concurrency::fragment_limiter;
+use crate::concurrency::fragment_limiter_owned;
 use crate::concurrency::fragment_permit_count;
+use crate::concurrency::permit_count_within_budget;
 use crate::error::StorageError;
 use crate::fragment_flags::FragmentFlags;
 use crate::immutable_store::ImmutableStore;
@@ -43,7 +48,9 @@ pub enum DefragmentSink {
     Mmap { ptr: *mut u8, len: usize },
     /// Write at offset to a file via seek+write (unordered, mutex-serialized).
     File { file: Arc<Mutex<File>> },
-    /// Stream buffers in content order to a caller-provided channel.
+    /// Stream buffers in content order to a caller-provided channel. The
+    /// stream holds all slots of the channel but one, and the fragment budget
+    /// for each buffer until the receiver takes it.
     Stream { sender: Sender<Bytes> },
 }
 
@@ -504,98 +511,178 @@ async fn fetch_unordered(
 async fn fetch_ordered_and_stream(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,
-    mut leaf_rx: Receiver<LeafReference>,
+    leaf_rx: Receiver<LeafReference>,
     sender: Sender<Bytes>,
     options: ReadOptions,
     remote_session: Option<Arc<StorageSession>>,
 ) -> Result<(), StorageError> {
     // See fetch_unordered: defragmentation leaves are always decompressed.
     let options = options.with_decompress();
-    let semaphore = fragment_limiter();
-
-    // At least one queued fetch: a budget below the minimum cost still serves reads.
-    let max_tasks = (fragment_budget_kib() / FRAGMENT_MINIMUM_COST_KIB as usize).max(1);
-    let (fetch_queue_tx, mut fetch_queue_rx) =
-        channel::<JoinHandle<Result<Bytes, StorageError>>>(max_tasks);
-
-    // Launcher: read leaf refs from walker, spawn fetch tasks, push handles
-    let launcher: JoinHandle<Result<(), StorageError>> = {
-        let store = store.clone();
-        let remote_session = remote_session.clone();
-        lore_base::lore_spawn!(async move {
-            while let Some(leaf) = leaf_rx.recv().await {
-                let permit_count = fragment_permit_count(leaf.expected_size as usize);
-                let permit = semaphore
-                    .acquire_many(permit_count)
-                    .await
-                    .map_err(|e| StorageError::internal_with_context(e, "permit"))?;
-
+    stream_in_order(
+        fragment_limiter_owned(),
+        fragment_budget_kib(),
+        leaf_rx,
+        sender,
+        move |leaf: LeafReference| {
+            let store = store.clone();
+            let remote_session = remote_session.clone();
+            async move {
                 let subaddress = Address {
                     context: leaf.context,
                     hash: leaf.hash,
                 };
-                let store = store.clone();
-                let remote_session = remote_session.clone();
-                let expected_size = leaf.expected_size;
-
-                let handle: JoinHandle<Result<Bytes, StorageError>> = lore_base::lore_spawn!(
-                    async move {
-                        let load_result =
-                            load_fragment(store, partition, subaddress, options, remote_session)
-                                .await;
-                        drop(permit);
-                        let (loaded_fragment, buffer) = load_result?;
-                        if loaded_fragment.flags & FragmentFlags::PayloadFragmented != 0 {
-                            return Err(StorageError::internal(
-                                "expected leaf fragment but peer returned an intermediate fragment list",
-                            ));
-                        }
-                        if buffer.len() as u64 != expected_size {
-                            return Err(StorageError::internal(format!(
-                                "leaf fragment content size {} does not match expected {expected_size}",
-                                buffer.len()
-                            )));
-                        }
-                        Ok(buffer)
-                    }
-                );
-
-                if fetch_queue_tx.send(handle).await.is_err() {
-                    break;
+                let (loaded_fragment, buffer) =
+                    load_fragment(store, partition, subaddress, options, remote_session).await?;
+                if loaded_fragment.flags & FragmentFlags::PayloadFragmented != 0 {
+                    return Err(StorageError::internal(
+                        "expected leaf fragment but peer returned an intermediate fragment list",
+                    ));
                 }
-            }
-            Ok(())
-        })
-    };
-
-    // Consumer: await handles in FIFO order, send to caller's channel
-    let mut result = Ok(());
-    while let Some(handle) = fetch_queue_rx.recv().await {
-        match handle
-            .await
-            .map_err(|e| StorageError::internal_with_context(e, "load task join"))
-            .and_then(|r| r)
-        {
-            Ok(buffer) => {
-                if result.is_ok() {
-                    result = sender
-                        .send(buffer)
-                        .await
-                        .map_err(|_err| StorageError::internal("stream send failed"));
+                if buffer.len() as u64 != leaf.expected_size {
+                    return Err(StorageError::internal(format!(
+                        "leaf fragment content size {} does not match expected {}",
+                        buffer.len(),
+                        leaf.expected_size
+                    )));
                 }
+                Ok(buffer)
             }
-            Err(e) => {
-                result = result.and(Err(e));
+        },
+    )
+    .await
+}
+
+/// A leaf of an ordered stream from the start of its fetch until the consumer
+/// receives its buffer: the fetch, aborted if the stream stops first, and the
+/// share of the fragment budget that its payload holds.
+struct OrderedFetch {
+    task: AbortOnDropHandle<Result<Bytes, StorageError>>,
+    permit: OwnedSemaphorePermit,
+}
+
+/// Sends the payloads of the leaves from `leaf_rx` to `sender` in content
+/// order, and fetches ahead with `load` within a budget of `budget_kib`
+/// permits of `semaphore`.
+///
+/// Each leaf takes its share of the budget before its fetch starts, in content
+/// order. The share stays with the payload while it is fetched, while it waits
+/// for the leaves before it, and while it waits in `sender`'s channel. It is
+/// returned when the consumer receives the buffer; from then on the buffer is
+/// the consumer's. So the payload that the consumer has not received is at
+/// most the budget, or one leaf when a single leaf is larger than the whole
+/// budget (its request is capped at the whole budget).
+///
+/// To see when the consumer receives a buffer, the stream holds every slot of
+/// `sender`'s channel but one: one buffer waits there at a time, and its slot
+/// is free again once the consumer has taken it.
+///
+/// Shares are taken in content order, so the next buffer the consumer needs
+/// has its share before any later leaf takes one: later fetches that hold the
+/// rest of the budget cannot keep a slow first fetch from finishing.
+///
+/// When the receiver is dropped, or a fetch fails, the queued fetches and the
+/// launcher are aborted and their shares returned. A failed fetch ends the
+/// stream after the buffers before it, and its error is returned.
+async fn stream_in_order<L, F>(
+    semaphore: Arc<Semaphore>,
+    budget_kib: usize,
+    mut leaf_rx: Receiver<LeafReference>,
+    sender: Sender<Bytes>,
+    load: L,
+) -> Result<(), StorageError>
+where
+    L: Fn(LeafReference) -> F + Send + 'static,
+    F: Future<Output = Result<Bytes, StorageError>> + Send + 'static,
+{
+    let closed = || StorageError::internal("stream send failed");
+
+    // Every queued fetch holds at least the minimum cost, or the whole budget
+    // when the budget is below it, so the budget already bounds this queue.
+    let max_tasks = (budget_kib / FRAGMENT_MINIMUM_COST_KIB as usize).max(1);
+    let (fetch_queue_tx, mut fetch_queue_rx) = channel::<OrderedFetch>(max_tasks);
+
+    // Launcher: take each leaf's share in content order, then start its fetch.
+    let launcher = AbortOnDropHandle::new(lore_base::lore_spawn!(async move {
+        while let Some(leaf) = leaf_rx.recv().await {
+            let permit = semaphore
+                .clone()
+                .acquire_many_owned(permit_count_within_budget(
+                    leaf.expected_size as usize,
+                    budget_kib,
+                ))
+                .await
+                .map_err(|e| StorageError::internal_with_context(e, "permit"))?;
+            let task = AbortOnDropHandle::new(lore_base::lore_spawn!(load(leaf)));
+            if fetch_queue_tx
+                .send(OrderedFetch { task, permit })
+                .await
+                .is_err()
+            {
+                break;
             }
         }
-    }
+        Ok::<(), StorageError>(())
+    }));
 
-    result.and(
-        launcher
-            .await
-            .map_err(|e| StorageError::internal_with_context(e, "stream queue join"))
-            .and_then(|r| r),
-    )
+    let _held_slots = match sender.max_capacity() - 1 {
+        0 => None,
+        slots => Some(sender.reserve_many(slots).await.map_err(|_err| closed())?),
+    };
+
+    // The share of the buffer that waits in the channel for the consumer.
+    let mut sent_permit: Option<OwnedSemaphorePermit> = None;
+    let result = loop {
+        // The free slot: the consumer has taken the buffer sent before.
+        let Ok(slot) = sender.reserve().await else {
+            break Err(closed());
+        };
+        drop(sent_permit.take());
+
+        let next = tokio::select! {
+            () = sender.closed() => break Err(closed()),
+            next = fetch_queue_rx.recv() => next,
+        };
+        let Some(mut fetch) = next else {
+            break Ok(());
+        };
+        let loaded = tokio::select! {
+            () = sender.closed() => break Err(closed()),
+            joined = &mut fetch.task => joined
+                .map_err(|e| StorageError::internal_with_context(e, "load task join"))
+                .and_then(|r| r),
+        };
+        match loaded {
+            Ok(buffer) => {
+                slot.send(buffer);
+                sent_permit = Some(fetch.permit);
+            }
+            Err(e) => break Err(e),
+        }
+    };
+
+    let result = match result {
+        Ok(()) => {
+            drop(fetch_queue_rx);
+            launcher
+                .await
+                .map_err(|e| StorageError::internal_with_context(e, "stream queue join"))
+                .and_then(|r| r)
+        }
+        Err(e) => {
+            // Abort the launcher before the queued fetches return their shares,
+            // so that it does not start another fetch with them.
+            drop(launcher);
+            drop(fetch_queue_rx);
+            Err(e)
+        }
+    };
+
+    // The last buffer keeps its share until the consumer takes it, or drops
+    // the receiver.
+    if sent_permit.is_some() {
+        let _ = sender.reserve().await;
+    }
+    result
 }
 
 /// Write sink for file/mmap targets.
@@ -1734,6 +1821,389 @@ mod tests {
                 err.to_string().contains("recursion depth exceeded"),
                 "unexpected error: {err}"
             );
+        }
+    }
+
+    mod stream_in_order {
+        //! The ordered stream's budget, order, cancellation and errors, with
+        //! scripted fetches and a budget of the test's own.
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        use tokio::sync::watch;
+        use tokio::time::timeout;
+
+        use super::*;
+
+        const KIB: usize = 1024;
+        /// A working stream ends in milliseconds; a stalled one never does.
+        const WITHIN: Duration = Duration::from_secs(30);
+
+        /// What a scripted fetch does.
+        #[derive(Clone, Copy)]
+        enum Fetch {
+            /// Returns its payload at once.
+            Now,
+            /// Returns its payload after this long.
+            After(Duration),
+            /// Returns its payload when the test opens the gate.
+            Gated,
+            /// Never returns.
+            Never,
+            /// Fails.
+            Fail,
+        }
+
+        /// The payload that the consumer has not received, counted from the
+        /// start of each fetch, and the fetches that run or were abandoned.
+        #[derive(Default)]
+        struct Ledger {
+            unreceived: AtomicUsize,
+            peak: AtomicUsize,
+            started: AtomicUsize,
+            returned: AtomicUsize,
+            running: AtomicUsize,
+            abandoned: AtomicUsize,
+        }
+
+        /// One running fetch; counts as abandoned if dropped before it returns.
+        struct Running {
+            ledger: Arc<Ledger>,
+            returned: bool,
+        }
+
+        impl Running {
+            fn start(ledger: &Arc<Ledger>, size: usize) -> Self {
+                ledger.started.fetch_add(1, Ordering::SeqCst);
+                ledger.running.fetch_add(1, Ordering::SeqCst);
+                let unreceived = ledger.unreceived.fetch_add(size, Ordering::SeqCst) + size;
+                ledger.peak.fetch_max(unreceived, Ordering::SeqCst);
+                Self {
+                    ledger: ledger.clone(),
+                    returned: false,
+                }
+            }
+
+            fn returned(mut self) {
+                self.returned = true;
+                self.ledger.returned.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        impl Drop for Running {
+            fn drop(&mut self) {
+                self.ledger.running.fetch_sub(1, Ordering::SeqCst);
+                if !self.returned {
+                    self.ledger.abandoned.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        struct Stream {
+            budget_kib: usize,
+            semaphore: Arc<Semaphore>,
+            ledger: Arc<Ledger>,
+            gate: watch::Sender<bool>,
+            receiver: Option<Receiver<Bytes>>,
+            task: JoinHandle<Result<(), StorageError>>,
+        }
+
+        /// Streams leaves of `sizes` under a budget of `budget_kib` permits to
+        /// a channel of `capacity` slots; leaf `i`'s fetch does `script(i)`,
+        /// and its payload is `size` bytes of the value `i`.
+        fn stream(
+            budget_kib: usize,
+            sizes: &[usize],
+            capacity: usize,
+            script: impl Fn(usize) -> Fetch + Send + Sync + 'static,
+        ) -> Stream {
+            let semaphore = Arc::new(Semaphore::new(budget_kib));
+            let ledger = Arc::new(Ledger::default());
+            let gate = watch::Sender::new(false);
+            let mut offset = 0;
+            let mut index_of = HashMap::new();
+            let leaves: Vec<LeafReference> = sizes
+                .iter()
+                .enumerate()
+                .map(|(index, &size)| {
+                    index_of.insert(offset as u64, index);
+                    let leaf = LeafReference {
+                        hash: Hash::default(),
+                        offset_content: offset as u64,
+                        expected_size: size as u64,
+                        context: Context::default(),
+                    };
+                    offset += size;
+                    leaf
+                })
+                .collect();
+
+            let (leaf_tx, leaf_rx) = channel::<LeafReference>(PIPELINE_LEAF_CHANNEL_SIZE);
+            lore_base::lore_spawn!(async move {
+                for leaf in leaves {
+                    if leaf_tx.send(leaf).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let load = {
+                let ledger = ledger.clone();
+                let gate = gate.subscribe();
+                move |leaf: LeafReference| {
+                    let index = index_of[&leaf.offset_content];
+                    let size = leaf.expected_size as usize;
+                    let fetch = script(index);
+                    let ledger = ledger.clone();
+                    let mut gate = gate.clone();
+                    async move {
+                        let running = Running::start(&ledger, size);
+                        match fetch {
+                            Fetch::Now => {}
+                            Fetch::After(delay) => tokio::time::sleep(delay).await,
+                            Fetch::Gated => {
+                                let _ = gate.wait_for(|open| *open).await;
+                            }
+                            Fetch::Never => std::future::pending::<()>().await,
+                            Fetch::Fail => {
+                                ledger.unreceived.fetch_sub(size, Ordering::SeqCst);
+                                running.returned();
+                                return Err(StorageError::internal("scripted fetch failure"));
+                            }
+                        }
+                        running.returned();
+                        Ok(Bytes::from(vec![index as u8; size]))
+                    }
+                }
+            };
+
+            let (sender, receiver) = channel::<Bytes>(capacity);
+            let task = lore_base::lore_spawn!(stream_in_order(
+                semaphore.clone(),
+                budget_kib,
+                leaf_rx,
+                sender,
+                load
+            ));
+            Stream {
+                budget_kib,
+                semaphore,
+                ledger,
+                gate,
+                receiver: Some(receiver),
+                task,
+            }
+        }
+
+        impl Stream {
+            /// Receives the next buffer, which must be leaf `index` of `size`
+            /// bytes. The consumer owns it from here on.
+            async fn take(&mut self, index: usize, size: usize) {
+                let receiver = self.receiver.as_mut().expect("receiver");
+                let buffer = timeout(WITHIN, receiver.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("leaf {index} never arrived"))
+                    .unwrap_or_else(|| panic!("the stream ended before leaf {index}"));
+                assert_eq!(buffer.len(), size, "size of leaf {index}");
+                assert!(
+                    buffer.iter().all(|&byte| byte == index as u8),
+                    "content of leaf {index}"
+                );
+                self.ledger.unreceived.fetch_sub(size, Ordering::SeqCst);
+            }
+
+            /// Expects the end of the stream, and returns the stream's result.
+            async fn end(&mut self) -> Result<(), StorageError> {
+                let receiver = self.receiver.as_mut().expect("receiver");
+                let next = timeout(WITHIN, receiver.recv())
+                    .await
+                    .expect("the stream never ended");
+                assert!(next.is_none(), "a buffer after the last leaf");
+                timeout(WITHIN, &mut self.task)
+                    .await
+                    .expect("the stream task never ended")
+                    .expect("stream task")
+            }
+
+            /// Waits until `done` holds for the ledger.
+            async fn until(&self, what: &str, done: impl Fn(&Ledger) -> bool) {
+                timeout(WITHIN, async {
+                    while !done(&self.ledger) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("never: {what}"));
+            }
+
+            /// Waits until every fetch has stopped and the whole budget is free.
+            async fn settled(&self) {
+                self.until("every fetch stopped and the budget returned", |ledger| {
+                    ledger.running.load(Ordering::SeqCst) == 0
+                        && self.semaphore.available_permits() == self.budget_kib
+                })
+                .await;
+            }
+
+            fn peak(&self) -> usize {
+                self.ledger.peak.load(Ordering::SeqCst)
+            }
+
+            fn started(&self) -> usize {
+                self.ledger.started.load(Ordering::SeqCst)
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_slow_consumer_holds_the_stream_to_the_budget() {
+            // Room for four leaves, and a channel that could hold sixteen.
+            const LEAF: usize = 8 * KIB;
+            let budget = 4 * LEAF;
+            let sizes = vec![LEAF; 64];
+            let mut stream = stream(budget / KIB, &sizes, 16, |_| Fetch::Now);
+            for (index, &size) in sizes.iter().enumerate() {
+                stream.take(index, size).await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            stream.end().await.expect("stream");
+            stream.settled().await;
+            // The payload not yet received is within the budget; the one more
+            // leaf is the buffer the consumer has just received and not yet
+            // counted.
+            assert!(
+                stream.peak() <= budget + LEAF,
+                "{} bytes not received, budget {budget}",
+                stream.peak()
+            );
+            assert!(
+                stream.peak() >= budget,
+                "the stream fetched only {} bytes ahead, budget {budget}",
+                stream.peak()
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn dropping_a_stalled_receiver_returns_the_budget_and_stops_the_fetches() {
+            // Room for six leaves. Leaves 0 to 3 return, the later ones never.
+            const LEAF: usize = 8 * KIB;
+            let sizes = vec![LEAF; 64];
+            let mut stream = stream(6 * LEAF / KIB, &sizes, 16, |index| {
+                if index < 4 { Fetch::Now } else { Fetch::Never }
+            });
+            stream.take(0, LEAF).await;
+            // Leaf 0's share went to leaf 6; leaves 1 to 6 now hold the budget.
+            stream
+                .until("leaves 1 to 6 started", |ledger| {
+                    ledger.started.load(Ordering::SeqCst) == 7
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(stream.started(), 7, "a fetch started beyond the budget");
+            assert_eq!(stream.semaphore.available_permits(), 0);
+
+            drop(stream.receiver.take());
+            let result = timeout(WITHIN, &mut stream.task)
+                .await
+                .expect("the stream did not end when its receiver was dropped")
+                .expect("stream task");
+            assert!(
+                result.is_err(),
+                "a dropped receiver ends the stream with an error"
+            );
+            stream.settled().await;
+            assert_eq!(
+                stream.ledger.abandoned.load(Ordering::SeqCst),
+                3,
+                "the fetches of leaves 4 to 6 are abandoned"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                stream.started(),
+                7,
+                "a fetch started after the stream ended"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_slow_first_fetch_finishes_while_later_ones_hold_the_budget() {
+            // Room for four leaves; leaf 0 returns only when the gate opens.
+            const LEAF: usize = 8 * KIB;
+            let budget = 4 * LEAF;
+            let sizes = vec![LEAF; 32];
+            let mut stream = stream(budget / KIB, &sizes, 16, |index| {
+                if index == 0 { Fetch::Gated } else { Fetch::Now }
+            });
+            stream
+                .until("leaves 1 to 3 returned while leaf 0 waits", |ledger| {
+                    ledger.returned.load(Ordering::SeqCst) == 3
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(stream.started(), 4, "a fetch started beyond the budget");
+            assert_eq!(stream.semaphore.available_permits(), 0);
+
+            stream.gate.send_replace(true);
+            for (index, &size) in sizes.iter().enumerate() {
+                stream.take(index, size).await;
+            }
+            stream.end().await.expect("stream");
+            stream.settled().await;
+            assert!(stream.peak() <= budget + LEAF);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn fetches_that_finish_out_of_order_are_sent_in_order() {
+            // Every leaf fits; leaf i returns after (24 - i) ms, the last first.
+            let sizes: Vec<usize> = (0..24).map(|index| KIB + 37 * index).collect();
+            let mut stream = stream(1024, &sizes, 4, |index| {
+                Fetch::After(Duration::from_millis(24 - index as u64))
+            });
+            for (index, &size) in sizes.iter().enumerate() {
+                stream.take(index, size).await;
+            }
+            stream.end().await.expect("stream");
+            stream.settled().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_budget_below_one_leaf_streams_one_leaf_at_a_time() {
+            // A budget of 1 KiB and leaves of the largest fragment size: each
+            // leaf's request is capped at the whole budget.
+            const LEAF: usize = crate::FRAGMENT_SIZE_THRESHOLD;
+            let sizes = vec![LEAF; 8];
+            let mut stream = stream(1, &sizes, 1, |_| Fetch::Now);
+            for (index, &size) in sizes.iter().enumerate() {
+                stream.take(index, size).await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            stream.end().await.expect("stream");
+            stream.settled().await;
+            // One leaf not received, and the one the consumer has just received.
+            assert!(stream.peak() <= 2 * LEAF, "{} bytes", stream.peak());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_failed_fetch_ends_the_stream_after_the_leaves_before_it() {
+            // Leaf 3 fails; the leaves after 4 never return.
+            const LEAF: usize = 8 * KIB;
+            let sizes = vec![LEAF; 32];
+            let mut stream = stream(8 * LEAF / KIB, &sizes, 16, |index| match index {
+                3 => Fetch::Fail,
+                0..=4 => Fetch::Now,
+                _ => Fetch::Never,
+            });
+            for index in 0..3 {
+                stream.take(index, LEAF).await;
+            }
+            let error = stream.end().await.expect_err("the failure is returned");
+            assert!(
+                error.to_string().contains("scripted fetch failure"),
+                "unexpected error: {error}"
+            );
+            stream.settled().await;
+            assert!(stream.ledger.abandoned.load(Ordering::SeqCst) > 0);
         }
     }
 }
