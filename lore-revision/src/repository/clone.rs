@@ -907,7 +907,13 @@ pub async fn clone(
         identity: resolved_identity,
         shared_store_to_use: options.shared_store_options.clone(),
         store: Some(StoreConfig::client_default()),
-        file: Some(FileConfig::default()),
+        // The new repository keeps the file I/O that it was cloned with: `create_local`
+        // writes this config before `load_and_connect_with_token` reads it, so the files
+        // of this clone and of every later command are written the same way.
+        file: Some(FileConfig {
+            direct_io: Some(options.direct_file_io),
+            ..FileConfig::default()
+        }),
     };
 
     let repository_metadata = {
