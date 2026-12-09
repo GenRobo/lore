@@ -633,6 +633,9 @@ pub async fn write_content(
 ) -> Result<(Address, Fragment), StorageError> {
     // Check if data should be a single fragment
     if buffer.len() <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
+        // Reserve the buffer's share of the memory budget before the copy, so
+        // the budget bounds the copies of many small files written at once.
+        let permit = crate::concurrency::acquire_fragment_memory_permit(buffer.len()).await;
         let buffer = if flags.clone_buffer {
             Bytes::copy_from_slice(buffer.as_ref())
         } else {
@@ -647,7 +650,6 @@ pub async fn write_content(
             size_payload: buffer.len() as u32,
             size_content: buffer.len() as u64,
         };
-        let permit = crate::concurrency::acquire_fragment_memory_permit(buffer.len()).await;
         let result = store_fragment(
             store,
             partition,

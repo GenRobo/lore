@@ -7,6 +7,12 @@ publish = false
 [lib]
 name = "lore_storage"
 
+# Installs a counting allocator before the first allocation and owns the
+# process-wide fragment budget, so it runs as its own process without libtest.
+[[test]]
+name = "fragment_memory_budget"
+harness = false
+
 [dependencies]
 async-trait = { workspace = true }
 bitflags = { workspace = true }
