@@ -6571,21 +6571,25 @@ pub async fn is_file_modified(
             "Hash check file {file_path} - file size {file_size} node size {node_size}, file mtime {file_mtime}, node mtime {node_mtime}, force {force_check_hash}"
         );
         let absolute_path = file_path.to_absolute_path(repository.require_path()?);
-        let file_hash = immutable::hash_file(
+        let file_hash = immutable::hash_file_compared(
             repository.clone(),
             &absolute_path,
-            Some(node.address),
-            Some(node.size as usize),
+            node.address,
+            node.size as usize,
         )
         .await
         .internal("Failed to hash file")
         .map_err(StateError::from);
 
         if let Ok(file_hash) = file_hash {
-            if file_hash == node.address.hash {
+            if file_hash.hash == node.address.hash {
                 lore_trace!("File {file_path} unmodified, content hash equal to node");
                 file_modified_time_store(repository.clone(), file_path, file_mtime).await;
-                return Ok((false, file_hash));
+                return Ok((false, file_hash.hash));
+            } else if file_hash.differs_from(node.address) {
+                // Proven different, so comparing all of the stored content is not needed.
+                lore_trace!("File {file_path} differs from a verified chunk of the node, modified");
+                return Ok((true, file_hash.hash));
             } else if file_size <= CONTENT_COMPARE_MAX_SIZE
                 && is_file_content_equal(
                     repository.clone(),
@@ -6599,14 +6603,14 @@ pub async fn is_file_modified(
                     "File {file_path} hash mismatch but content equal (chunking compatibility)"
                 );
                 file_modified_time_store(repository.clone(), file_path, file_mtime).await;
-                return Ok((false, file_hash));
+                return Ok((false, file_hash.hash));
             } else {
                 lore_trace!("File {file_path} hash mismatch, modified");
-                return Ok((true, file_hash));
+                return Ok((true, file_hash.hash));
             }
         } else if repository.working_root_binding().is_some() {
             // Never clear a mounted change just because its content is unreadable.
-            return file_hash.map(|hash| (false, hash));
+            return file_hash.map(|file_hash| (false, file_hash.hash));
         } else {
             lore_trace!("File {file_path} hash failed, consider unmodified");
         }
