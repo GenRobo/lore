@@ -56,6 +56,10 @@ pub fn client_main() -> ExitCode {
         lore::set_thread_limit(max_threads);
     }
 
+    if let Some(mib) = cli.fragment_memory_budget {
+        lore::set_fragment_memory_budget_mib(usize::try_from(mib).unwrap_or(usize::MAX));
+    }
+
     let globals = lore_globals_from_args(&cli);
 
     let result = handle_lore_commands(cli_command, globals);
