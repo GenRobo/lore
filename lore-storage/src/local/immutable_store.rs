@@ -90,11 +90,12 @@ pub const DEFAULT_FLUSH_DELAY_SECONDS: u64 = 5;
 
 const DOT_COMPACT: &str = "compact";
 
-// 256 u32 makes the u32 growvec chunks 2048 bytes in size
-const CHUNK_SIZE_U32: usize = 256;
-
-// 32 entries makes the ImmutableStoreEntry growvec chunks 3072 bytes in size
-const CHUNK_SIZE_ENTRY: usize = 32;
+// Most populated buckets hold few entries (a store at level 256 spreads its entries over
+// 65536 buckets), and each allocates at least one chunk of each kind, so the chunks are
+// small: 16 u32 are 64 bytes, 4 ImmutableStoreEntry are 384 bytes. A bucket file stores flat
+// element arrays, so the chunk size is not part of its format.
+const CHUNK_SIZE_U32: usize = 16;
+const CHUNK_SIZE_ENTRY: usize = 4;
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Eq, Hash, IntoBytes, FromBytes, Immutable, PartialEq)]
