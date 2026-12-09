@@ -5,10 +5,10 @@
 //! file.
 //!
 //! A write with `clone_buffer` set copies each chunk before it hashes and
-//! stores it, and a write of a file copies each chunk out of the window it
-//! reads. The copy must wait for the chunk's share of the budget, so the
-//! process holds at most the budget in copies for a file of any size, and for
-//! any number of small files written at once.
+//! stores it, and a write or a hash of a file copies each chunk out of the
+//! window it reads. The copy must wait for the chunk's share of the budget, so
+//! the process holds at most the budget in copies for a file of any size, and
+//! for any number of small files written at once.
 //!
 //! This test runs without the libtest harness and without the standard
 //! runtime's start-up, which allocates the main thread's name on Unix: its C
@@ -75,6 +75,8 @@ fn run(installed: bool) {
         heap_budget::large_file(&store, buffer.clone(), LIVE_HEAP_BOUND).await;
         heap_budget::large_file_from_path(&store, buffer.slice(..64 * MIB), LIVE_HEAP_BOUND).await;
         heap_budget::large_file_from_path(&store, buffer.clone(), LIVE_HEAP_BOUND).await;
+        heap_budget::changed_file_hash(buffer.slice(..64 * MIB), LIVE_HEAP_BOUND).await;
+        heap_budget::changed_file_hash(buffer.clone(), LIVE_HEAP_BOUND).await;
         heap_budget::many_small_files(
             &store,
             buffer.slice(..100 * MIB),

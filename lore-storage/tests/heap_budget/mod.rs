@@ -208,6 +208,50 @@ async fn measure<T: Send + 'static>(
     )
 }
 
+/// Runs `work` to its end, and returns its output, the largest live heap it
+/// added and the largest resident memory it added.
+///
+/// Nothing holds the work, so a thread of its own samples the resident memory
+/// as often as it can: a timer of the runtime may wake only every 15 ms.
+async fn measure_to_end<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> (T, usize, usize) {
+    let mut resident = Resident::new();
+    let resident_baseline = resident.sample();
+    let resident_peak = Arc::new(AtomicUsize::new(resident_baseline));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let resident_peak = resident_peak.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                resident_peak.fetch_max(resident.sample(), Ordering::Relaxed);
+            }
+            resident_peak.fetch_max(resident.sample(), Ordering::Relaxed);
+        })
+    };
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+
+    let mut tasks = JoinSet::new();
+    lore_base::lore_spawn!(tasks, work);
+    let output = tasks
+        .join_next()
+        .await
+        .expect("work task")
+        .expect("work task panicked");
+    let heap = PEAK.load(Ordering::Relaxed) - baseline;
+    done.store(true, Ordering::Relaxed);
+    sampler.join().expect("sampler thread panicked");
+    (
+        output,
+        heap,
+        resident_peak
+            .load(Ordering::Relaxed)
+            .saturating_sub(resident_baseline),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // A store that holds each write until the test opens it, then discards it
 
@@ -475,6 +519,99 @@ pub async fn large_file_from_path(store: &Arc<HeldStore>, buffer: Bytes, bound: 
     assert!(
         resident <= bound,
         "a file of {} MiB grew the resident memory by {resident} bytes, over the bound of {bound}",
+        size / MIB
+    );
+    resident
+}
+
+/// A tracked file changed in place at the same length, hashed with `hash_file`
+/// against its previous address, as `file stage --scan` hashes it: the chunks
+/// before the change are compared with the previous fragment list, then the
+/// whole file is cut again for its new hash. Only a window of the file and the
+/// chunks the free budget admits are in memory, so the live heap and the
+/// resident memory each grow by at most `bound`. The hash is that of the
+/// changed bytes cut from one buffer. Returns how much the resident memory
+/// grew.
+pub async fn changed_file_hash(buffer: Bytes, bound: usize) -> usize {
+    let size = buffer.len();
+    let dir = std::env::temp_dir().join(format!(
+        "lore-storage-heap-budget-{}-hash-{}-mib",
+        std::process::id(),
+        size / MIB
+    ));
+    std::fs::create_dir_all(&dir).expect("create the directory");
+    let store: Arc<dyn ImmutableStore> = lore_storage::LocalImmutableStore::new(
+        Some(dir.join("store")),
+        lore_storage::ImmutableStoreSettings::default(),
+    )
+    .await
+    .expect("create the store");
+    let path = dir.join("file");
+    std::fs::write(&path, &buffer).expect("write the file");
+    let (previous, _) = lore_storage::write_from_file(
+        store.clone(),
+        partition(),
+        &path,
+        context(),
+        WriteOptions::default(),
+        None,
+        None,
+    )
+    .await
+    .expect("write the file");
+
+    // Change 4 KiB three quarters into the file, at the same length.
+    let mut changed = buffer.to_vec();
+    let at = size / 4 * 3;
+    for byte in &mut changed[at..at + 4096] {
+        *byte = !*byte;
+    }
+    std::fs::write(&path, &changed).expect("change the file");
+    let (expected, _) = lore_storage::write_fragmented(
+        store.clone(),
+        partition(),
+        previous.context,
+        Bytes::from(changed),
+        WriteOptions::default().no_remote_write(),
+        true,
+        None,
+        None,
+    )
+    .await
+    .expect("hash the changed buffer");
+
+    let task_path = path.clone();
+    let (hash, heap, resident) = measure_to_end(async move {
+        lore_storage::hash_file(
+            store,
+            partition(),
+            &task_path,
+            Some(previous),
+            Some(size),
+            None,
+        )
+        .await
+    })
+    .await;
+    std::fs::remove_dir_all(&dir).expect("remove the directory");
+    let hash = hash.expect("hash the changed file");
+
+    println!(
+        "changed file of {} MiB hashed: live heap grew by at most {:.1} MiB, resident memory by {:.1} MiB",
+        size / MIB,
+        heap as f64 / MIB as f64,
+        resident as f64 / MIB as f64
+    );
+    assert_ne!(expected.hash, previous.hash, "the change changes the hash");
+    assert_eq!(hash, expected.hash, "the file has the hash of its bytes");
+    assert!(
+        heap <= bound,
+        "hashing a file of {} MiB grew the live heap by {heap} bytes, over the bound of {bound}",
+        size / MIB
+    );
+    assert!(
+        resident <= bound,
+        "hashing a file of {} MiB grew the resident memory by {resident} bytes, over the bound of {bound}",
         size / MIB
     );
     resident

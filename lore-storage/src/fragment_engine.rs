@@ -420,7 +420,8 @@ pub async fn write_fragmented(
 
 /// Reads the `size` bytes of `file` a window of `window_size` bytes at a time,
 /// and stores them as [`write_fragmented`] stores the same bytes in one buffer:
-/// the same chunks, fragments and root address.
+/// the same chunks, fragments and root address. In `hash_only` mode the chunks
+/// are only hashed, as in [`write_fragmented`].
 ///
 /// Only the window and the chunks the memory budget admits are in memory at
 /// once. Each chunk is copied out of the window into a buffer of its own once
@@ -437,6 +438,7 @@ pub(crate) async fn write_fragmented_file<R: Read + Send + 'static>(
     size: usize,
     window_size: usize,
     flags: WriteOptions,
+    hash_only: bool,
     remote_session: Option<Arc<StorageSession>>,
     tracker: Option<Arc<WriteTracker>>,
 ) -> Result<(Address, Fragment), StorageError> {
@@ -453,7 +455,7 @@ pub(crate) async fn write_fragmented_file<R: Read + Send + 'static>(
         partition,
         context,
         flags,
-        false,
+        hash_only,
         remote_session,
         tracker,
         size.div_ceil(FRAGMENT_SIZE_EXPECTED),
@@ -979,6 +981,7 @@ mod tests {
                         content.len(),
                         window,
                         WriteOptions::default(),
+                        false,
                         None,
                         None,
                     )

@@ -683,7 +683,7 @@ pub async fn write_content(
 /// Write content from a file.
 ///
 /// Takes a store, partition, and optional remote session directly. A file of at
-/// most [`MMAP_READ_THRESHOLD`](crate::defragment::MMAP_READ_THRESHOLD) bytes is
+/// most [`READ_WHOLE_THRESHOLD`](crate::defragment::READ_WHOLE_THRESHOLD) bytes is
 /// read whole; a larger one is read that many bytes at a time, so that only the
 /// window and the chunks the memory budget admits are in memory at once.
 #[allow(clippy::too_many_arguments)]
@@ -750,8 +750,9 @@ pub async fn write_from_file(
                 file,
                 path,
                 size,
-                crate::defragment::MMAP_READ_THRESHOLD as usize,
+                crate::defragment::READ_WHOLE_THRESHOLD as usize,
                 flags,
+                false,
                 remote_session,
                 tracker,
             )
@@ -831,11 +832,12 @@ pub async fn hash_file(
         // Failed to load or size mismatch — fall through to re-fragment
     }
 
-    // Open the file for fragmented hashing (mmap for large files, buffered otherwise)
+    // Open the file for fragmented hashing: read whole if it is small, else a
+    // window at a time.
     let mut retry = crate::retry(10, 10_000, 10);
-    let (buffer, _is_mmapped) = loop {
-        match crate::defragment::open_mmap_read(path).await {
-            Ok(result) => break result,
+    let opened = loop {
+        match crate::defragment::open_read(path).await {
+            Ok(opened) => break opened,
             Err(err) => {
                 if !retry.wait().await {
                     return Err(StorageError::internal_with_context(
@@ -846,6 +848,17 @@ pub async fn hash_file(
             }
         }
     };
+    let mut input = match opened {
+        OpenedFile::Content(buffer) => HashInput::Whole(buffer),
+        OpenedFile::Large { file, size } => HashInput::Windowed(ForwardWindow {
+            file: Some(file),
+            size,
+            buffer: Vec::new(),
+            start: 0,
+        }),
+    };
+    let read_error =
+        |err| StorageError::internal_with_context(err, &format!("read file: {}", path.display()));
 
     // If we have a non-empty previous fragment list, check if chunks still match
     if let Some(ref frag_bytes) = fragment_list {
@@ -915,8 +928,12 @@ pub async fn hash_file(
                 } else {
                     let current_offset = current.offset_content as usize;
                     let end_offset = current_offset + chunk_size;
-                    if end_offset <= buffer.len() {
-                        let file_hash = Hash::hash_buffer(&buffer[current_offset..end_offset]);
+                    if end_offset <= input.size() {
+                        let chunk = input
+                            .range(current_offset, end_offset)
+                            .await
+                            .map_err(read_error)?;
+                        let file_hash = Hash::hash_buffer(chunk);
                         if file_hash != current.hash {
                             lore_base::lore_trace!(
                                 "Checking previous chunk {index} [{current_offset}..{end_offset}] hash yielded different file hash, abandon {}",
@@ -932,7 +949,7 @@ pub async fn hash_file(
                         }
                     } else {
                         lore_base::lore_trace!(
-                            "Previous chunk {index} [{current_offset}..{end_offset}] extends beyond buffer end, hash mismatch for {}",
+                            "Previous chunk {index} [{current_offset}..{end_offset}] extends beyond file end, hash mismatch for {}",
                             path.display()
                         );
                         hash_match = false;
@@ -950,19 +967,119 @@ pub async fn hash_file(
     }
 
     // No usable previous fragmentation or chunks changed — re-fragment and hash
-    let (address, _) = write_fragmented(
-        store,
-        partition,
-        previous.context,
-        buffer,
-        WriteOptions::default().no_remote_write(),
-        true,
-        None,
-        None,
-    )
-    .await?;
+    let (address, _) = match input {
+        HashInput::Whole(buffer) => {
+            write_fragmented(
+                store,
+                partition,
+                previous.context,
+                buffer,
+                WriteOptions::default().no_remote_write(),
+                true,
+                None,
+                None,
+            )
+            .await?
+        }
+        HashInput::Windowed(window) => {
+            let size = window.size;
+            let file = window.into_file_from_start().map_err(read_error)?;
+            write_fragmented_file(
+                store,
+                partition,
+                previous.context,
+                file,
+                path,
+                size,
+                crate::defragment::READ_WHOLE_THRESHOLD as usize,
+                WriteOptions::default().no_remote_write(),
+                true,
+                None,
+                None,
+            )
+            .await?
+        }
+    };
 
     Ok(address.hash)
+}
+
+/// The content of a file being hashed: read whole, or read forward a window at
+/// a time.
+enum HashInput {
+    Whole(Bytes),
+    Windowed(ForwardWindow),
+}
+
+impl HashInput {
+    fn size(&self) -> usize {
+        match self {
+            HashInput::Whole(buffer) => buffer.len(),
+            HashInput::Windowed(window) => window.size,
+        }
+    }
+
+    /// The bytes `start..end` of the file, which ends at or before its size and
+    /// spans at most the largest chunk.
+    async fn range(&mut self, start: usize, end: usize) -> std::io::Result<&[u8]> {
+        match self {
+            HashInput::Whole(buffer) => Ok(&buffer[start..end]),
+            HashInput::Windowed(window) => window.range(start, end).await,
+        }
+    }
+}
+
+/// A large file read forward one window of
+/// [`READ_WHOLE_THRESHOLD`](crate::defragment::READ_WHOLE_THRESHOLD) bytes at a
+/// time, for ranges of it in ascending order.
+struct ForwardWindow {
+    /// The file; taken only while a blocking read holds it.
+    file: Option<std::fs::File>,
+    size: usize,
+    buffer: Vec<u8>,
+    /// Offset in the file of `buffer[0]`.
+    start: usize,
+}
+
+impl ForwardWindow {
+    async fn range(&mut self, start: usize, end: usize) -> std::io::Result<&[u8]> {
+        if start < self.start || end > self.start + self.buffer.len() {
+            let read_size =
+                (crate::defragment::READ_WHOLE_THRESHOLD as usize).min(self.size - start);
+            // A failed task ends the hash, so the file is always back here.
+            let mut file = self.file.take().expect("the file is back after each read");
+            let mut buffer = std::mem::take(&mut self.buffer);
+            let (file, buffer, read) = lore_base::lore_spawn_blocking!(move || {
+                use std::io::Read;
+                use std::io::Seek;
+
+                buffer.resize(read_size, 0);
+                let read = file
+                    .seek(std::io::SeekFrom::Start(start as u64))
+                    .and_then(|_| file.read_exact(&mut buffer));
+                (file, buffer, read)
+            })
+            .await
+            .map_err(std::io::Error::other)?;
+            self.file = Some(file);
+            self.buffer = buffer;
+            self.start = start;
+            if let Err(err) = read {
+                self.buffer.clear();
+                return Err(err);
+            }
+        }
+        Ok(&self.buffer[start - self.start..end - self.start])
+    }
+
+    /// The file, positioned at its start.
+    fn into_file_from_start(self) -> std::io::Result<std::fs::File> {
+        use std::io::Seek;
+
+        let mut file = self.file.expect("the file is back after each read");
+        file.rewind()?;
+        Ok(file)
+    }
 }
 
 /// Follower future: waits for the leader token to fire, then observes the
@@ -2163,7 +2280,7 @@ mod tests {
         assert!(address.hash.is_zero());
         assert_eq!(fragment.size_content, 0);
 
-        let window = crate::defragment::MMAP_READ_THRESHOLD as usize;
+        let window = crate::defragment::READ_WHOLE_THRESHOLD as usize;
         let largest_chunk = crate::compress::FRAGMENT_SIZE_THRESHOLD;
         for size in [
             1,
@@ -2208,6 +2325,88 @@ mod tests {
             .expect("write the file");
             assert_eq!(actual.0, expected.0, "{size} bytes");
             assert_eq!(actual.1.size_content, size as u64, "{size} bytes");
+        }
+    }
+
+    /// A file read whole or a window at a time hashes as its bytes cut from one
+    /// buffer: unchanged against its previous address, changed at the same
+    /// length after it, and with no previous address.
+    #[tokio::test]
+    async fn hash_file_has_the_hash_of_the_same_buffer() {
+        let dir = TempDir::new("lore-storage-hash-file-");
+        let (_store_dir, store) = make_test_store().await;
+        let partition = Partition::from([0x43; 16]);
+        let context = Context::from([0x44; 16]);
+        let path = dir.as_ref().join("content");
+        let hash_of = |content: Vec<u8>| {
+            let store = store.clone();
+            async move {
+                write_fragmented(
+                    store,
+                    partition,
+                    context,
+                    Bytes::from(content),
+                    WriteOptions::default().no_remote_write(),
+                    true,
+                    None,
+                    None,
+                )
+                .await
+                .expect("hash the buffer")
+                .0
+                .hash
+            }
+        };
+
+        let window = crate::defragment::READ_WHOLE_THRESHOLD as usize;
+        for size in [300 << 10, window + 1, (9 << 20) + 5] {
+            let mut state = size as u64 | 1;
+            let mut content: Vec<u8> = (0..size)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state as u8
+                })
+                .collect();
+            std::fs::write(&path, &content).expect("write the file");
+            let (previous, _) = write_from_file(
+                store.clone(),
+                partition,
+                &path,
+                context,
+                WriteOptions::default(),
+                None,
+                None,
+            )
+            .await
+            .expect("write the file");
+            let hash =
+                |previous| hash_file(store.clone(), partition, &path, previous, Some(size), None);
+
+            assert_eq!(
+                hash(Some(previous)).await.expect("hash the file"),
+                previous.hash,
+                "{size} bytes, unchanged"
+            );
+            assert_eq!(
+                hash(None).await.expect("hash the file"),
+                previous.hash,
+                "{size} bytes, no previous address"
+            );
+
+            let at = size / 4 * 3;
+            for byte in &mut content[at..at + 4096] {
+                *byte = !*byte;
+            }
+            std::fs::write(&path, &content).expect("change the file");
+            let expected = hash_of(content).await;
+            assert_ne!(expected, previous.hash, "{size} bytes, changed");
+            assert_eq!(
+                hash(Some(previous)).await.expect("hash the file"),
+                expected,
+                "{size} bytes, changed"
+            );
         }
     }
 }

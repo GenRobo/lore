@@ -10,7 +10,8 @@
 //! holds more than [`LIVE_HEAP_BOUND`]; so do 2,000 small files written at once.
 //! Files of 64 MiB and 256 MiB written from disk grow the resident memory of
 //! the process, which counts the pages of a mapped file, by the same amount
-//! within [`SIZE_DIFFERENCE_BOUND`], and by no more than [`LIVE_HEAP_BOUND`].
+//! within [`SIZE_DIFFERENCE_BOUND`], and by no more than [`LIVE_HEAP_BOUND`];
+//! so does hashing each of them again after a change at the same length.
 //!
 //! Like `fragment_memory_budget`, this test runs without the libtest harness
 //! and without the standard runtime's start-up, so that its C `main` installs
@@ -94,6 +95,9 @@ fn run(installed: bool) {
             "files of 64 MiB and 256 MiB grew the resident memory by {small_file} and \
              {large_file} bytes; they differ by {SIZE_DIFFERENCE_BOUND} bytes or more"
         );
+
+        heap_budget::changed_file_hash(buffer.slice(..64 * MIB), LIVE_HEAP_BOUND).await;
+        heap_budget::changed_file_hash(buffer.slice(..256 * MIB), LIVE_HEAP_BOUND).await;
 
         heap_budget::many_small_files(&store, buffer, SMALL_FILE_SIZE, LIVE_HEAP_BOUND).await;
     });
