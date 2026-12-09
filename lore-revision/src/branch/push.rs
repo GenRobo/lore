@@ -14,10 +14,14 @@ use bytes::Bytes;
 use lore_base::lore_spawn;
 use lore_base::types::BranchPoint;
 use lore_error_set::prelude::*;
+use lore_storage::FRAGMENT_SIZE_THRESHOLD;
+use lore_storage::concurrency::fragment_limiter_owned;
+use lore_storage::fragment_permit_count;
 use lore_transport::ProtocolError;
 use lore_transport::StorageSession;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinError;
 use tokio::task::JoinSet;
 use tokio_util::task::AbortOnDropHandle;
@@ -1742,6 +1746,23 @@ pub(crate) async fn push_fragments(
 
     const MAX_PARALLEL_PUT: usize = 10000;
 
+    // Every payload of the push holds its share of the process's fragment memory
+    // budget from before it is loaded until the transport has dropped the last
+    // reference to it. The share is taken before the load, so it is the share of
+    // the largest payload a fragment can have (the store refuses larger ones),
+    // and it shrinks to the loaded payload's size after the load. A budget
+    // smaller than that takes the whole budget, so the fragments are then loaded
+    // and sent one at a time, as other requests larger than the budget are.
+    let budget = fragment_limiter_owned();
+    let load_share = fragment_permit_count(FRAGMENT_SIZE_THRESHOLD);
+
+    fn task_error(result: Result<Result<(), PushError>, JoinError>) -> Option<PushError> {
+        result
+            .map_err(|e| PushError::internal_with_context(e, "fragment task panicked"))
+            .flatten()
+            .err()
+    }
+
     let mut tasks: JoinSet<Result<(), PushError>> = JoinSet::new();
     let mut failure = None;
     for address in fragments {
@@ -1752,6 +1773,36 @@ pub(crate) async fn push_fragments(
             );
             continue;
         }
+
+        // While the fragment waits for its share, collect the puts that end, so
+        // that a failed put stops the push without waiting for the budget.
+        let permit = {
+            let acquire = budget.clone().acquire_many_owned(load_share);
+            tokio::pin!(acquire);
+            loop {
+                tokio::select! {
+                    permit = &mut acquire => match permit {
+                        Ok(permit) => break Some(permit),
+                        Err(err) => {
+                            failure = failure.or(Some(PushError::internal_with_context(
+                                err,
+                                "taking fragment memory budget",
+                            )));
+                            break None;
+                        }
+                    },
+                    Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                        failure = failure.or(task_error(result));
+                        if failure.is_some() {
+                            break None;
+                        }
+                    }
+                }
+            }
+        };
+        let Some(permit) = permit else {
+            break;
+        };
 
         let repository = repository.clone();
         let storage = storage.clone();
@@ -1781,6 +1832,7 @@ pub(crate) async fn push_fragments(
 
             let payload_size = payload.len() as u64;
             stats.bytes_total.fetch_add(payload_size, Ordering::Relaxed);
+            let payload = hold_budget(payload, permit);
 
             immutable::store_raw_remote_retry(storage.clone(), address, fragment, Some(payload))
                 .await
@@ -1810,18 +1862,12 @@ pub(crate) async fn push_fragments(
         });
 
         while let Some(result) = tasks.try_join_next() {
-            failure = failure.or(result
-                .map_err(|e| PushError::internal_with_context(e, "fragment task panicked"))
-                .flatten()
-                .err());
+            failure = failure.or(task_error(result));
         }
         while tasks.len() > MAX_PARALLEL_PUT
             && let Some(result) = tasks.join_next().await
         {
-            failure = failure.or(result
-                .map_err(|e| PushError::internal_with_context(e, "fragment task panicked"))
-                .flatten()
-                .err());
+            failure = failure.or(task_error(result));
         }
         if failure.is_some() {
             break;
@@ -1829,10 +1875,7 @@ pub(crate) async fn push_fragments(
     }
 
     while let Some(result) = tasks.join_next().await {
-        failure = failure.or(result
-            .map_err(|e| PushError::internal_with_context(e, "fragment task panicked"))
-            .flatten()
-            .err());
+        failure = failure.or(task_error(result));
     }
 
     if let Some(err) = failure {
@@ -1842,4 +1885,784 @@ pub(crate) async fn push_fragments(
     lore_debug!("Pushed {} fragments", fragment_count);
 
     Ok(())
+}
+
+/// A fragment payload with its share of the fragment memory budget.
+struct BudgetedPayload {
+    payload: Bytes,
+    _share: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for BudgetedPayload {
+    fn as_ref(&self) -> &[u8] {
+        &self.payload
+    }
+}
+
+/// Keep of `permit` the share of a payload of the loaded size, and tie it to the
+/// payload. The share is returned when the last reference to the payload is
+/// dropped: when the put is done with it, or later if the transport still holds
+/// the request after the put returned or was cancelled.
+fn hold_budget(payload: Bytes, mut permit: OwnedSemaphorePermit) -> Bytes {
+    let share = fragment_permit_count(payload.len()) as usize;
+    if permit.num_permits() > share {
+        drop(permit.split(permit.num_permits() - share));
+    }
+    Bytes::from_owner(BudgetedPayload {
+        payload,
+        _share: permit,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // Test fixture writes to the local store directly.
+mod tests {
+    //! `push_fragments` against a remote double whose puts can stall, keep the
+    //! request after they return, or fail. The fragment memory budget is fixed per
+    //! process, so each test runs in a process of its own with the budget it needs.
+
+    use std::sync::Arc;
+    use std::sync::Weak;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use lore_base::error::SlowDown;
+    use lore_base::types::Fragment;
+    use lore_base::types::VerifyResult;
+    use lore_storage::FRAGMENT_SIZE_THRESHOLD;
+    use lore_storage::fragment_limiter;
+    use lore_storage::fragment_permit_count;
+    use lore_transport::Admin;
+    use lore_transport::Connection;
+    use lore_transport::Environment;
+    use lore_transport::EnvironmentConfig;
+    use lore_transport::Lock;
+    use lore_transport::Protocol;
+    use lore_transport::ProtocolError;
+    use lore_transport::Repository;
+    use lore_transport::Revision;
+    use lore_transport::Storage;
+    use lore_transport::StorageSession;
+    use parking_lot::Mutex;
+    use tokio::sync::Semaphore;
+
+    use super::PushStatistics;
+    use super::push_fragments;
+    use crate::errors::NoRemote;
+    use crate::fragment::FragmentFlags;
+    use crate::instance::InstanceId;
+    use crate::lore::Address;
+    use crate::lore::Context;
+    use crate::lore::RepositoryId;
+    use crate::repository::RepositoryContext;
+    use crate::repository::RepositoryFormat;
+    use crate::repository::create_client_memory_stores;
+
+    const BUDGET_VARIABLE: &str = "LORE_TEST_PUSH_FRAGMENT_BUDGET_KIB";
+
+    /// Sizes that cost the smallest share, a share of their own and the largest share.
+    const MIXED_SIZES: [usize; 4] = [1000, 37 * 1024 + 5, 100 * 1024, FRAGMENT_SIZE_THRESHOLD];
+
+    /// In the process that `cargo test` started, run test `name` again in a process of
+    /// its own and return `None`. In that process, fix the fragment memory budget at
+    /// `budget_kib` and return the runtime to run the test on.
+    fn own_process(name: &str, budget_kib: usize) -> Option<tokio::runtime::Runtime> {
+        if let Some(value) = std::env::var_os(BUDGET_VARIABLE) {
+            assert_eq!(value.to_str(), Some(budget_kib.to_string().as_str()));
+            assert!(
+                lore_storage::set_fragment_budget_kib(budget_kib),
+                "the budget was fixed before the test set it"
+            );
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("Failed to build the test runtime");
+            return Some(runtime);
+        }
+        let (_crate, module) = module_path!()
+            .split_once("::")
+            .expect("module path has a crate");
+        let test = format!("{module}::{name}");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(BUDGET_VARIABLE, budget_kib.to_string())
+            .output()
+            .expect("Failed to start the test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{test} failed in its own process:\n{stdout}\n{stderr}"
+        );
+        None
+    }
+
+    /// Incompressible bytes that depend only on `key`.
+    fn content(key: u64, len: usize) -> Bytes {
+        let mut state = key;
+        let mut bytes = Vec::with_capacity(len + 8);
+        while bytes.len() < len {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            bytes.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+        }
+        bytes.truncate(len);
+        Bytes::from(bytes)
+    }
+
+    /// A repository whose local store holds one fragment of each of `sizes`.
+    struct Fixture {
+        repository: Arc<RepositoryContext>,
+        fragments: Vec<(Address, Bytes)>,
+    }
+
+    impl Fixture {
+        async fn new(sizes: impl IntoIterator<Item = usize>) -> Self {
+            let (immutable, mutable) = create_client_memory_stores()
+                .await
+                .expect("Failed to create the stores");
+            let repository = Arc::new(RepositoryContext::new(
+                None,
+                immutable,
+                mutable,
+                RepositoryId::from([7u8; 16]),
+                InstanceId::default(),
+                Err(ProtocolError::from(NoRemote)),
+                Arc::default(),
+                RepositoryFormat::Lore,
+            ));
+            let mut fragments = vec![];
+            for (key, size) in sizes.into_iter().enumerate() {
+                let payload = content(key as u64 + 1, size);
+                let address = Address {
+                    hash: lore_storage::hash_slice(&payload),
+                    context: Context::default(),
+                };
+                let fragment = Fragment {
+                    flags: FragmentFlags::PayloadStoredLocal.bits(),
+                    size_payload: size as u32,
+                    size_content: size as u64,
+                };
+                repository
+                    .immutable_store()
+                    .put(
+                        repository.id,
+                        address,
+                        fragment,
+                        Some(payload.clone()),
+                        false,
+                    )
+                    .await
+                    .expect("Failed to store a fragment");
+                fragments.push((address, payload));
+            }
+            Self {
+                repository,
+                fragments,
+            }
+        }
+
+        fn addresses(&self) -> Vec<Address> {
+            self.fragments.iter().map(|(address, _)| *address).collect()
+        }
+
+        fn share_kib(&self) -> usize {
+            self.fragments
+                .iter()
+                .map(|(_, payload)| fragment_permit_count(payload.len()) as usize)
+                .sum()
+        }
+
+        async fn push(
+            &self,
+            remote: &Arc<Remote>,
+            stats: Arc<PushStatistics>,
+        ) -> Result<(), super::PushError> {
+            let storage = session(remote.clone(), self.repository.id).await;
+            push_fragments(self.repository.clone(), storage, self.addresses(), stats).await
+        }
+    }
+
+    /// Payloads the remote holds, as their shares of the budget.
+    #[derive(Default)]
+    struct Holding {
+        kib: AtomicUsize,
+        max_kib: AtomicUsize,
+        count: AtomicUsize,
+        max_count: AtomicUsize,
+    }
+
+    /// A payload the remote holds; counted in [`Holding`] until dropped.
+    struct Held {
+        holding: Arc<Holding>,
+        kib: usize,
+        _payload: Bytes,
+    }
+
+    impl Held {
+        fn new(holding: &Arc<Holding>, payload: Bytes) -> Self {
+            let kib = fragment_permit_count(payload.len()) as usize;
+            let total = holding.kib.fetch_add(kib, Ordering::SeqCst) + kib;
+            holding.max_kib.fetch_max(total, Ordering::SeqCst);
+            let count = holding.count.fetch_add(1, Ordering::SeqCst) + 1;
+            holding.max_count.fetch_max(count, Ordering::SeqCst);
+            Self {
+                holding: holding.clone(),
+                kib,
+                _payload: payload,
+            }
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.holding.kib.fetch_sub(self.kib, Ordering::SeqCst);
+            self.holding.count.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The remote double.
+    #[derive(Default)]
+    struct Remote {
+        /// When set, a put waits for a permit of the gate before it answers.
+        gate: Option<Semaphore>,
+        /// When set, a put leaves its payload in a queue of the transport that
+        /// outlives the put, as a request waiting in a stream's channel does, until
+        /// the test drains it.
+        keep: bool,
+        /// A put of this address is refused.
+        refuse: Option<Address>,
+        /// The first put of each of these addresses is answered with `SlowDown`.
+        slow_down: Mutex<Vec<Address>>,
+        holding: Arc<Holding>,
+        kept: Mutex<Vec<Held>>,
+        entered: AtomicUsize,
+        /// Puts that have not returned and were not cancelled.
+        pending: AtomicUsize,
+        /// The payloads of the puts that succeeded.
+        received: Mutex<Vec<(Address, Bytes)>>,
+    }
+
+    /// Counts a put while it runs.
+    struct Pending<'a>(&'a AtomicUsize);
+
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Remote {
+        fn stalled() -> Self {
+            Self {
+                gate: Some(Semaphore::new(0)),
+                ..Self::default()
+            }
+        }
+
+        fn open(&self) {
+            if let Some(gate) = &self.gate {
+                gate.add_permits(Semaphore::MAX_PERMITS / 2);
+            }
+        }
+
+        fn held_kib(&self) -> usize {
+            self.holding.kib.load(Ordering::SeqCst)
+        }
+
+        fn drain(&self) {
+            self.kept.lock().clear();
+        }
+
+        /// Every fragment was sent exactly once with its content.
+        fn assert_received(&self, fixture: &Fixture) {
+            let received = self.received.lock();
+            assert_eq!(
+                received.len(),
+                fixture.fragments.len(),
+                "each fragment is sent once"
+            );
+            for (address, payload) in &fixture.fragments {
+                let sent: Vec<&Bytes> = received
+                    .iter()
+                    .filter(|(sent, _)| sent == address)
+                    .map(|(_, payload)| payload)
+                    .collect();
+                assert_eq!(sent.len(), 1, "fragment {address} is sent once");
+                assert!(
+                    sent[0] == payload,
+                    "fragment {address} is sent with its content"
+                );
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Storage for Remote {
+        async fn session_start(
+            &self,
+            _repository: RepositoryId,
+            _correlation_id: &str,
+        ) -> Result<u32, ProtocolError> {
+            Ok(1)
+        }
+
+        async fn session_stop(&self, _session_id: u32) -> Result<(), ProtocolError> {
+            Ok(())
+        }
+
+        async fn get(
+            &self,
+            _session_id: u32,
+            _address: &Address,
+        ) -> Result<(Fragment, Bytes), ProtocolError> {
+            Err(ProtocolError::internal(
+                "the remote double does not serve get",
+            ))
+        }
+
+        async fn put(
+            &self,
+            _session_id: u32,
+            address: Address,
+            _fragment: Fragment,
+            payload: Option<Bytes>,
+        ) -> Result<(), ProtocolError> {
+            self.pending.fetch_add(1, Ordering::SeqCst);
+            let _pending = Pending(&self.pending);
+            let payload = payload.expect("a push sends the payload");
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut slow_down = self.slow_down.lock();
+                if let Some(index) = slow_down.iter().position(|slow| *slow == address) {
+                    slow_down.swap_remove(index);
+                    return Err(ProtocolError::from(SlowDown));
+                }
+            }
+            let held = Held::new(&self.holding, payload.clone());
+            let held = if self.keep {
+                self.kept.lock().push(held);
+                None
+            } else {
+                Some(held)
+            };
+            if let Some(gate) = &self.gate {
+                gate.acquire().await.expect("the gate is open").forget();
+            }
+            if self.refuse == Some(address) {
+                return Err(ProtocolError::internal("the remote refuses this fragment"));
+            }
+            self.received
+                .lock()
+                .push((address, Bytes::copy_from_slice(&payload)));
+            drop(held);
+            Ok(())
+        }
+
+        async fn query(
+            &self,
+            _session_id: u32,
+            _address: &[Address],
+        ) -> Result<Bytes, ProtocolError> {
+            Err(ProtocolError::internal(
+                "the remote double does not serve query",
+            ))
+        }
+
+        async fn verify(
+            &self,
+            _session_id: u32,
+            _address: &Address,
+            _heal: bool,
+        ) -> Result<VerifyResult, ProtocolError> {
+            Ok(VerifyResult::default())
+        }
+
+        async fn copy(
+            &self,
+            _session_id: u32,
+            _source_repository: RepositoryId,
+            _source_address: Address,
+            _target_context: Context,
+        ) -> Result<(), ProtocolError> {
+            Err(ProtocolError::internal(
+                "the remote double does not serve copy",
+            ))
+        }
+    }
+
+    struct RemoteEnvironment;
+
+    #[async_trait]
+    impl Environment for RemoteEnvironment {
+        async fn get(&self) -> Result<EnvironmentConfig, ProtocolError> {
+            Ok(EnvironmentConfig::default())
+        }
+    }
+
+    /// A transport protocol with only the storage service of `remote`.
+    struct RemoteProtocol {
+        remote: Arc<Remote>,
+    }
+
+    fn unserved(what: &str) -> ProtocolError {
+        ProtocolError::internal(format!("the remote double does not serve {what}"))
+    }
+
+    #[async_trait]
+    impl Protocol for RemoteProtocol {
+        async fn storage(
+            &self,
+            _connection: Weak<Connection>,
+            _remote_url: &str,
+            _auth_url: &str,
+            _identity: &str,
+            _repository: RepositoryId,
+            _index: usize,
+        ) -> Result<Arc<dyn Storage>, ProtocolError> {
+            Ok(self.remote.clone())
+        }
+
+        async fn revision(
+            &self,
+            _connection: Weak<Connection>,
+            _remote_url: &str,
+            _auth_url: &str,
+            _identity: &str,
+            _repository: RepositoryId,
+        ) -> Result<Arc<dyn Revision>, ProtocolError> {
+            Err(unserved("revisions"))
+        }
+
+        async fn repository(
+            &self,
+            _connection: Weak<Connection>,
+            _remote_url: &str,
+            _auth_url: &str,
+            _identity: &str,
+        ) -> Result<Arc<dyn Repository>, ProtocolError> {
+            Err(unserved("repositories"))
+        }
+
+        async fn admin(
+            &self,
+            _connection: Weak<Connection>,
+            _remote_url: &str,
+            _auth_url: &str,
+            _identity: &str,
+            _repository: RepositoryId,
+        ) -> Result<Arc<dyn Admin>, ProtocolError> {
+            Err(unserved("admin"))
+        }
+
+        async fn lock(
+            &self,
+            _connection: Weak<Connection>,
+            _remote_url: &str,
+            _auth_url: &str,
+            _identity: &str,
+            _repository: RepositoryId,
+        ) -> Result<Arc<dyn Lock>, ProtocolError> {
+            Err(unserved("locks"))
+        }
+
+        async fn environment(
+            &self,
+            _connection: Weak<Connection>,
+            _remote_url: &str,
+        ) -> Result<Arc<dyn Environment>, ProtocolError> {
+            Ok(Arc::new(RemoteEnvironment))
+        }
+    }
+
+    /// A storage session of the transport, served by `remote`.
+    async fn session(remote: Arc<Remote>, repository: RepositoryId) -> Arc<StorageSession> {
+        static NEXT_SCHEME: AtomicUsize = AtomicUsize::new(0);
+        let scheme = format!("pushbudget{}", NEXT_SCHEME.fetch_add(1, Ordering::Relaxed));
+        lore_transport::connection::add(&scheme, Arc::new(RemoteProtocol { remote }))
+            .expect("Failed to register the remote protocol");
+        let connection = lore_transport::connect(&format!("{scheme}://remote/"), "", repository, 1)
+            .await
+            .expect("Failed to connect to the remote double");
+        connection
+            .session(repository, "push-budget-test")
+            .await
+            .expect("Failed to start a session")
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Time for a push that is not held to the budget to send past it.
+    const SETTLE: Duration = Duration::from_millis(300);
+
+    fn available_kib() -> usize {
+        fragment_limiter().available_permits()
+    }
+
+    /// Start a push of every fragment of `fixture` to `remote`.
+    fn start_push(
+        fixture: &Arc<Fixture>,
+        remote: &Arc<Remote>,
+        stats: &Arc<PushStatistics>,
+    ) -> tokio::task::JoinHandle<Result<(), super::PushError>> {
+        let fixture = fixture.clone();
+        let remote = remote.clone();
+        let stats = stats.clone();
+        lore_base::lore_spawn!(async move { fixture.push(&remote, stats).await })
+    }
+
+    fn assert_complete(fixture: &Fixture, stats: &PushStatistics) {
+        let bytes: usize = fixture.fragments.iter().map(|(_, p)| p.len()).sum();
+        assert_eq!(
+            stats.fragment_complete.load(Ordering::SeqCst),
+            fixture.fragments.len()
+        );
+        assert_eq!(stats.bytes_transferred.load(Ordering::SeqCst), bytes as u64);
+    }
+
+    #[test]
+    fn a_stalled_remote_holds_the_push_to_the_budget() {
+        const BUDGET_KIB: usize = 2048;
+        let Some(runtime) =
+            own_process("a_stalled_remote_holds_the_push_to_the_budget", BUDGET_KIB)
+        else {
+            return;
+        };
+        runtime.block_on(async {
+            let fixture = Arc::new(Fixture::new(MIXED_SIZES.into_iter().cycle().take(48)).await);
+            assert!(fixture.share_kib() > 2 * BUDGET_KIB);
+            let load_share = fragment_permit_count(FRAGMENT_SIZE_THRESHOLD) as usize;
+            let remote = Arc::new(Remote::stalled());
+            let stats = Arc::new(PushStatistics::default());
+            let push = start_push(&fixture, &remote, &stats);
+
+            // The push sends until the budget has no room for another load.
+            until("the remote holds the budget", || {
+                remote.held_kib() + load_share > BUDGET_KIB
+            })
+            .await;
+            tokio::time::sleep(SETTLE).await;
+            let max_kib = remote.holding.max_kib.load(Ordering::SeqCst);
+            assert!(
+                max_kib <= BUDGET_KIB,
+                "the stalled remote held payloads of {max_kib} KiB, over the budget of {BUDGET_KIB} KiB"
+            );
+            assert!(remote.entered.load(Ordering::SeqCst) < fixture.fragments.len());
+            assert!(!push.is_finished());
+
+            remote.open();
+            push.await
+                .expect("the push task ends")
+                .expect("the push succeeds");
+            remote.assert_received(&fixture);
+            assert_complete(&fixture, &stats);
+            assert!(remote.holding.max_kib.load(Ordering::SeqCst) <= BUDGET_KIB);
+            assert_eq!(remote.held_kib(), 0);
+            assert_eq!(available_kib(), BUDGET_KIB, "the push returns the budget");
+        });
+    }
+
+    #[test]
+    fn a_payload_the_transport_keeps_holds_its_share_until_the_transport_drops_it() {
+        const BUDGET_KIB: usize = 2048;
+        let Some(runtime) = own_process(
+            "a_payload_the_transport_keeps_holds_its_share_until_the_transport_drops_it",
+            BUDGET_KIB,
+        ) else {
+            return;
+        };
+        runtime.block_on(async {
+            let fixture = Arc::new(Fixture::new(MIXED_SIZES.into_iter().cycle().take(48)).await);
+            let load_share = fragment_permit_count(FRAGMENT_SIZE_THRESHOLD) as usize;
+            // Every put answers at once and leaves its payload with the transport.
+            let remote = Arc::new(Remote {
+                keep: true,
+                ..Remote::default()
+            });
+            let stats = Arc::new(PushStatistics::default());
+            let push = start_push(&fixture, &remote, &stats);
+
+            until("the transport holds the budget", || {
+                push.is_finished() || remote.held_kib() + load_share > BUDGET_KIB
+            })
+            .await;
+            tokio::time::sleep(SETTLE).await;
+            let max_kib = remote.holding.max_kib.load(Ordering::SeqCst);
+            assert!(
+                max_kib <= BUDGET_KIB,
+                "the transport kept payloads of {max_kib} KiB, over the budget of {BUDGET_KIB} KiB"
+            );
+            assert!(!push.is_finished(), "the push waits for the transport");
+            assert!(available_kib() + remote.held_kib() <= BUDGET_KIB);
+
+            // Each time the transport lets go of what it keeps, the push sends more.
+            while !push.is_finished() {
+                let entered = remote.entered.load(Ordering::SeqCst);
+                remote.drain();
+                until("the push sends more or ends", || {
+                    push.is_finished() || remote.entered.load(Ordering::SeqCst) > entered
+                })
+                .await;
+                assert!(remote.holding.max_kib.load(Ordering::SeqCst) <= BUDGET_KIB);
+            }
+            push.await
+                .expect("the push task ends")
+                .expect("the push succeeds");
+            remote.assert_received(&fixture);
+            assert_complete(&fixture, &stats);
+
+            // The shares of the payloads that the transport still keeps return when
+            // it drops them.
+            let kept_kib = remote.held_kib();
+            assert_eq!(available_kib(), BUDGET_KIB - kept_kib);
+            remote.drain();
+            assert_eq!(available_kib(), BUDGET_KIB);
+        });
+    }
+
+    #[test]
+    fn a_failed_put_returns_the_budget_and_a_later_push_sends_everything() {
+        const BUDGET_KIB: usize = 1024;
+        let Some(runtime) = own_process(
+            "a_failed_put_returns_the_budget_and_a_later_push_sends_everything",
+            BUDGET_KIB,
+        ) else {
+            return;
+        };
+        runtime.block_on(async {
+            let fixture = Arc::new(Fixture::new(MIXED_SIZES.into_iter().cycle().take(32)).await);
+
+            let refusing = Arc::new(Remote {
+                refuse: Some(fixture.fragments[5].0),
+                ..Remote::default()
+            });
+            let stats = Arc::new(PushStatistics::default());
+            let result = start_push(&fixture, &refusing, &stats)
+                .await
+                .expect("the push task ends");
+            assert!(result.is_err(), "a refused put fails the push");
+            assert_eq!(refusing.held_kib(), 0);
+            assert_eq!(
+                available_kib(),
+                BUDGET_KIB,
+                "a failed push returns the budget"
+            );
+
+            // The same fragments again, to a remote that answers the first put of two
+            // of them with `SlowDown`, so that they are sent again.
+            let remote = Arc::new(Remote {
+                slow_down: Mutex::new(vec![fixture.fragments[9].0, fixture.fragments[3].0]),
+                ..Remote::default()
+            });
+            let stats = Arc::new(PushStatistics::default());
+            start_push(&fixture, &remote, &stats)
+                .await
+                .expect("the push task ends")
+                .expect("the push succeeds");
+            assert!(remote.slow_down.lock().is_empty());
+            remote.assert_received(&fixture);
+            assert_complete(&fixture, &stats);
+            assert!(remote.holding.max_kib.load(Ordering::SeqCst) <= BUDGET_KIB);
+            assert_eq!(available_kib(), BUDGET_KIB);
+        });
+    }
+
+    #[test]
+    fn a_cancelled_push_returns_the_budget_when_the_transport_lets_go() {
+        const BUDGET_KIB: usize = 2048;
+        let Some(runtime) = own_process(
+            "a_cancelled_push_returns_the_budget_when_the_transport_lets_go",
+            BUDGET_KIB,
+        ) else {
+            return;
+        };
+        runtime.block_on(async {
+            let fixture = Arc::new(Fixture::new(MIXED_SIZES.into_iter().cycle().take(48)).await);
+            let load_share = fragment_permit_count(FRAGMENT_SIZE_THRESHOLD) as usize;
+            // Each put leaves its request with the transport and waits for an answer
+            // that does not come.
+            let remote = Arc::new(Remote {
+                keep: true,
+                ..Remote::stalled()
+            });
+            let stats = Arc::new(PushStatistics::default());
+            let push = start_push(&fixture, &remote, &stats);
+            until("the transport holds the budget", || {
+                remote.held_kib() + load_share > BUDGET_KIB
+            })
+            .await;
+            tokio::time::sleep(SETTLE).await;
+            let max_kib = remote.holding.max_kib.load(Ordering::SeqCst);
+            assert!(
+                max_kib <= BUDGET_KIB,
+                "the transport held payloads of {max_kib} KiB, over the budget of {BUDGET_KIB} KiB"
+            );
+
+            push.abort();
+            assert!(
+                push.await
+                    .expect_err("the push is cancelled")
+                    .is_cancelled()
+            );
+            // The requests that the transport still holds keep their shares after
+            // the push's puts are gone, and return them when the transport lets go.
+            until("the cancelled puts are dropped", || {
+                remote.pending.load(Ordering::SeqCst) == 0
+            })
+            .await;
+            assert!(remote.held_kib() > 0);
+            assert!(available_kib() + remote.held_kib() <= BUDGET_KIB);
+            remote.drain();
+            until("the budget returns", || available_kib() == BUDGET_KIB).await;
+        });
+    }
+
+    #[test]
+    fn a_budget_below_one_fragment_sends_one_fragment_at_a_time() {
+        const BUDGET_KIB: usize = 64;
+        let Some(runtime) = own_process(
+            "a_budget_below_one_fragment_sends_one_fragment_at_a_time",
+            BUDGET_KIB,
+        ) else {
+            return;
+        };
+        runtime.block_on(async {
+            let sizes = [FRAGMENT_SIZE_THRESHOLD, 1000, 200 * 1024, 37 * 1024 + 5];
+            let fixture = Arc::new(Fixture::new(sizes.into_iter().cycle().take(8)).await);
+            let remote = Arc::new(Remote::stalled());
+            let stats = Arc::new(PushStatistics::default());
+            let push = start_push(&fixture, &remote, &stats);
+            until("the first put", || {
+                remote.entered.load(Ordering::SeqCst) > 0
+            })
+            .await;
+            tokio::time::sleep(SETTLE).await;
+            assert_eq!(
+                remote.holding.max_count.load(Ordering::SeqCst),
+                1,
+                "a fragment larger than the budget is sent alone"
+            );
+
+            remote.open();
+            push.await
+                .expect("the push task ends")
+                .expect("the push succeeds");
+            remote.assert_received(&fixture);
+            assert_complete(&fixture, &stats);
+            assert_eq!(remote.holding.max_count.load(Ordering::SeqCst), 1);
+            assert_eq!(available_kib(), BUDGET_KIB);
+        });
+    }
 }
