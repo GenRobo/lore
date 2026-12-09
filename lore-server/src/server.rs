@@ -66,10 +66,10 @@ use crate::auth::jwk::JwkServiceImpl;
 use crate::auth::jwt::JwtVerifier;
 use crate::grpc::GrpcInternalServerBuilder;
 use crate::grpc::GrpcServerBuilder;
-use crate::grpc::tower::build_guard::BuildGuardConfig;
 use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::forwarded_requests::GrpcForwardedRequests;
 use crate::grpc::notification_service::NotificationService;
+use crate::grpc::tower::build_guard::BuildGuardConfig;
 use crate::hooks::HookDispatcher;
 use crate::hooks::HookRegistrationContext;
 use crate::hooks::HookRegistry;
@@ -250,7 +250,9 @@ async fn wait_for_shutdown(
     // by an operator/SIGTERM is a clean stop.
     let finish = |failed: bool| -> Result<()> {
         if failed {
-            Err(anyhow!("a server endpoint exited before shutdown was requested; see logs"))
+            Err(anyhow!(
+                "a server endpoint exited before shutdown was requested; see logs"
+            ))
         } else {
             Ok(())
         }
@@ -1842,7 +1844,10 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 )
             })?;
             if auth.jwt_issuer.is_none()
-                || auth.jwt_audience.as_ref().is_none_or(|audience| audience.is_empty())
+                || auth
+                    .jwt_audience
+                    .as_ref()
+                    .is_none_or(|audience| audience.is_empty())
             {
                 return Err(anyhow!(
                     "[server.auth] is set but jwt_issuer or jwt_audience is missing: refusing to \

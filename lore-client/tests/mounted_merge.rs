@@ -1841,9 +1841,21 @@ fn merge_cases() -> Vec<Case> {
         ),
         case(
             "no-final-newline.yaml",
-            Some(b"a: 1\nb: 2\nc: 3\nd: 4\ne: 5\nf: 6\ng: 7".to_vec()),
-            Some(b"a: ours\nb: 2\nc: 3\nd: 4\ne: 5\nf: 6\ng: 7".to_vec()),
-            Some(b"a: 1\nb: 2\nc: 3\nd: 4\ne: 5\nf: 6\ng: theirs".to_vec()),
+            Some(
+                b"a: 1\nb: 2\nc: 3\n\
+                  d: 4\ne: 5\nf: 6\ng: 7"
+                    .to_vec(),
+            ),
+            Some(
+                b"a: ours\nb: 2\nc: 3\n\
+                  d: 4\ne: 5\nf: 6\ng: 7"
+                    .to_vec(),
+            ),
+            Some(
+                b"a: 1\nb: 2\nc: 3\n\
+                  d: 4\ne: 5\nf: 6\ng: theirs"
+                    .to_vec(),
+            ),
         ),
         case(
             "binary.bin",
