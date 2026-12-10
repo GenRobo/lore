@@ -13,15 +13,18 @@ use tokio::fs::File;
 use tokio::io::AsyncSeekExt;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::channel;
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::concurrency::FRAGMENT_BUDGET_KIB;
 use crate::concurrency::FRAGMENT_MINIMUM_COST_KIB;
 use crate::concurrency::fragment_limiter;
+use crate::concurrency::fragment_limiter_owned;
 use crate::concurrency::fragment_permit_count;
 use crate::error::StorageError;
 use crate::fragment_flags::FragmentFlags;
@@ -61,10 +64,25 @@ struct LeafReference {
     context: Context,
 }
 
+/// A loaded leaf on its way from the unordered fetch pool to a file or mmap
+/// sink.
+///
+/// `permit` is the leaf's share of the fragment budget, taken before the
+/// load. The sink drops it only after the payload is in the file or the
+/// mapping, so a payload that waits in a fetch task, in the data channel or
+/// in the sink is counted in the budget. Dropping the message (for example
+/// when a stage stops on an error or is cancelled) returns the share.
+struct SinkWrite {
+    offset: usize,
+    payload: Bytes,
+    permit: OwnedSemaphorePermit,
+}
+
 /// Channel capacity for leaf references from walker to fetch pool.
 const PIPELINE_LEAF_CHANNEL_SIZE: usize = 512;
 
-/// Channel capacity for fetched data from fetch pool to write sink.
+/// Channel capacity for fetched data from fetch pool to write sink. Every
+/// entry holds its leaf's share of the fragment budget.
 const PIPELINE_DATA_CHANNEL_SIZE: usize = 128;
 
 /// Prefetch window for intermediate fragment loading at each tree level.
@@ -407,11 +425,19 @@ async fn walk_intermediate_level(
 }
 
 /// Unordered fetch pool for file/mmap targets.
+///
+/// Each leaf takes its share of the fragment budget before its load, and the
+/// share goes with the payload to the sink in a [`SinkWrite`]. A loaded leaf
+/// that waits to be sent, waits in the data channel, or is being written is
+/// therefore inside the budget, and a sink slower than the store stops the
+/// loads instead of letting the loaded payloads grow to the size of the file.
+/// The sink never takes a share, so it always makes progress and returns the
+/// shares that the next loads wait for.
 async fn fetch_unordered(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,
     mut leaf_rx: Receiver<LeafReference>,
-    data_tx: Sender<(usize, Bytes)>,
+    data_tx: Sender<SinkWrite>,
     options: ReadOptions,
     remote_session: Option<Arc<StorageSession>>,
 ) -> Result<(), StorageError> {
@@ -423,20 +449,46 @@ async fn fetch_unordered(
     // may ask for undecompressed payloads; defragmentation always needs
     // decompressed data.
     let options = options.with_decompress();
-    let semaphore = fragment_limiter();
+    let semaphore = fragment_limiter_owned();
     let mut tasks = JoinSet::new();
     let mut result = Ok(());
 
     while let Some(leaf) = leaf_rx.recv().await {
-        if result.is_err() {
+        // A closed data channel means that the sink has stopped (on an
+        // error that it returns itself): loading more leaves is useless.
+        if result.is_err() || data_tx.is_closed() {
             break;
         }
 
+        // Wait for the leaf's share. Loads that end meanwhile are collected,
+        // so a failed one ends the read without waiting for the sink to
+        // return shares.
         let permit_count = fragment_permit_count(leaf.expected_size as usize);
-        let permit = semaphore
-            .acquire_many(permit_count)
-            .await
-            .map_err(|e| StorageError::internal_with_context(e, "permit"))?;
+        let acquire = semaphore.clone().acquire_many_owned(permit_count);
+        tokio::pin!(acquire);
+        let permit = loop {
+            tokio::select! {
+                biased;
+                Some(join_result) = tasks.join_next(), if !tasks.is_empty() => {
+                    result = result.and(
+                        join_result
+                            .map_err(|e| StorageError::internal_with_context(e, "task failure"))
+                            .and_then(|r| r),
+                    );
+                    if result.is_err() {
+                        break None;
+                    }
+                }
+                permit = &mut acquire => {
+                    break Some(
+                        permit.map_err(|e| StorageError::internal_with_context(e, "permit"))?,
+                    );
+                }
+            }
+        };
+        let Some(permit) = permit else {
+            break;
+        };
 
         let tx = data_tx.clone();
         let offset = leaf.offset_content as usize;
@@ -449,10 +501,8 @@ async fn fetch_unordered(
 
         let expected_size = leaf.expected_size;
         lore_base::lore_spawn!(tasks, async move {
-            let load_result =
-                load_fragment(store, partition, subaddress, options, remote_session).await;
-            drop(permit);
-            let (loaded_fragment, buffer) = load_result?;
+            let (loaded_fragment, buffer) =
+                load_fragment(store, partition, subaddress, options, remote_session).await?;
             // Tier check: the parent list decided this reference was a leaf
             // by peeking at the first child. If a peer mixed an intermediate
             // fragment list into the same level, the "buffer" here is a list
@@ -473,9 +523,15 @@ async fn fetch_unordered(
                     buffer.len()
                 )));
             }
-            tx.send((offset, buffer))
-                .await
-                .map_err(|_err| StorageError::internal("stream send failed"))
+            // The permit moves with the payload; the sink returns it after
+            // the write. A send that waits for room in the channel keeps it.
+            tx.send(SinkWrite {
+                offset,
+                payload: buffer,
+                permit,
+            })
+            .await
+            .map_err(|_err| StorageError::internal("stream send failed"))
         });
 
         // Collect any completed tasks
@@ -488,8 +544,21 @@ async fn fetch_unordered(
         }
     }
 
-    // Drain remaining tasks
-    while let Some(join_result) = tasks.join_next().await {
+    // Drain remaining tasks. Once the read has failed, stop the loads that are
+    // still running or waiting to send, so that their shares and payloads
+    // return now instead of after the sink.
+    let mut aborted = false;
+    loop {
+        if result.is_err() && !aborted {
+            tasks.abort_all();
+            aborted = true;
+        }
+        let Some(join_result) = tasks.join_next().await else {
+            break;
+        };
+        if matches!(&join_result, Err(e) if e.is_cancelled()) {
+            continue;
+        }
         result = result.and(
             join_result
                 .map_err(|e| StorageError::internal_with_context(e, "task failure"))
@@ -600,7 +669,7 @@ async fn fetch_ordered_and_stream(
 /// Write sink for file/mmap targets.
 async fn write_to_sink(
     sink: DefragmentSink,
-    data_rx: Receiver<(usize, Bytes)>,
+    data_rx: Receiver<SinkWrite>,
 ) -> Result<(), StorageError> {
     match sink {
         DefragmentSink::Mmap { ptr, len } => {
@@ -636,8 +705,9 @@ unsafe impl Send for DstPtr {}
 /// trip costs more than copying inline.
 const MMAP_COPY_OFFLOAD_THRESHOLD: usize = 4 * 1024;
 
-/// Drains `(offset, data)` messages from the fetch pool and copies each
-/// payload to the corresponding mmap region.
+/// Drains [`SinkWrite`] messages from the fetch pool and copies each payload
+/// to the corresponding mmap region. A message's budget share is returned
+/// when its copy has finished.
 ///
 /// The copy into a file-backed mmap is effectively an `fwrite`: each touched
 /// page faults in synchronously, so on a cold mapping the `memcpy` can stall
@@ -665,12 +735,17 @@ const MMAP_COPY_OFFLOAD_THRESHOLD: usize = 4 * 1024;
 ///   appears to already cap offsets.
 async fn write_to_sink_mmap(
     mmap: MmapPtr,
-    mut data_rx: Receiver<(usize, Bytes)>,
+    mut data_rx: Receiver<SinkWrite>,
 ) -> Result<(), StorageError> {
     let mut tasks: JoinSet<()> = JoinSet::new();
     let mut result = Ok(());
 
-    while let Some((offset, payload)) = data_rx.recv().await {
+    while let Some(SinkWrite {
+        offset,
+        payload,
+        permit,
+    }) = data_rx.recv().await
+    {
         let len = payload.len();
         // Runtime bounds check: a compromised fragment list can feed an
         // out-of-range `offset` here. An OOB write would be memory-unsafe.
@@ -697,12 +772,16 @@ async fn write_to_sink_mmap(
             unsafe {
                 std::ptr::copy_nonoverlapping(payload.as_ptr(), dst.0, len);
             }
+            drop(payload);
+            drop(permit);
         } else {
             lore_base::lore_spawn_blocking!(tasks, move || {
                 let dst = dst;
                 unsafe {
                     std::ptr::copy_nonoverlapping(payload.as_ptr(), dst.0, len);
                 }
+                drop(payload);
+                drop(permit);
             });
         }
 
@@ -726,12 +805,22 @@ async fn write_to_sink_mmap(
     result
 }
 
+/// Writes each [`SinkWrite`] at its offset with seek + write, and returns the
+/// message's budget share when the write has finished. `tokio::fs::File`
+/// copies the payload into its own buffer and writes it on a blocking thread
+/// after `write_all` returns; `flush` waits for that write (and returns its
+/// error), so the share is not returned while the bytes still wait in memory.
 async fn write_to_sink_file(
     file: Arc<Mutex<File>>,
-    mut data_rx: Receiver<(usize, Bytes)>,
+    mut data_rx: Receiver<SinkWrite>,
 ) -> Result<(), StorageError> {
     let mut retry = crate::retry(10, 10_000, 10);
-    while let Some((offset, payload)) = data_rx.recv().await {
+    while let Some(SinkWrite {
+        offset,
+        payload,
+        permit,
+    }) = data_rx.recv().await
+    {
         loop {
             let mut locked_file = file.lock().await;
             if let Err(err) = locked_file
@@ -749,13 +838,27 @@ async fn write_to_sink_file(
                 }
                 continue;
             }
+            if let Err(err) = locked_file.flush().await {
+                if !retry.wait().await {
+                    return Err(StorageError::internal_with_context(err, "write to file"));
+                }
+                continue;
+            }
             break;
         }
+        drop(payload);
+        drop(permit);
     }
     Ok(())
 }
 
 /// Unified streaming defragmentation pipeline.
+///
+/// The walker and, for file and mmap sinks, the fetch pool and the writer are
+/// aborted when the returned future is dropped, so a cancelled read stops
+/// loading and returns the budget shares of the payloads it has not written.
+/// A copy into the mapping that already runs on a blocking thread cannot be
+/// aborted and finishes on its own.
 #[allow(clippy::too_many_arguments)]
 pub async fn defragment_pipeline(
     store: Arc<dyn ImmutableStore>,
@@ -772,7 +875,7 @@ pub async fn defragment_pipeline(
     // Stage 1: Tree walker
     let store_walker = store.clone();
     let session_walker = remote_session.clone();
-    let walker = lore_base::lore_spawn!(walk_fragment_tree(
+    let walker = AbortOnDropHandle::new(lore_base::lore_spawn!(walk_fragment_tree(
         store_walker,
         partition,
         address,
@@ -781,7 +884,7 @@ pub async fn defragment_pipeline(
         leaf_tx,
         options,
         session_walker,
-    ));
+    )));
 
     if let DefragmentSink::Stream { sender } = sink {
         // Ordered fetch -> stream directly to caller's channel
@@ -807,20 +910,20 @@ pub async fn defragment_pipeline(
             )
     } else {
         // Unordered fetch -> data channel -> write sink
-        let (data_tx, data_rx) = channel::<(usize, Bytes)>(PIPELINE_DATA_CHANNEL_SIZE);
+        let (data_tx, data_rx) = channel::<SinkWrite>(PIPELINE_DATA_CHANNEL_SIZE);
 
         let store_fetch = store.clone();
         let session_fetch = remote_session.clone();
-        let fetcher = lore_base::lore_spawn!(fetch_unordered(
+        let fetcher = AbortOnDropHandle::new(lore_base::lore_spawn!(fetch_unordered(
             store_fetch,
             partition,
             leaf_rx,
             data_tx,
             options,
             session_fetch,
-        ));
+        )));
 
-        let writer = lore_base::lore_spawn!(write_to_sink(sink, data_rx));
+        let writer = AbortOnDropHandle::new(lore_base::lore_spawn!(write_to_sink(sink, data_rx)));
 
         let (walk_result, fetch_result, write_result) = tokio::join!(walker, fetcher, writer);
         walk_result
@@ -1321,7 +1424,60 @@ mod tests {
         //! filters out the inputs that would make this bound fire, so these
         //! tests exercise the sink in isolation — the bound is defense-in-depth
         //! against any future producer that bypasses earlier validation.
+        use tokio::sync::Semaphore;
+
         use super::*;
+
+        /// A write whose budget share comes from a semaphore of its own.
+        fn write(offset: usize, payload: Bytes) -> SinkWrite {
+            SinkWrite {
+                offset,
+                payload,
+                permit: Arc::new(Semaphore::new(1))
+                    .try_acquire_owned()
+                    .expect("permit"),
+            }
+        }
+
+        /// Each write's budget share returns only when its bytes are in the
+        /// mapping, for a copy made inline and for one made on a blocking
+        /// thread. The writer is still running when the share is checked.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn returns_each_share_after_its_copy() {
+            for len in [MMAP_COPY_OFFLOAD_THRESHOLD - 1, 64 * 1024] {
+                let mut buf = vec![0u8; len * 2];
+                let ptr = buf.as_mut_ptr();
+                let mmap = MmapPtr {
+                    ptr,
+                    len: buf.len(),
+                };
+                let semaphore = Arc::new(Semaphore::new(1));
+                let (tx, rx) = channel::<SinkWrite>(4);
+                tx.send(SinkWrite {
+                    offset: len,
+                    payload: Bytes::from(vec![0xCD; len]),
+                    permit: semaphore.clone().try_acquire_owned().expect("permit"),
+                })
+                .await
+                .expect("send");
+                let writer = lore_base::lore_spawn!(super::super::write_to_sink_mmap(mmap, rx));
+
+                let returned = semaphore.acquire().await.expect("share returned");
+                // SAFETY: the copy into `len..2 * len` is the only write, and
+                // the writer waits for the next message.
+                let written = unsafe { std::slice::from_raw_parts(ptr.add(len), len) };
+                assert!(
+                    written.iter().all(|&b| b == 0xCD),
+                    "the share of a {len}-byte write returned before its copy"
+                );
+                drop(returned);
+
+                drop(tx);
+                writer.await.expect("join").expect("write");
+                assert!(buf[..len].iter().all(|&b| b == 0));
+                assert!(buf[len..].iter().all(|&b| b == 0xCD));
+            }
+        }
 
         #[tokio::test]
         async fn accepts_in_bounds_write() {
@@ -1331,8 +1487,8 @@ mod tests {
                 ptr,
                 len: buf.len(),
             };
-            let (tx, rx) = channel::<(usize, Bytes)>(4);
-            tx.send((10usize, Bytes::from(vec![0xAB; 20])))
+            let (tx, rx) = channel::<SinkWrite>(4);
+            tx.send(write(10, Bytes::from(vec![0xAB; 20])))
                 .await
                 .expect("send");
             drop(tx);
@@ -1350,8 +1506,8 @@ mod tests {
                 ptr,
                 len: buf.len(),
             };
-            let (tx, rx) = channel::<(usize, Bytes)>(4);
-            tx.send((95usize, Bytes::from(vec![0u8; 10])))
+            let (tx, rx) = channel::<SinkWrite>(4);
+            tx.send(write(95, Bytes::from(vec![0u8; 10])))
                 .await
                 .expect("send"); // 95 + 10 = 105 > 100
             drop(tx);
@@ -1372,8 +1528,8 @@ mod tests {
                 ptr,
                 len: buf.len(),
             };
-            let (tx, rx) = channel::<(usize, Bytes)>(4);
-            tx.send((100usize, Bytes::from(vec![0u8; 1])))
+            let (tx, rx) = channel::<SinkWrite>(4);
+            tx.send(write(100, Bytes::from(vec![0u8; 1])))
                 .await
                 .expect("send");
             drop(tx);
@@ -1390,8 +1546,8 @@ mod tests {
                 ptr,
                 len: buf.len(),
             };
-            let (tx, rx) = channel::<(usize, Bytes)>(4);
-            tx.send((usize::MAX - 5, Bytes::from(vec![0u8; 10])))
+            let (tx, rx) = channel::<SinkWrite>(4);
+            tx.send(write(usize::MAX - 5, Bytes::from(vec![0u8; 10])))
                 .await
                 .expect("send");
             drop(tx);
@@ -1402,6 +1558,78 @@ mod tests {
                 err.to_string().contains("overflow"),
                 "unexpected error: {err}"
             );
+        }
+    }
+
+    mod write_to_sink_file {
+        use tokio::sync::Semaphore;
+
+        use super::*;
+        use crate::test_util::TempDir;
+
+        /// Each write's budget share returns only when its bytes are in the
+        /// file. `tokio::fs::File::write_all` hands the last part of a write
+        /// to a blocking thread and returns before that part is written, so
+        /// the share must wait for the flush. The writes are larger than
+        /// tokio's 2 MiB file buffer, and the check reads their last bytes
+        /// first.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn returns_each_share_after_its_write() {
+            let dir = TempDir::new("lore-storage-sink-file-");
+            let path = dir.join("out.bin");
+            let len = 8 * 1024 * 1024;
+            let tail = 4096;
+            let file = open_file_write(&path, 2 * len).await.expect("open");
+            let file = Arc::new(Mutex::new(file));
+            let check = std::fs::File::open(&path).expect("open for check");
+            let semaphore = Arc::new(Semaphore::new(1));
+            let (tx, rx) = channel::<SinkWrite>(4);
+            let writer = lore_base::lore_spawn!(super::super::write_to_sink_file(file.clone(), rx));
+
+            for (index, offset) in [len, 0].into_iter().enumerate() {
+                let byte = 0xA0 + index as u8;
+                tx.send(SinkWrite {
+                    offset,
+                    payload: Bytes::from(vec![byte; len]),
+                    permit: semaphore.clone().acquire_owned().await.expect("permit"),
+                })
+                .await
+                .expect("send");
+
+                let returned = semaphore.acquire().await.expect("share returned");
+                let mut last = vec![0u8; tail];
+                read_at(&check, &mut last, (offset + len - tail) as u64);
+                assert!(
+                    last.iter().all(|&b| b == byte),
+                    "the share of write {index} returned before its last bytes were in the file"
+                );
+                drop(returned);
+            }
+
+            drop(tx);
+            writer.await.expect("join").expect("write");
+            let content = std::fs::read(&path).expect("read output");
+            assert!(content[..len].iter().all(|&b| b == 0xA1));
+            assert!(content[len..].iter().all(|&b| b == 0xA0));
+        }
+
+        fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) {
+            #[cfg(unix)]
+            std::os::unix::fs::FileExt::read_exact_at(file, buf, offset).expect("read");
+            #[cfg(windows)]
+            {
+                let mut done = 0;
+                while done < buf.len() {
+                    let read = std::os::windows::fs::FileExt::seek_read(
+                        file,
+                        &mut buf[done..],
+                        offset + done as u64,
+                    )
+                    .expect("read");
+                    assert!(read > 0, "unexpected end of file");
+                    done += read;
+                }
+            }
         }
     }
 
