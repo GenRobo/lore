@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -25,7 +26,6 @@ use bytes::Bytes;
 use lore_storage::Address;
 use lore_storage::Context;
 use lore_storage::DefragmentSink;
-use lore_storage::FRAGMENT_BUDGET_KIB;
 use lore_storage::Fragment;
 use lore_storage::FragmentFlags;
 use lore_storage::FragmentReference;
@@ -359,17 +359,25 @@ struct Budget {
     _rest: SemaphorePermit<'static>,
 }
 
+/// The process budget: what the limiter holds before the first pipeline of the
+/// process. Every test takes `SERIAL` and calls `Budget::limit` before it
+/// starts a pipeline, so the first use reads an idle limiter, whatever budget
+/// the process has.
+static PROCESS_BUDGET_KIB: LazyLock<usize> =
+    LazyLock::new(|| fragment_limiter().available_permits());
+
 impl Budget {
     /// Leaves `leaves` leaves of `leaf_size` bytes of the process budget for
     /// the pipeline.
     async fn limit(leaves: usize, leaf_size: usize) -> Self {
+        let budget_kib = *PROCESS_BUDGET_KIB;
         wait_until("the process budget is free", || {
-            fragment_limiter().available_permits() == FRAGMENT_BUDGET_KIB
+            fragment_limiter().available_permits() == budget_kib
         })
         .await;
         let kib = leaves * fragment_permit_count(leaf_size) as usize;
         let rest = fragment_limiter()
-            .acquire_many((FRAGMENT_BUDGET_KIB - kib) as u32)
+            .acquire_many((budget_kib - kib) as u32)
             .await
             .expect("hold the rest of the budget");
         Self { kib, _rest: rest }
