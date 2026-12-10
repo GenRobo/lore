@@ -832,6 +832,17 @@ impl PackStore {
         }
         Ok(size)
     }
+
+    /// Number of packfiles, which is also the highest packfile id.
+    pub(crate) async fn count(&self) -> Result<u32, PackfileError> {
+        let mut packfiles = self.packfile.read().await;
+        if packfiles.is_empty() {
+            drop(packfiles);
+            self.resume().await?;
+            packfiles = self.packfile.read().await;
+        }
+        Ok(packfiles.len() as u32)
+    }
 }
 
 #[cfg(test)]
