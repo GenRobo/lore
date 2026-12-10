@@ -670,8 +670,9 @@ pub async fn read_into_file(
                 temporary_sibling(path, temp_file_extension)
             };
 
-            // Keep the mmap alive on the stack until defragment_file completes.
-            let mut _mmap_guard: Option<memmap2::MmapMut> = None;
+            // Keep the mapping until the file is renamed into place. The pipeline's copies
+            // hold it as well, and keep it mapped while they run.
+            let mut _mapping_guard: Option<Arc<crate::defragment::WritableMapping>> = None;
 
             let (file, defrag_target) = if options.direct_file_io {
                 let file = loop {
@@ -696,7 +697,7 @@ pub async fn read_into_file(
                 let file = Arc::new(tokio::sync::Mutex::new(file));
                 (file.clone(), DefragmentSink::File { file })
             } else {
-                let (file, mut mmap) = loop {
+                let (file, mmap) = loop {
                     match crate::defragment::open_mmap_write(
                         file_path.as_path(),
                         fragment.size_content as usize,
@@ -715,11 +716,9 @@ pub async fn read_into_file(
                     }
                 };
 
-                let defrag_target = DefragmentSink::Mmap {
-                    ptr: mmap.as_mut_ptr(),
-                    len: mmap.len(),
-                };
-                _mmap_guard = Some(mmap);
+                let mapping = Arc::new(crate::defragment::WritableMapping::new(mmap));
+                _mapping_guard = Some(mapping.clone());
+                let defrag_target = DefragmentSink::Mmap { mapping };
 
                 (Arc::new(tokio::sync::Mutex::new(file)), defrag_target)
             };

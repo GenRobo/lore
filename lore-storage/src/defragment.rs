@@ -43,17 +43,70 @@ use crate::types::Partition;
 #[derive(Clone)]
 pub enum DefragmentSink {
     /// Write at offset to a memory-mapped file (unordered, concurrent writes).
-    Mmap { ptr: *mut u8, len: usize },
+    Mmap { mapping: Arc<WritableMapping> },
     /// Write at offset to a file via seek+write (unordered, mutex-serialized).
     File { file: Arc<Mutex<File>> },
     /// Stream buffers in content order to a caller-provided channel.
     Stream { sender: Sender<Bytes> },
 }
 
-// SAFETY: Same invariants as the original — the mmap pointer outlives
-// all tasks using this sink and writes target non-overlapping regions.
-unsafe impl Send for DefragmentSink {}
-unsafe impl Sync for DefragmentSink {}
+/// A writable mapping of a file that the pipeline copies leaves into.
+///
+/// The sink and every copy into the mapping hold an `Arc` to it, so the file stays mapped
+/// until the last copy has ended. A copy on a blocking thread cannot be stopped: when the
+/// read that started it is dropped, the copy still ends on its own, and writes to a mapping
+/// that is still there.
+pub struct WritableMapping {
+    ptr: *mut u8,
+    len: usize,
+    /// What keeps `ptr..ptr + len` mapped: the file's map, or a test's stand-in.
+    _owner: Box<dyn Send + Sync>,
+    /// Called on the copying thread before each copy, so a test can hold a copy that runs.
+    #[cfg(test)]
+    before_copy: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+// SAFETY: `ptr` points into the mapping that `_owner` keeps for as long as this value
+// exists, and `MmapMut` is `Send` and `Sync`. The bytes are written only through
+// `copy_to`, whose callers write disjoint ranges.
+unsafe impl Send for WritableMapping {}
+unsafe impl Sync for WritableMapping {}
+
+impl WritableMapping {
+    /// Take `mmap` as the mapping to copy into. It is unmapped when the last holder drops it.
+    pub fn new(mut mmap: MmapMut) -> Self {
+        let ptr = mmap.as_mut_ptr();
+        let len = mmap.len();
+        Self {
+            ptr,
+            len,
+            _owner: Box::new(mmap),
+            #[cfg(test)]
+            before_copy: None,
+        }
+    }
+
+    /// Copy `src` to `offset` in the mapping.
+    ///
+    /// # Safety
+    ///
+    /// `offset + src.len()` is at most the mapping's length, and no other copy writes any of
+    /// these bytes at the same time.
+    unsafe fn copy_to(&self, offset: usize, src: &[u8]) {
+        debug_assert!(
+            offset
+                .checked_add(src.len())
+                .is_some_and(|end| end <= self.len)
+        );
+        #[cfg(test)]
+        if let Some(before_copy) = &self.before_copy {
+            before_copy();
+        }
+        // SAFETY: the caller keeps the range inside the mapping and apart from other copies,
+        // and `self` keeps the mapping.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(offset), src.len()) }
+    }
+}
 
 /// Leaf fragment reference yielded by the tree walker to the fetch pool.
 #[cfg_attr(test, derive(Debug))]
@@ -672,9 +725,7 @@ async fn write_to_sink(
     data_rx: Receiver<SinkWrite>,
 ) -> Result<(), StorageError> {
     match sink {
-        DefragmentSink::Mmap { ptr, len } => {
-            write_to_sink_mmap(MmapPtr { ptr, len }, data_rx).await
-        }
+        DefragmentSink::Mmap { mapping } => write_to_sink_mmap(mapping, data_rx).await,
         DefragmentSink::File { file } => write_to_sink_file(file, data_rx).await,
         DefragmentSink::Stream { .. } => {
             debug_assert!(false, "write_to_sink called with Stream sink");
@@ -682,22 +733,6 @@ async fn write_to_sink(
         }
     }
 }
-
-/// Send-safe wrapper for a raw mmap pointer.
-struct MmapPtr {
-    ptr: *mut u8,
-    len: usize,
-}
-
-unsafe impl Send for MmapPtr {}
-unsafe impl Sync for MmapPtr {}
-
-/// Send-safe wrapper for a single bounds-checked destination pointer moved
-/// into a blocking copy task. The whole wrapper must be captured (not the
-/// bare `*mut u8` field) for the closure to stay `Send`.
-struct DstPtr(*mut u8);
-
-unsafe impl Send for DstPtr {}
 
 /// Copy size above which the mmap `memcpy` is offloaded to a blocking thread.
 /// A file-backed mmap faults each touched page in synchronously, so a large
@@ -733,8 +768,12 @@ const MMAP_COPY_OFFLOAD_THRESHOLD: usize = 4 * 1024;
 /// - **Bounded offset.** The bounds check below is the last line of defence
 ///   against a compromised offset; do not remove it even if upstream
 ///   appears to already cap offsets.
+/// - **Owned mapping.** Each offloaded copy holds its own `Arc` of the mapping.
+///   A copy that has started on a blocking thread runs to its end even when
+///   this task is aborted or its read is dropped, and the mapping must outlive
+///   it.
 async fn write_to_sink_mmap(
-    mmap: MmapPtr,
+    mapping: Arc<WritableMapping>,
     mut data_rx: Receiver<SinkWrite>,
 ) -> Result<(), StorageError> {
     let mut tasks: JoinSet<()> = JoinSet::new();
@@ -755,31 +794,27 @@ async fn write_to_sink_mmap(
             ));
             break;
         };
-        if end > mmap.len {
+        if end > mapping.len {
             result = Err(StorageError::internal(format!(
                 "mmap write out of bounds: offset {offset} + {len} > {}",
-                mmap.len
+                mapping.len
             )));
             break;
         }
 
-        // SAFETY: `offset + len <= mmap.len` was just verified, so the region
-        // lies within the mapping, and the non-overlapping invariant above
-        // guarantees it does not alias any concurrent copy's destination.
-        let dst = DstPtr(unsafe { mmap.ptr.add(offset) });
-
         if len < MMAP_COPY_OFFLOAD_THRESHOLD {
-            unsafe {
-                std::ptr::copy_nonoverlapping(payload.as_ptr(), dst.0, len);
-            }
+            // SAFETY: `offset + len <= mapping.len` was just verified, and the
+            // non-overlapping invariant above guarantees that the region does not
+            // alias any concurrent copy's destination.
+            unsafe { mapping.copy_to(offset, &payload) };
             drop(payload);
             drop(permit);
         } else {
+            let mapping = mapping.clone();
             lore_base::lore_spawn_blocking!(tasks, move || {
-                let dst = dst;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(payload.as_ptr(), dst.0, len);
-                }
+                // SAFETY: as for the inline copy; the closure owns `mapping` until the
+                // copy returns.
+                unsafe { mapping.copy_to(offset, &payload) };
                 drop(payload);
                 drop(permit);
             });
@@ -1418,13 +1453,15 @@ mod tests {
     }
 
     mod write_to_sink_mmap {
-        //! Direct unit tests for the mmap write sink's runtime bounds check.
+        //! Direct unit tests for the mmap write sink: its runtime bounds check, and how long
+        //! its copies keep the mapping.
         //!
         //! In the full pipeline the leaf contiguity check in `fetch_unordered`
         //! filters out the inputs that would make this bound fire, so these
         //! tests exercise the sink in isolation — the bound is defense-in-depth
         //! against any future producer that bypasses earlier validation.
         use tokio::sync::Semaphore;
+        use tokio::sync::oneshot;
 
         use super::*;
 
@@ -1439,18 +1476,54 @@ mod tests {
             }
         }
 
+        /// Stands in for a file's map: owns the mapped memory and frees it when the last
+        /// holder of the mapping drops it. It can report what the memory held at that moment.
+        struct Backing {
+            ptr: *mut u8,
+            len: usize,
+            report: Option<oneshot::Sender<Vec<u8>>>,
+        }
+
+        // SAFETY: `Backing` owns the memory at `ptr` and reads it only in `drop`.
+        unsafe impl Send for Backing {}
+        unsafe impl Sync for Backing {}
+
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                let memory = std::ptr::slice_from_raw_parts_mut(self.ptr, self.len);
+                if let Some(report) = self.report.take() {
+                    // SAFETY: the memory is still allocated, and no copy writes it: a copy
+                    // holds the mapping, and this runs when its last holder drops it.
+                    let _ = report.send(unsafe { &*memory }.to_vec());
+                }
+                // SAFETY: allocated by `mapping` with `Box::into_raw`, and freed only here.
+                drop(unsafe { Box::from_raw(memory) });
+            }
+        }
+
+        /// A mapping over `len` zeroed bytes of memory that it owns.
+        fn mapping(
+            len: usize,
+            report: Option<oneshot::Sender<Vec<u8>>>,
+            before_copy: Option<Box<dyn Fn() + Send + Sync>>,
+        ) -> Arc<WritableMapping> {
+            let ptr = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
+            Arc::new(WritableMapping {
+                ptr,
+                len,
+                _owner: Box::new(Backing { ptr, len, report }),
+                before_copy,
+            })
+        }
+
         /// Each write's budget share returns only when its bytes are in the
         /// mapping, for a copy made inline and for one made on a blocking
         /// thread. The writer is still running when the share is checked.
         #[tokio::test(flavor = "multi_thread")]
         async fn returns_each_share_after_its_copy() {
             for len in [MMAP_COPY_OFFLOAD_THRESHOLD - 1, 64 * 1024] {
-                let mut buf = vec![0u8; len * 2];
-                let ptr = buf.as_mut_ptr();
-                let mmap = MmapPtr {
-                    ptr,
-                    len: buf.len(),
-                };
+                let mapping = mapping(len * 2, None, None);
+                let ptr = mapping.ptr;
                 let semaphore = Arc::new(Semaphore::new(1));
                 let (tx, rx) = channel::<SinkWrite>(4);
                 tx.send(SinkWrite {
@@ -1460,11 +1533,12 @@ mod tests {
                 })
                 .await
                 .expect("send");
-                let writer = lore_base::lore_spawn!(super::super::write_to_sink_mmap(mmap, rx));
+                let writer =
+                    lore_base::lore_spawn!(super::super::write_to_sink_mmap(mapping.clone(), rx));
 
                 let returned = semaphore.acquire().await.expect("share returned");
-                // SAFETY: the copy into `len..2 * len` is the only write, and
-                // the writer waits for the next message.
+                // SAFETY: `mapping` keeps the memory; the copy into `len..2 * len` is
+                // the only write, and the writer waits for the next message.
                 let written = unsafe { std::slice::from_raw_parts(ptr.add(len), len) };
                 assert!(
                     written.iter().all(|&b| b == 0xCD),
@@ -1474,6 +1548,8 @@ mod tests {
 
                 drop(tx);
                 writer.await.expect("join").expect("write");
+                // SAFETY: `mapping` keeps the memory, and the sink has joined its copies.
+                let buf = unsafe { std::slice::from_raw_parts(ptr, mapping.len) };
                 assert!(buf[..len].iter().all(|&b| b == 0));
                 assert!(buf[len..].iter().all(|&b| b == 0xCD));
             }
@@ -1481,37 +1557,29 @@ mod tests {
 
         #[tokio::test]
         async fn accepts_in_bounds_write() {
-            let mut buf = vec![0u8; 100];
-            let ptr = buf.as_mut_ptr();
-            let mmap = MmapPtr {
-                ptr,
-                len: buf.len(),
-            };
+            let mapping = mapping(100, None, None);
             let (tx, rx) = channel::<SinkWrite>(4);
             tx.send(write(10, Bytes::from(vec![0xAB; 20])))
                 .await
                 .expect("send");
             drop(tx);
-            super::super::write_to_sink_mmap(mmap, rx)
+            super::super::write_to_sink_mmap(mapping.clone(), rx)
                 .await
                 .expect("in-bounds write");
+            // SAFETY: `mapping` keeps the memory, and the sink has joined its copies.
+            let buf = unsafe { std::slice::from_raw_parts(mapping.ptr, mapping.len) };
             assert_eq!(&buf[10..30], &[0xAB; 20]);
         }
 
         #[tokio::test]
         async fn rejects_offset_plus_length_past_end() {
-            let mut buf = vec![0u8; 100];
-            let ptr = buf.as_mut_ptr();
-            let mmap = MmapPtr {
-                ptr,
-                len: buf.len(),
-            };
+            let mapping = mapping(100, None, None);
             let (tx, rx) = channel::<SinkWrite>(4);
             tx.send(write(95, Bytes::from(vec![0u8; 10])))
                 .await
                 .expect("send"); // 95 + 10 = 105 > 100
             drop(tx);
-            let err = super::super::write_to_sink_mmap(mmap, rx)
+            let err = super::super::write_to_sink_mmap(mapping, rx)
                 .await
                 .expect_err("OOB should be rejected");
             assert!(
@@ -1522,41 +1590,94 @@ mod tests {
 
         #[tokio::test]
         async fn rejects_offset_at_exact_end_with_nonzero_length() {
-            let mut buf = vec![0u8; 100];
-            let ptr = buf.as_mut_ptr();
-            let mmap = MmapPtr {
-                ptr,
-                len: buf.len(),
-            };
+            let mapping = mapping(100, None, None);
             let (tx, rx) = channel::<SinkWrite>(4);
             tx.send(write(100, Bytes::from(vec![0u8; 1])))
                 .await
                 .expect("send");
             drop(tx);
-            super::super::write_to_sink_mmap(mmap, rx)
+            super::super::write_to_sink_mmap(mapping, rx)
                 .await
                 .expect_err("offset==len with data should be rejected");
         }
 
         #[tokio::test]
         async fn rejects_arithmetic_overflow() {
-            let mut buf = vec![0u8; 100];
-            let ptr = buf.as_mut_ptr();
-            let mmap = MmapPtr {
-                ptr,
-                len: buf.len(),
-            };
+            let mapping = mapping(100, None, None);
             let (tx, rx) = channel::<SinkWrite>(4);
             tx.send(write(usize::MAX - 5, Bytes::from(vec![0u8; 10])))
                 .await
                 .expect("send");
             drop(tx);
-            let err = super::super::write_to_sink_mmap(mmap, rx)
+            let err = super::super::write_to_sink_mmap(mapping, rx)
                 .await
                 .expect_err("offset + len overflow rejected");
             assert!(
                 err.to_string().contains("overflow"),
                 "unexpected error: {err}"
+            );
+        }
+
+        /// A copy that runs on a blocking thread when its read is dropped, and its writer
+        /// aborted with it (as a dropped pipeline or a runtime shutting down does), keeps the
+        /// mapping until the copy ends.
+        #[tokio::test]
+        async fn a_running_copy_keeps_the_mapping_until_it_ends() {
+            const LEN: usize = 64 * 1024;
+            const _: () = assert!(LEN >= MMAP_COPY_OFFLOAD_THRESHOLD);
+
+            // The copy says that it runs, then waits for the test.
+            let (entered_tx, entered_rx) = oneshot::channel::<()>();
+            let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+            let resume_rx = std::sync::Mutex::new(resume_rx);
+            let before_copy = move || {
+                if let Some(entered) = entered_tx.lock().expect("lock").take() {
+                    let _ = entered.send(());
+                }
+                // A test that fails drops `resume_tx`, and the copy then never runs.
+                resume_rx
+                    .lock()
+                    .expect("lock")
+                    .recv()
+                    .expect("the test ended before the copy");
+            };
+
+            let (report_tx, mut report_rx) = oneshot::channel();
+            let read = mapping(LEN, Some(report_tx), Some(Box::new(before_copy)));
+
+            let (tx, rx) = channel::<SinkWrite>(1);
+            let writer = lore_base::lore_spawn!(super::super::write_to_sink(
+                DefragmentSink::Mmap {
+                    mapping: read.clone()
+                },
+                rx
+            ));
+            tx.send(write(0, Bytes::from(vec![0xCD; LEN])))
+                .await
+                .expect("send");
+            entered_rx.await.expect("the copy runs");
+
+            // The read is dropped: its own reference goes, and its writer is aborted.
+            drop(read);
+            drop(tx);
+            writer.abort();
+            assert!(writer.await.expect_err("aborted").is_cancelled());
+            assert!(
+                matches!(
+                    report_rx.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ),
+                "the mapping was released while a copy into it ran"
+            );
+
+            resume_tx.send(()).expect("the copy waits");
+            let held = report_rx
+                .await
+                .expect("the mapping is released when the copy ends");
+            assert!(
+                held.iter().all(|&byte| byte == 0xCD),
+                "the mapping was released before the copy ended"
             );
         }
     }
