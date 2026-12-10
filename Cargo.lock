@@ -2595,6 +2595,7 @@ dependencies = [
  "lore-revision",
  "memmap2",
  "parking_lot",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

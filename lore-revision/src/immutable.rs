@@ -439,6 +439,26 @@ pub async fn hash_file(
     .forward("hashing file")
 }
 
+/// [`hash_file`], which also tells if the file is proven to differ from the
+/// content at `previous`; see [`lore_storage::FileHash::differs_from`].
+pub async fn hash_file_compared(
+    repository: Arc<RepositoryContext>,
+    path: impl AsRef<Path>,
+    previous: Address,
+    previous_size: usize,
+) -> Result<lore_storage::FileHash, ImmutableError> {
+    lore_storage::hash_file_compared(
+        repository.immutable_store(),
+        repository.id,
+        path,
+        Some(previous),
+        Some(previous_size),
+        None,
+    )
+    .await
+    .forward("hashing file")
+}
+
 // ---------------------------------------------------------------------------
 // Cache and query helpers
 // ---------------------------------------------------------------------------
