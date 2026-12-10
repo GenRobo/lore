@@ -275,6 +275,16 @@ pub struct LocalImmutableStore {
     #[cfg(feature = "failure_generator")]
     failure_generator: LocalImmutableStoreFailureGenerator,
 
+    /// Holds the next `get` between finding its entry and loading the payload: it reports
+    /// that it got there on the sender, then waits for the receiver.
+    #[cfg(test)]
+    before_load: parking_lot::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+
     // This field must be dropped last so it must be declared last
     #[allow(dead_code)]
     lock: Option<FSLock>,
@@ -1033,6 +1043,8 @@ impl LocalImmutableStore {
             flush_gate: FlushGate::default(),
             #[cfg(feature = "failure_generator")]
             failure_generator,
+            #[cfg(test)]
+            before_load: parking_lot::Mutex::default(),
         };
 
         // With per group packstores the minimum number of packfiles per group
@@ -3242,6 +3254,15 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
                 format!("Failed to query immutable store for get {}.", address.hash)
             })?;
 
+        #[cfg(test)]
+        {
+            let pause = self.before_load.lock().take();
+            if let Some((reached, resume)) = pause {
+                let _ = reached.send(());
+                let _ = resume.await;
+            }
+        }
+
         if find.matching == match_required {
             let mut local_flags = 0;
             if self.settings.implicit_durable_stored {
@@ -5289,6 +5310,295 @@ mod tests {
             drop(store);
             let store = open(dir.path(), 256).await;
             assert!(holds(&store, address).await);
+        }
+    }
+
+    /// Compaction empties a packfile and then writes new payloads into it. It may do that only
+    /// when nothing names the packfile any more: no bucket file, no bucket in memory and no
+    /// read that has taken a reference to a payload in it.
+    mod retirement {
+        use super::*;
+        use crate::immutable_store::ImmutableStore;
+
+        const PAYLOAD_SIZE: usize = 512;
+
+        fn partition() -> Partition {
+            Partition::from([0x42u8; 16])
+        }
+
+        /// Two payloads of the same size in the same group, the one with the larger hash first.
+        /// Written in this order, the first is at offset 0 of packfile 1, and a compaction that
+        /// copies the group in hash order puts the second one there.
+        fn payloads() -> [(Address, Bytes); 2] {
+            let mut first_in_group: HashMap<u8, (Address, Bytes)> = HashMap::new();
+            for seed in 0u32.. {
+                let payload = Bytes::from(seed.to_le_bytes().repeat(PAYLOAD_SIZE / 4));
+                let address = Address {
+                    hash: Hash::hash_buffer(&payload),
+                    context: Context::from([7u8; 16]),
+                };
+                let group = address.hash.data()[0];
+                if let Some(other) = first_in_group.remove(&group) {
+                    let current = (address, payload);
+                    return if other.0.hash > current.0.hash {
+                        [other, current]
+                    } else {
+                        [current, other]
+                    };
+                }
+                first_in_group.insert(group, (address, payload));
+            }
+            unreachable!("two of 2^32 hashes share their first byte")
+        }
+
+        async fn open(root: &Path) -> Arc<LocalImmutableStore> {
+            LocalImmutableStore::new(
+                Some(root.to_path_buf()),
+                ImmutableStoreSettings {
+                    initial_fan_out_level: 1,
+                    // The disk changes only where a test says so
+                    flush_delay_seconds: 3600,
+                    // Only the group under test is compacted
+                    compaction_parallel_groups: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn put(
+            store: &Arc<LocalImmutableStore>,
+            (address, payload): &(Address, Bytes),
+            flags: u32,
+        ) {
+            let fragment = Fragment {
+                flags,
+                size_payload: payload.len() as u32,
+                size_content: payload.len() as u64,
+            };
+            store
+                .clone()
+                .put(
+                    partition(),
+                    *address,
+                    fragment,
+                    Some(payload.clone()),
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+
+        /// A store holding both payloads, written to packfile 1 of their group in that order
+        /// and flushed.
+        async fn filled(
+            root: &Path,
+            flags: u32,
+        ) -> (Arc<LocalImmutableStore>, [(Address, Bytes); 2]) {
+            let store = open(root).await;
+            let payloads = payloads();
+            for payload in &payloads {
+                put(&store, payload, flags).await;
+            }
+            store.clone().flush(true).await.unwrap();
+            (store, payloads)
+        }
+
+        /// Compact the group of `address`, with a size limit every packfile is over.
+        async fn compact(store: &Arc<LocalImmutableStore>, address: Address) {
+            let group = address.hash.data()[0] as usize;
+            store
+                .clone()
+                .compact(1, Some(group), false, None)
+                .await
+                .unwrap();
+        }
+
+        async fn read(store: &Arc<LocalImmutableStore>, address: Address) -> Option<Bytes> {
+            store
+                .clone()
+                .get(partition(), address, StoreMatch::MatchFull)
+                .await
+                .ok()
+                .map(|(_, payload)| payload)
+        }
+
+        async fn reads_back(
+            store: &Arc<LocalImmutableStore>,
+            payloads: &[(Address, Bytes)],
+        ) -> bool {
+            for (address, payload) in payloads {
+                if read(store, *address).await.as_ref() != Some(payload) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn group_path(root: &Path, address: Address) -> PathBuf {
+            root.join("immutable")
+                .join("index")
+                .join(format!("{:02x}", address.hash.data()[0]))
+        }
+
+        fn set_version(path: &Path, version: u32) {
+            let mut bytes = std::fs::read(path).unwrap();
+            bytes[..4].copy_from_slice(&version.to_le_bytes());
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        /// Bytes in the packfiles of the group of `address`.
+        fn pack_bytes(root: &Path, address: Address) -> u64 {
+            std::fs::read_dir(group_path(root, address).join("pack"))
+                .unwrap()
+                .map(|entry| entry.unwrap().metadata().unwrap().len())
+                .sum()
+        }
+
+        /// R1. A bucket that does not load looks empty to compaction.
+        #[tokio::test]
+        async fn compaction_keeps_pack_named_by_unloadable_bucket() {
+            let dir = crate::test_util::TempDir::new("is_retire_unloaded_");
+            let (store, payloads) = filled(dir.path(), 0).await;
+            drop(store);
+            let bucket = group_path(dir.path(), payloads[0].0).join("index_00");
+            set_version(&bucket, ImmutableStoreVersion::LazyFanOut as u32 + 1);
+
+            let store = open(dir.path()).await;
+            compact(&store, payloads[0].0).await;
+            drop(store);
+
+            set_version(&bucket, ImmutableStoreVersion::LazyFanOut as u32);
+            let store = open(dir.path()).await;
+            assert!(
+                reads_back(&store, &payloads).await,
+                "R1: compaction retired a packfile named by a bucket it could not load"
+            );
+        }
+
+        /// R2. The packfile the payloads would be copied to cannot be created.
+        #[tokio::test]
+        async fn compaction_keeps_pack_when_replacement_write_fails() {
+            let dir = crate::test_util::TempDir::new("is_retire_copy_");
+            let (store, payloads) = filled(dir.path(), 0).await;
+            drop(store);
+            let obstacle = group_path(dir.path(), payloads[0].0).join("pack").join("2");
+            std::fs::create_dir_all(&obstacle).unwrap();
+
+            let store = open(dir.path()).await;
+            compact(&store, payloads[0].0).await;
+            drop(store);
+
+            std::fs::remove_dir(&obstacle).unwrap();
+            let store = open(dir.path()).await;
+            assert!(
+                reads_back(&store, &payloads).await,
+                "R2: compaction retired a packfile whose payloads it failed to copy"
+            );
+        }
+
+        /// R3. The bucket file cannot be replaced, so it still names the old packfile.
+        #[tokio::test]
+        async fn compaction_keeps_pack_when_bucket_write_fails() {
+            let dir = crate::test_util::TempDir::new("is_retire_write_");
+            let (store, payloads) = filled(dir.path(), 0).await;
+            drop(store);
+            let bucket = group_path(dir.path(), payloads[0].0).join("index_00");
+            let obstacle = fs_util::temporary_path(&bucket);
+            std::fs::create_dir_all(&obstacle).unwrap();
+
+            let store = open(dir.path()).await;
+            compact(&store, payloads[0].0).await;
+            drop(store);
+
+            std::fs::remove_dir(&obstacle).unwrap();
+            let store = open(dir.path()).await;
+            assert!(
+                reads_back(&store, &payloads).await,
+                "R3: compaction retired a packfile that the bucket file it failed to write names"
+            );
+        }
+
+        /// R4. A bucket that eviction emptied is not written, so its file still names the
+        /// packfile.
+        #[tokio::test]
+        async fn compaction_keeps_pack_named_by_emptied_bucket_file() {
+            let dir = crate::test_util::TempDir::new("is_retire_emptied_");
+            let durable = FragmentFlags::PayloadStoredDurable.bits();
+            let (store, payloads) = filled(dir.path(), durable).await;
+            assert_eq!(store.evict_oldest(1, None).await, 2);
+
+            compact(&store, payloads[0].0).await;
+            drop(store);
+
+            let pack = std::fs::read(group_path(dir.path(), payloads[0].0).join("pack").join("1"))
+                .unwrap();
+            assert!(
+                pack.get(..PAYLOAD_SIZE) == Some(payloads[0].1.as_ref()),
+                "R4: compaction retired a packfile that the file of a bucket eviction emptied names"
+            );
+        }
+
+        /// R5. A read has found its entry and not yet loaded the payload.
+        #[tokio::test]
+        async fn compaction_keeps_pack_while_reader_holds_reference() {
+            let dir = crate::test_util::TempDir::new("is_retire_reader_");
+            let (store, payloads) = filled(dir.path(), 0).await;
+            let (reached, at_load) = tokio::sync::oneshot::channel();
+            let (resume, paused) = tokio::sync::oneshot::channel();
+            *store.before_load.lock() = Some((reached, paused));
+            let reader = {
+                let store = store.clone();
+                let address = payloads[0].0;
+                lore_base::lore_spawn!(async move { read(&store, address).await })
+            };
+            at_load.await.unwrap();
+
+            compact(&store, payloads[0].0).await;
+            resume.send(()).unwrap();
+            assert!(
+                reader.await.unwrap().as_ref() == Some(&payloads[0].1),
+                "R5: compaction retired a packfile while a read held a reference into it"
+            );
+        }
+
+        /// Compaction still retires a packfile nothing names: the payload that size eviction
+        /// dropped is gone from the packfiles, the other one moved and reads back.
+        #[tokio::test]
+        async fn compaction_reclaims_a_packfile_nothing_names() {
+            let dir = crate::test_util::TempDir::new("is_retire_reclaim_");
+            let store = open(dir.path()).await;
+            let [evicted, kept] = payloads();
+            put(&store, &evicted, FragmentFlags::PayloadStoredDurable.bits()).await;
+            put(&store, &kept, 0).await;
+            store.clone().flush(true).await.unwrap();
+            assert_eq!(pack_bytes(dir.path(), kept.0), 2 * PAYLOAD_SIZE as u64);
+
+            compact(&store, kept.0).await;
+            drop(store);
+
+            assert_eq!(pack_bytes(dir.path(), kept.0), PAYLOAD_SIZE as u64);
+            let store = open(dir.path()).await;
+            assert!(reads_back(&store, std::slice::from_ref(&kept)).await);
+            assert_eq!(read(&store, evicted.0).await, None);
+        }
+
+        /// A bucket file that does not read keeps compaction from retiring a packfile, and
+        /// compaction leaves the file in place.
+        #[tokio::test]
+        async fn compaction_leaves_an_unreadable_bucket_file() {
+            let dir = crate::test_util::TempDir::new("is_retire_unreadable_");
+            let (store, payloads) = filled(dir.path(), 0).await;
+            let stray = group_path(dir.path(), payloads[0].0).join("index_7f");
+            std::fs::write(&stray, b"bad").unwrap();
+
+            compact(&store, payloads[0].0).await;
+            drop(store);
+
+            assert_eq!(std::fs::read(&stray).unwrap(), b"bad");
+            let store = open(dir.path()).await;
+            assert!(reads_back(&store, &payloads).await);
         }
     }
 }
