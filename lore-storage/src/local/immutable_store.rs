@@ -227,6 +227,9 @@ pub struct ImmutableStoreGroup {
     pub committed_level: std::sync::atomic::AtomicUsize,
     pub packstore: crate::PackStore,
     pub flush: Mutex<JoinSet<()>>,
+    /// Number of reads per packfile that hold a reference to a payload in it, see
+    /// [`PackReadGuard`].
+    pub(crate) pack_readers: parking_lot::Mutex<HashMap<u32, usize>>,
 }
 
 impl ImmutableStoreGroup {
@@ -242,6 +245,32 @@ impl ImmutableStoreGroup {
     #[inline]
     pub fn try_bucket(&self, idx: usize) -> Option<&Arc<RwLock<ImmutableStoreBucket>>> {
         self.bucket[idx].get()
+    }
+}
+
+/// A read that took a packfile reference from the index and has not loaded the payload yet.
+/// While it lives, compaction does not retire the packfile.
+pub(crate) struct PackReadGuard {
+    group: Arc<ImmutableStoreGroup>,
+    pack_file: u32,
+}
+
+impl PackReadGuard {
+    fn new(group: Arc<ImmutableStoreGroup>, pack_file: u32) -> Self {
+        *group.pack_readers.lock().entry(pack_file).or_default() += 1;
+        Self { group, pack_file }
+    }
+}
+
+impl Drop for PackReadGuard {
+    fn drop(&mut self) {
+        let mut readers = self.group.pack_readers.lock();
+        if let Some(count) = readers.get_mut(&self.pack_file) {
+            *count -= 1;
+            if *count == 0 {
+                readers.remove(&self.pack_file);
+            }
+        }
     }
 }
 
@@ -388,6 +417,52 @@ pub fn format_bucket_path(path: &Path, group_index: usize, bucket_index: usize) 
         path.push(std::str::from_utf8(&hexstring).unwrap_or_default());
     }
     path
+}
+
+/// Which bucket file of the group directory `group_path` names `packfile`, or what keeps that
+/// from being known: a file that does not read, or a level transition in progress. Reads
+/// `.new` files too, and deletes nothing.
+fn bucket_file_naming(group_path: &Path, packfile: u32) -> Option<String> {
+    let files = match std::fs::read_dir(group_path) {
+        Ok(files) => files,
+        Err(err) if err.kind() == ErrorKind::NotFound => return None,
+        Err(err) => return Some(format!("{} was not listed: {err}", group_path.display())),
+    };
+    for file in files {
+        let file = match file {
+            Ok(file) => file,
+            Err(err) => return Some(format!("{} was not listed: {err}", group_path.display())),
+        };
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if name == crate::local::fan_out::LEVEL_PENDING_FILENAME {
+            return Some("a level transition of the group is pending".to_owned());
+        }
+        if !name.starts_with("index_") || name.ends_with(".tmp") {
+            continue;
+        }
+        let path = file.path();
+        let parsed = match std::fs::File::open(&path) {
+            Ok(mut handle) => ImmutableStoreBucket::deserialize_files_parse(&path, &mut handle),
+            // Renamed over another bucket file, which is listed itself
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Some(format!("{} was not read: {err}", path.display())),
+        };
+        match parsed {
+            Ok((_, entries, _, _)) => {
+                if entries.iter().any(|entry| entry.data.pack_file == packfile) {
+                    return Some(format!("{} names it", path.display()));
+                }
+            }
+            Err(DeserializeFileError::FutureVersion(version)) => {
+                return Some(format!("{} has version {version}", path.display()));
+            }
+            Err(DeserializeFileError::Corrupt(reason)) => {
+                return Some(format!("{} does not read: {reason}", path.display()));
+            }
+        }
+    }
+    None
 }
 
 /// Walks the immutable index dir and returns true as soon as it finds any bucket file whose
@@ -1171,6 +1246,7 @@ impl LocalImmutableStore {
                     Some(store.gc_counters.clone()),
                 ),
                 flush: Mutex::new(JoinSet::new()),
+                pack_readers: parking_lot::Mutex::default(),
             }));
         }
 
@@ -1713,9 +1789,8 @@ impl LocalImmutableStore {
             && pack_file != 0
             && fragment_flags & FragmentFlags::PayloadObliterated == 0
         {
-            let find = self
-                .clone()
-                .find(partition, address, StoreMatch::MatchFull)
+            let (find, _reader) = self
+                .find_for_load(partition, address, StoreMatch::MatchFull)
                 .await
                 .inspect_err(|err| {
                     lore_base::lore_warn!(
@@ -1770,6 +1845,31 @@ impl LocalImmutableStore {
         address: Address,
         match_request: StoreMatch,
     ) -> Result<ImmutableStoreFindResult, LocalImmutableStoreError> {
+        Ok(self
+            .find_entry(partition, address, match_request, false)
+            .await?
+            .0)
+    }
+
+    /// [`Self::find`] for a caller that loads the payload it finds: the guard keeps compaction
+    /// from retiring the packfile until the caller drops it.
+    async fn find_for_load(
+        &self,
+        partition: Partition,
+        address: Address,
+        match_request: StoreMatch,
+    ) -> Result<(ImmutableStoreFindResult, Option<PackReadGuard>), LocalImmutableStoreError> {
+        self.find_entry(partition, address, match_request, true)
+            .await
+    }
+
+    async fn find_entry(
+        &self,
+        partition: Partition,
+        address: Address,
+        match_request: StoreMatch,
+        for_load: bool,
+    ) -> Result<(ImmutableStoreFindResult, Option<PackReadGuard>), LocalImmutableStoreError> {
         if match_request == StoreMatch::MatchNone {
             return Err(LocalImmutableStoreError::internal("Invalid query"));
         }
@@ -1823,10 +1923,11 @@ impl LocalImmutableStore {
         let (match_slot, _, match_made) = Self::lookup(&bucket, partition, address, match_request);
 
         if match_made == StoreMatch::MatchNone {
-            Ok(ImmutableStoreFindResult {
+            let find = ImmutableStoreFindResult {
                 group: group_index,
                 ..Default::default()
-            })
+            };
+            Ok((find, None))
         } else {
             let index = bucket.sorted_index[match_slot] as usize;
             let data = &bucket.entry[index].data;
@@ -1853,11 +1954,15 @@ impl LocalImmutableStore {
                 *data
             };
 
-            Ok(ImmutableStoreFindResult {
+            // Taken while the bucket is locked, so compaction sees it before it rewrites the entry
+            let reader = (for_load && data.pack_file != 0)
+                .then(|| PackReadGuard::new(group.clone(), data.pack_file));
+            let find = ImmutableStoreFindResult {
                 group: group_index,
                 data,
                 matching: match_made,
-            })
+            };
+            Ok((find, reader))
         }
     }
 
@@ -2423,6 +2528,12 @@ impl LocalImmutableStore {
         instruments: CompactionInstruments,
         sink: Option<crate::gc_event::GcEventSinkRef>,
     ) -> Result<(), StoreError> {
+        // A bucket that did not load looks empty below, while its file names the packfiles
+        if let Err(err) = self.load_group(group_index).await {
+            lore_base::lore_warn!("Packstore compactor skipping group {group_index}: {err}");
+            return Ok(());
+        }
+
         let (evicted_count, evicted_size) = self
             .clone()
             .evict_group_sized(
@@ -2451,10 +2562,13 @@ impl LocalImmutableStore {
             .group_evicted_size
             .record(evicted_size as u64, &labels);
 
+        let group = &self.group[group_index];
+        // The packfiles there are now. One that is kept below stays full, and the packfile its
+        // payloads were copied to is left to the next pass instead of being copied again.
+        let packfile_count = group.packstore.count().await.unwrap_or_default();
         let mut packfile = 1;
         let mut group_reclaimed: u64 = 0;
-        loop {
-            let group = &self.group[group_index];
+        while packfile <= packfile_count {
             if let Ok(current_size) = group.packstore.total_size().await
                 && current_size < target_size
             {
@@ -2487,24 +2601,6 @@ impl LocalImmutableStore {
                     .compact_bucket_packfile(group_index, bucket_index, packfile, sync_data)
                     .await;
 
-                if let Some(path) = path.as_ref() {
-                    lore_base::lore_trace!(
-                        "Packstore compactor serializing group {group_index} bucket {bucket_index}"
-                    );
-                    let path = Arc::new(path.as_ref().clone());
-                    let bucket = group.bucket(bucket_index).clone();
-                    let bucket = bucket.read_owned().await;
-                    let _ = ImmutableStoreBucket::serialize(
-                        bucket,
-                        group.clone(),
-                        path.as_ref(),
-                        group_index,
-                        bucket_index,
-                        sync_data,
-                    )
-                    .await;
-                }
-
                 if VALIDATE_COMPACTION
                     && let Err(err) = self
                         .group_verify_store(group_index, Some(bucket_index))
@@ -2514,6 +2610,14 @@ impl LocalImmutableStore {
                         "Packstore compactor verification failed after a bucket pass: {err}"
                     );
                 }
+            }
+
+            if let Some(reference) = self.packfile_reference(group_index, packfile).await {
+                lore_base::lore_warn!(
+                    "Packstore compactor keeps group {group_index} packfile {packfile}: {reference}"
+                );
+                packfile += 1;
+                continue;
             }
 
             lore_base::lore_debug!(
@@ -2541,6 +2645,73 @@ impl LocalImmutableStore {
         }
 
         Ok(())
+    }
+
+    /// Load every bucket of the group whose entries are still on disk only. Holds the flush
+    /// gate, so that no level transition of the group is half done.
+    async fn load_group(&self, group_index: usize) -> Result<(), LocalImmutableStoreError> {
+        let Some(path) = self.path.as_ref() else {
+            return Ok(());
+        };
+        let _pass = self.flush_gate.exclusive().await;
+        let group = &self.group[group_index];
+        for bucket_index in 0..group.bucket_count.load(atomic::Ordering::Relaxed) {
+            let mut bucket = group.bucket(bucket_index).write().await;
+            if !bucket.deserialized {
+                Box::pin(bucket.deserialize(
+                    &group.dirty[bucket_index],
+                    path,
+                    group_index,
+                    bucket_index,
+                    Some(&self.gc_counters),
+                ))
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What still refers to `packfile` of the group, if anything, once the group is flushed
+    /// durably: an entry in memory, a bucket file, or a read that took a reference from the
+    /// index. Compaction retires a packfile only when nothing does.
+    async fn packfile_reference(&self, group_index: usize, packfile: u32) -> Option<String> {
+        let group = &self.group[group_index];
+        if let Some(path) = self.path.as_ref() {
+            let _pass = self.flush_gate.exclusive().await;
+            if let Err(err) = self.flush_group(path, group_index, true).await {
+                return Some(format!("the group did not flush: {err}"));
+            }
+        }
+
+        for bucket in group.bucket.iter().filter_map(OnceLock::get) {
+            let bucket = bucket.read().await;
+            if bucket
+                .entry
+                .iter()
+                .any(|entry| entry.data.pack_file == packfile)
+            {
+                return Some("an entry in memory names it".to_owned());
+            }
+        }
+
+        if let Some(path) = self.path.as_ref() {
+            let group_path = path
+                .join("index")
+                .join(format!("{:02x}", group_index as u8));
+            match lore_base::lore_spawn_blocking!(move || bucket_file_naming(&group_path, packfile))
+                .await
+            {
+                Ok(None) => {}
+                Ok(Some(reference)) => return Some(reference),
+                Err(err) => return Some(format!("its bucket files were not read: {err}")),
+            }
+        }
+
+        group
+            .pack_readers
+            .lock()
+            .contains_key(&packfile)
+            .then(|| "a read holds a reference to it".to_owned())
     }
 
     pub async fn group_verify_store(
@@ -2742,17 +2913,11 @@ impl LocalImmutableStore {
                             }
                         }
                         Err(err) => {
-                            debug_assert!(false, "Failed to store data for compaction: {err}");
                             lore_base::lore_warn!("Failed to store data for compaction: {err}");
                         }
                     }
                 }
                 Err(err) => {
-                    debug_assert!(
-                        false,
-                        "Failed to load data for compaction: packfile {} offset {} payload size {}: {err}",
-                        entry.data.pack_file, entry.data.pack_offset, entry.data.size_payload
-                    );
                     lore_base::lore_warn!(
                         "Failed to load data for compaction: packfile {} offset {} payload size {}: {err}",
                         entry.data.pack_file,
@@ -2794,11 +2959,9 @@ impl LocalImmutableStore {
                 while match_index < sorted_index.len() {
                     let entry = &mut entry[sorted_index[match_index] as usize];
                     match entry.address.hash.cmp(&rewritten.address.hash) {
+                        // An entry whose copy failed keeps its reference, and with it the
+                        // packfile
                         Ordering::Less => {
-                            if entry.data.pack_file == packfile {
-                                entry.data.pack_file = 0;
-                                entry.data.pack_offset = 0;
-                            }
                             match_index += 1;
                         }
                         Ordering::Equal => {
@@ -2811,14 +2974,6 @@ impl LocalImmutableStore {
                     }
                 }
             }
-
-            debug_assert!(
-                !bucket
-                    .entry
-                    .iter()
-                    .any(|entry| entry.data.pack_file == packfile),
-                "Entry remains in group {group_index} bucket {bucket_index} referencing packfile {packfile}"
-            );
 
             group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
         }
@@ -3247,8 +3402,8 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
             return Err(StoreError::from(SlowDown));
         }
 
-        let find = self
-            .find(partition, address, match_required)
+        let (find, _reader) = self
+            .find_for_load(partition, address, match_required)
             .await
             .forward_with::<StoreError, _>(|| {
                 format!("Failed to query immutable store for get {}.", address.hash)
@@ -4142,6 +4297,12 @@ impl LocalImmutableStore {
             }
         }
 
+        // Taken while the bucket is locked, as by `find_for_load`
+        let _readers: Vec<PackReadGuard> = entries
+            .iter()
+            .filter(|data| data.pack_file != 0)
+            .map(|data| PackReadGuard::new(group.clone(), data.pack_file))
+            .collect();
         drop(bucket);
 
         result.packfile_entry_count = entries.len();
