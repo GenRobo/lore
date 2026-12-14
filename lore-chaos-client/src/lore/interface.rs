@@ -270,8 +270,7 @@ impl LoreInterface {
                 branch: operation
                     .name
                     .clone()
-                    .map(LoreString::from)
-                    .unwrap_or_default(),
+                    .map_or_else(Default::default, LoreString::from),
             },
             Some(Box::new(move |event| error_and_log!(span, event))),
         ));

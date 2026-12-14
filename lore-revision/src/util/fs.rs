@@ -418,8 +418,7 @@ pub fn list_path(path: PathBuf) -> PathListingResult {
     } else if metadata.is_file() {
         let file_name = path
             .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
+            .map_or_else(Default::default, |n| n.to_string_lossy().to_string());
         let name_hash = hash_string(file_name.as_str());
 
         PathListingResult::File {

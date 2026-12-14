@@ -42,7 +42,9 @@ pub async fn handler(
     if let Some(token) = authorization.as_ref()
         && verify_authorization(token, repository_id).is_err()
     {
-        return Err(Status::permission_denied("Not authorized to access repository"));
+        return Err(Status::permission_denied(
+            "Not authorized to access repository",
+        ));
     }
 
     let execution = setup_execution(module_path!(), correlation_id, user_id);
