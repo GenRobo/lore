@@ -48,6 +48,9 @@ uuid = { workspace = true, features = ["zerocopy"] }
 xxhash-rust = { workspace = true }
 zerocopy = { workspace = true }
 
+[dev-dependencies]
+sysinfo = { workspace = true }
+
 [features]
 default = []
 failure_generator = []
