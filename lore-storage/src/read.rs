@@ -579,6 +579,12 @@ pub async fn read_into(
 }
 
 /// Read content into a streaming channel.
+///
+/// Content stored as a fragment list streams from a spawned task that fetches
+/// ahead within the fragment memory budget. Each buffer holds its share of the
+/// budget until the receiver takes it, and the task holds all slots of
+/// `sender`'s channel but one, so a receiver that stops taking buffers stops
+/// the fetches. Dropping the receiver ends the stream and returns its budget.
 pub async fn read_stream(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,

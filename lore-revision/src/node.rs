@@ -1273,21 +1273,24 @@ impl NodeBlock {
         address: Address,
     ) -> Result<NodeBlock, StateError> {
         // Normal path, expect latest data format version
-        if let Ok(mut block_data) =
-            NodeBlockData::read_box_from_immutable(repository.clone(), address, true).await
-        {
-            if block_data.version > NodeBlockFormat::Nametable as u32 {
-                return Err(StateError::internal(format!(
-                    "New revision state node block format encountered, please update your urc client: version {}",
-                    block_data.version
-                )));
-            }
-            block_data.flags &= !NodeBlockFlags::Dirty;
-            block_data.flags &= !NodeBlockFlags::DeferRepackNametable;
-            Ok(NodeBlock::new(block_data))
-        } else {
-            Self::deserialize_other_version(repository, state, address).await
+        let mut block_data =
+            match NodeBlockData::read_box_from_immutable(repository.clone(), address, true).await {
+                Ok(data) => data,
+                // All layouts use the same address. A missing object is not an old layout.
+                Err(err @ ImmutableError::AddressNotFound(_)) => {
+                    return Err(err).forward("Read node block");
+                }
+                Err(_) => return Self::deserialize_other_version(repository, state, address).await,
+            };
+        if block_data.version > NodeBlockFormat::Nametable as u32 {
+            return Err(StateError::internal(format!(
+                "New revision state node block format encountered, please update your urc client: version {}",
+                block_data.version
+            )));
         }
+        block_data.flags &= !NodeBlockFlags::Dirty;
+        block_data.flags &= !NodeBlockFlags::DeferRepackNametable;
+        Ok(NodeBlock::new(block_data))
     }
 
     pub async fn deserialize_other_version(
