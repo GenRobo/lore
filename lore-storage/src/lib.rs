@@ -45,7 +45,8 @@ pub use compress::decompress_async;
 pub use compress::decompress_into_slice;
 // Re-export concurrency primitives
 pub use concurrency::FILE_COUNT_LIMIT_DEFAULT;
-pub use concurrency::FRAGMENT_BUDGET_KIB;
+pub use concurrency::FRAGMENT_BUDGET_KIB_DEFAULT;
+pub use concurrency::FRAGMENT_BUDGET_KIB_MAXIMUM;
 pub use concurrency::FRAGMENT_MINIMUM_COST_KIB;
 pub use concurrency::FRAGMENT_SIZE_EXPECTED;
 pub use concurrency::FRAGMENT_SIZE_MINIMUM;
@@ -56,8 +57,10 @@ pub use concurrency::configure;
 pub use concurrency::configure_compress_limiter;
 pub use concurrency::file_count_limit_acquire;
 pub use concurrency::file_count_limiter;
+pub use concurrency::fragment_budget_kib;
 pub use concurrency::fragment_limiter;
 pub use concurrency::fragment_permit_count;
+pub use concurrency::set_fragment_budget_kib;
 // Re-export new read/write/defragment types
 pub use defragment::DefragmentSink;
 pub use error::StorageError;

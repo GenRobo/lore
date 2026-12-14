@@ -165,7 +165,7 @@ pub struct RepositoryCloneArgs {
     #[clap(long, action)]
     direct_file_write: bool,
 
-    /// Use direct file I/O instead of memory mapping files
+    /// Use direct file I/O instead of memory mapping files, in this clone and in later commands (`[file] direct_io` in the repository config)
     #[clap(long, action)]
     direct_file_io: bool,
 
