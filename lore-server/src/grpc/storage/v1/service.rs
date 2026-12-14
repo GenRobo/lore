@@ -236,7 +236,11 @@ mod tests {
                     .await
                     .expect_err("raw CAS of a checked key type must be refused");
                     assert_eq!(refused.code(), Code::PermissionDenied, "{key_type:?}");
-                    assert_eq!(current().await.as_ref(), original.as_bytes(), "{key_type:?}");
+                    assert_eq!(
+                        current().await.as_ref(),
+                        original.as_bytes(),
+                        "{key_type:?}"
+                    );
 
                     // The same key relabelled as a type no checked RPC owns is accepted, and
                     // lands beside the protected key, never on it.
@@ -315,9 +319,8 @@ mod tests {
                     StorageServiceV1::verify(&service, request)
                 };
                 let denied = |result: Result<_, tonic::Status>| {
-                    result.is_err_and(|status: tonic::Status| {
-                        status.code() == Code::PermissionDenied
-                    })
+                    result
+                        .is_err_and(|status: tonic::Status| status.code() == Code::PermissionDenied)
                 };
 
                 assert!(denied(verify(&["read"], true).await.map(|_| ())));

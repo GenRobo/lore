@@ -977,10 +977,10 @@ async fn push_revisions(
 
         // Push new latest to remote
         let current_remote = remote_latest;
-        let current_number;
+
         let mut response_message = None;
 
-        if !dry_run && remote_latest != current_revision {
+        let current_number = if !dry_run && remote_latest != current_revision {
             if repository.is_link() {
                 // Noted in the workspace before the remote is asked, and written out: this
                 // push may not live to see the answer, and a note still in memory dies with it
@@ -1052,13 +1052,12 @@ async fn push_revisions(
 
                 remote_latest = response.revision;
                 current_latest = response.revision;
-                current_number = response.revision_number;
 
                 event::LoreEvent::BranchPushRevisionPushEnd(
                     LoreBranchPushRevisionPushEndEventData {
                         old_remote_revision: current_remote,
                         new_remote_revision: current_latest,
-                        new_remote_revision_number: current_number,
+                        new_remote_revision_number: response.revision_number,
                         message: response.message.unwrap_or_default().into(),
                         fast_forward_merged: 1,
                     },
@@ -1104,17 +1103,17 @@ async fn push_revisions(
                 note_link_head_move(moved, &repository, branch, link_base, remote_latest).await;
             }
             current_latest = response.revision;
-            current_number = State::deserialize(repository.clone(), current_latest)
+            State::deserialize(repository.clone(), current_latest)
                 .await
                 .forward::<PushError>("deserializing current latest state")?
-                .revision_number();
+                .revision_number()
         } else {
             current_latest = current_revision;
-            current_number = State::deserialize(repository.clone(), current_latest)
+            State::deserialize(repository.clone(), current_latest)
                 .await
                 .forward::<PushError>("deserializing current latest state")?
-                .revision_number();
-        }
+                .revision_number()
+        };
 
         event::LoreEvent::BranchPushRevisionPushEnd(LoreBranchPushRevisionPushEndEventData {
             old_remote_revision: current_remote,

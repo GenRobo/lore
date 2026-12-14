@@ -61,7 +61,7 @@ async fn connect_client(
     // tonic's connect timeout covers the TCP connect only, not the TLS handshake.
     let channel = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect())
         .await
-        .map_err(|_| timed_out("connecting"))?
+        .map_err(|_elapsed| timed_out("connecting"))?
         .map_err(|e| ProtocolError::internal(format!("failed to connect to auth endpoint: {e}")))?;
     Ok(UrcAuthApiClient::with_interceptor(
         channel,
@@ -228,7 +228,7 @@ impl Authentication for UcsAuthentication {
             client.exchange_user_token_for_multiresource_token(request),
         )
         .await
-        .map_err(|_| timed_out("exchanging the token"))?
+        .map_err(|_elapsed| timed_out("exchanging the token"))?
         .map_err(ProtocolError::from)?;
 
         let token = res

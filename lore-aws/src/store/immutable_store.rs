@@ -63,7 +63,6 @@ use crate::dynamodb::ConditionParts;
 use crate::dynamodb::DynamoDb;
 use crate::dynamodb::DynamoDbPutCondition;
 use crate::dynamodb::DynamoDbQuery;
-use crate::dynamodb::error::SdkError as DynamoDbSdkError;
 use crate::s3::S3;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -789,10 +788,14 @@ impl AwsImmutableStore {
 
         match result {
             Ok(_) => Ok(()),
-            Err(AwsError::AwsSdkError(DynamoDbSdkError::ServiceError(err)))
-                if err.err().is_conditional_check_failed_exception() =>
+            Err(AwsError::AwsSdkError(sdk_error))
+                if sdk_error
+                    .as_service_error()
+                    .is_some_and(|e| e.is_conditional_check_failed_exception()) =>
             {
-                if let PutItemError::ConditionalCheckFailedException(e) = err.err() {
+                if let Some(PutItemError::ConditionalCheckFailedException(e)) =
+                    sdk_error.as_service_error()
+                {
                     match e.item() {
                         Some(item) => {
                             let entry: Option<FragmentMetadataEntry> =
@@ -1055,7 +1058,7 @@ impl AwsImmutableStore {
             .map_err(|e| {
                 warn!(%hash, ?e, "Failed to get fragment metadata for hash");
                 if let AwsError::AwsSdkError(sdk_error) = e
-                    && let SdkError::TimeoutError(_) = sdk_error
+                    && let SdkError::TimeoutError(_) = *sdk_error
                 {
                     StoreError::from(SlowDown)
                 } else {
@@ -2930,7 +2933,7 @@ mod test {
     }
 
     fn aws_error<E>(error: E, status: u16) -> AwsError<SdkError<E, HttpResponse>> {
-        AwsError::AwsSdkError(SdkError::ServiceError(
+        AwsError::sdk_error(SdkError::ServiceError(
             ServiceError::builder()
                 .source(error)
                 .raw(HttpResponse::new(
@@ -3296,7 +3299,7 @@ mod test {
                 eq(true),
             )
             .return_once(move |_, _, _| {
-                Err(AwsError::AwsSdkError(SdkError::TimeoutError(
+                Err(AwsError::sdk_error(SdkError::TimeoutError(
                     TimeoutError::builder().source(Box::new(StubError)).build(),
                 )))
             });
