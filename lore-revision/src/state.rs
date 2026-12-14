@@ -67,6 +67,7 @@ use crate::node;
 use crate::node::*;
 use crate::repository::DOT_LORE;
 use crate::repository::DOT_URC;
+use crate::repository::RemoteStatus;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::revision::RevisionMetadata;
@@ -471,6 +472,8 @@ struct StateRuntime {
     block_address: Bytes,
     /// Weak references to each block
     block: Vec<Weak<NodeBlock>>,
+    /// Unavailable free-list head in this offline state, not a change to the tree.
+    offline_free_head: Option<usize>,
     /// Dirty blocks kept in memory
     block_dirty: Vec<(Arc<NodeBlock>, usize)>,
     /// Cached blocks kept in memory
@@ -498,6 +501,7 @@ impl StateRuntime {
             tree: None,
             block_address: Bytes::default(),
             block: vec![],
+            offline_free_head: None,
             block_dirty: vec![],
             block_cache: vec![],
             block_cache_counter: AtomicU64::new(0),
@@ -1781,9 +1785,27 @@ impl State {
         let tree = self.tree(repository.clone()).await?;
         let mut block_index = tree.block_unused_first as usize;
         let block_count = self.block_count();
+        let mut skipped_head = false;
         lore_trace!("node_add block unused {block_index} block count {block_count}");
         while block_index < block_count && !node_id.is_valid_node_id() {
-            let block = self.block(repository.clone(), block_index).await?;
+            let known_absent = self.runtime.read().offline_free_head == Some(block_index);
+            if known_absent && matches!(repository.remote_status().await, RemoteStatus::Offline) {
+                skipped_head = true;
+                break;
+            }
+            let block = match self.block(repository.clone(), block_index).await {
+                Ok(block) => block,
+                Err(StateError::AddressNotFound(missing))
+                    if self
+                        .free_head_absent(&repository, block_index, &missing.address)
+                        .await =>
+                {
+                    self.runtime.write().offline_free_head = Some(block_index);
+                    skipped_head = true;
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
             let (dirtied, block_full, next_unused_index) = {
                 let mut block = block.write();
                 let next_unused_index = block.block_unused_next();
@@ -1827,6 +1849,7 @@ impl State {
         }
 
         if !node_id.is_valid_node_id()
+            && !skipped_head
             && let Some((idx, block)) = self.try_recycle_last_block()
         {
             let candidate = {
@@ -1960,6 +1983,47 @@ impl State {
         Ok(node_id)
     }
 
+    // Only the optional block itself may be skipped, never its address list,
+    // a component of a present block, or a failed remote read.
+    async fn free_head_absent(
+        &self,
+        repository: &RepositoryContext,
+        index: usize,
+        missing: &[u8; 48],
+    ) -> bool {
+        let hash = self
+            .runtime
+            .read()
+            .block_address
+            .as_type_slice::<Hash>()
+            .get(index)
+            .copied();
+        let Some(address) = hash.map(Address::zero_context_hash) else {
+            return false;
+        };
+        if index == NodeBlock::index(ROOT_NODE)
+            || missing.as_slice() != address.as_bytes()
+            || !matches!(repository.remote_status().await, RemoteStatus::Offline)
+        {
+            return false;
+        }
+        // Remote fallback can map a local I/O or validation failure to
+        // AddressNotFound when there is no remote. Confirm the local miss.
+        let required = if read_options_from_repository(repository).isolate {
+            StoreMatch::MatchFull
+        } else {
+            StoreMatch::MatchHash
+        };
+        matches!(
+            repository
+                .immutable_store()
+                .get(repository.id, address, required)
+                .await,
+            Err(lore_storage::StoreError::AddressNotFound(_)
+                | lore_storage::StoreError::PayloadNotFound(_))
+        )
+    }
+
     /// Return the most recently allocated block when it still has at least one
     /// free slot, without touching the unused chain. The caller is expected to
     /// attempt a grab before deciding whether to splice the block into the
@@ -1983,7 +2047,12 @@ impl State {
     /// grab is structurally guaranteed to succeed.
     fn allocate_fresh_block(&self) -> Result<(usize, Arc<NodeBlock>), StateError> {
         let mut runtime = self.runtime.write();
-        let block_index = runtime.block.len();
+        // On a cold offline state the first block read can miss before the
+        // weak cache is sized. Never reuse a serialized block's index.
+        let block_index = runtime
+            .tree
+            .as_ref()
+            .map_or(runtime.block.len(), |tree| tree.block_count as usize);
         if block_index >= MAX_TREE_BLOCK_COUNT as usize {
             return Err(StateError::from(Oversized {
                 context: format!("tree block count limit reached: {MAX_TREE_BLOCK_COUNT}"),
@@ -1994,6 +2063,7 @@ impl State {
             let mut block_writer = block.write();
             block_writer.node_block().node_count = 1;
         }
+        runtime.block.resize_with(block_index, Weak::new);
         runtime.block.push(Arc::downgrade(&block));
 
         let prior_head = if let Some(tree) = runtime.tree.as_mut() {
