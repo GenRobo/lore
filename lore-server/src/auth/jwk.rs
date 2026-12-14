@@ -101,10 +101,10 @@ impl JwkServiceImpl {
         let _refresh = self.refresh_lock.lock().await;
 
         // Check to see if the desired key was fetched while we waited for the lock.
-        if let Some(d) = desired {
-            if self.cached_set.read().await.contains_key(d) {
-                return Ok(());
-            }
+        if let Some(d) = desired
+            && self.cached_set.read().await.contains_key(d)
+        {
+            return Ok(());
         }
 
         let endpoint = reqwest::Url::parse(&self.settings.endpoint).map_err(|e| {

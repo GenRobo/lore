@@ -1659,8 +1659,7 @@ pub async fn create(
 
     let mut head = stack
         .first()
-        .map(|parent| parent.revision)
-        .unwrap_or_default();
+        .map_or_else(Default::default, |parent| parent.revision);
 
     let mut tasks = JoinSet::new();
 
@@ -2547,8 +2546,7 @@ pub async fn list_revisions(
         let branch_metadata = metadata(repository.clone(), b).await?;
         stack(&branch_metadata)
             .first()
-            .map(|parent| parent.revision)
-            .unwrap_or_default()
+            .map_or_else(Default::default, |parent| parent.revision)
     };
     let limit = limit.unwrap_or(100);
 
@@ -3047,8 +3045,7 @@ pub async fn resolve_diff3_base(
                 branch_target_point = target_revision;
                 base_branch_point = target_stack
                     .first()
-                    .map(|parent| parent.revision)
-                    .unwrap_or_default();
+                    .map_or_else(Default::default, |parent| parent.revision);
                 break;
             }
         }
@@ -3059,8 +3056,7 @@ pub async fn resolve_diff3_base(
                     branch_source_point = source_revision;
                     base_branch_point = source_stack
                         .first()
-                        .map(|parent| parent.revision)
-                        .unwrap_or_default();
+                        .map_or_else(Default::default, |parent| parent.revision);
                     break;
                 }
                 for (source_index, source_parent) in source_stack.iter().enumerate() {
@@ -3550,8 +3546,7 @@ async fn find_ancestor_revision(
     // Bookkeeping to hold the common ancestor with the highest revision number.
     let base_revision_number = State::deserialize(repository.clone(), base_revision)
         .await
-        .map(|state| state.revision_number())
-        .unwrap_or_default();
+        .map_or_else(|_| Default::default(), |state| state.revision_number());
     let common: Arc<RwLock<Option<(u64, Hash)>>> =
         Arc::new(RwLock::new(Some((base_revision_number, base_revision))));
 
