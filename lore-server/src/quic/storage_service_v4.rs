@@ -187,9 +187,10 @@ impl QuicService for StorageServiceV4 {
                             return Err(MessageHandleError::MissingToken);
                         }
 
-                        let authorization = jwt_verifier.verify_token(&token_str).await.map_err(
-                            |err| MessageHandleError::AuthorizationFailure(err.to_string()),
-                        )?;
+                        let authorization =
+                            jwt_verifier.verify_token(&token_str).await.map_err(|err| {
+                                MessageHandleError::AuthorizationFailure(err.to_string())
+                            })?;
 
                         crate::auth::jwt::verify_authorization(&authorization, repository)
                             .map_err(|err| {
@@ -306,8 +307,7 @@ impl QuicService for StorageServiceV4 {
                     );
                 if mutating && !write.allows(repository) {
                     return Err(MessageHandleError::AuthorizationFailure(
-                        "write access to the repository is required for this operation"
-                            .to_string(),
+                        "write access to the repository is required for this operation".to_string(),
                     ));
                 }
 
@@ -630,8 +630,11 @@ mod tests {
         managed::configure(Some(&policy)).expect("valid policy");
 
         let (writer, _) = test_support::mint("dev", &[("urc-*", &["read", "write"])], 600);
-        let (publisher, _) =
-            test_support::mint("gdam-publisher", &[(id.as_str(), &["read", "publish"])], 600);
+        let (publisher, _) = test_support::mint(
+            "gdam-publisher",
+            &[(id.as_str(), &["read", "publish"])],
+            600,
+        );
         let writer = authorize(&service, repository, &writer).await;
         let publisher = authorize(&service, repository, &publisher).await;
         let denied = |result: Result<Vec<Bytes>, MessageHandleError>| {
@@ -640,7 +643,9 @@ mod tests {
 
         // Unmanaged: the wildcard writer writes; `publish` writes nothing here.
         for command in [Command::MutableStore, Command::MutableCas] {
-            mutate(&service, writer, command).await.expect("unmanaged write");
+            mutate(&service, writer, command)
+                .await
+                .expect("unmanaged write");
             assert!(denied(mutate(&service, publisher, command).await));
         }
 
@@ -650,8 +655,13 @@ mod tests {
             r#"{{"resource_id":"{id}","publishers":["gdam-publisher"],"authors":[]}}"#
         ));
         for command in [Command::MutableStore, Command::MutableCas] {
-            assert!(denied(mutate(&service, writer, command).await), "{command:?}");
-            mutate(&service, publisher, command).await.expect("listed publisher");
+            assert!(
+                denied(mutate(&service, writer, command).await),
+                "{command:?}"
+            );
+            mutate(&service, publisher, command)
+                .await
+                .expect("listed publisher");
         }
         // A verify that heals is a write; one that only reports stays a read.
         assert!(denied(verify(&service, writer, true).await));
@@ -677,8 +687,14 @@ mod tests {
         );
         managed::recheck_now();
         for command in [Command::MutableStore, Command::MutableCas] {
-            assert!(denied(mutate(&service, publisher, command).await), "{command:?}");
-            assert!(denied(mutate(&service, writer, command).await), "{command:?}");
+            assert!(
+                denied(mutate(&service, publisher, command).await),
+                "{command:?}"
+            );
+            assert!(
+                denied(mutate(&service, writer, command).await),
+                "{command:?}"
+            );
         }
 
         managed::configure(None).expect("unconfigure");

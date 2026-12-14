@@ -222,4 +222,51 @@ mod tests {
         assert_eq!(gv.len(), gv_clone.len());
         assert_eq!(gv.to_vec(), gv_clone.to_vec());
     }
+
+    /// The file holds the elements as one flat array whatever the chunk size, so a file
+    /// written with one chunk size reads back the same with another, and writes the same bytes.
+    #[test]
+    fn file_bytes_do_not_depend_on_chunk_size() {
+        struct Path(std::path::PathBuf);
+
+        impl Drop for Path {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let path =
+            Path(std::env::temp_dir().join(format!("growvec-chunk-size-{}", std::process::id())));
+
+        let write = |write: &dyn Fn(&mut std::fs::File)| {
+            write(&mut std::fs::File::create(&path.0).unwrap());
+            std::fs::read(&path.0).unwrap()
+        };
+        let open = || std::fs::File::open(&path.0).unwrap();
+
+        for len in [0, 1, 3, 4, 5, 31, 32, 33, 257] {
+            let expected: Vec<u32> = (0..len as u32)
+                .map(|i| i.wrapping_mul(0x9e37_79b9))
+                .collect();
+            let flat: Vec<u8> = expected
+                .iter()
+                .flat_map(|value| value.to_ne_bytes())
+                .collect();
+
+            let mut wide: GrowVec<u32, 32> = GrowVec::new();
+            for &value in &expected {
+                wide.push(value);
+            }
+            let bytes = write(&|file| wide.write_to_file(file).unwrap());
+            assert_eq!(bytes, flat, "len {len}");
+
+            let narrow: GrowVec<u32, 4> = GrowVec::read_from_file(&mut open(), len).unwrap();
+            assert_eq!(narrow.to_vec(), expected, "len {len}");
+            let bytes = write(&|file| narrow.write_to_file(file).unwrap());
+            assert_eq!(bytes, flat, "len {len}");
+
+            let wide: GrowVec<u32, 32> = GrowVec::read_from_file(&mut open(), len).unwrap();
+            assert_eq!(wide.to_vec(), expected, "len {len}");
+        }
+    }
 }

@@ -194,7 +194,6 @@ pub enum ParsedStorageRequest {
     MutableCas(requests::MutableCas),
 }
 
-
 /// Legacy opcode for the Correlate command, which was removed from the client
 /// Command enum in the lore-storage/0.4 protocol but must still be handled
 /// server-side for backward compatibility with urc/0.2 clients.

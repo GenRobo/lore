@@ -82,8 +82,7 @@ pub async fn handler(
 
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default();
+        .map_or_else(|_| Default::default(), |d| d.as_secs());
 
     let execution = setup_execution(module_path!(), correlation_id.clone(), user_id.clone());
     let repository = Arc::new(RepositoryContext::new_server_context(

@@ -165,7 +165,7 @@ pub struct RepositoryCloneArgs {
     #[clap(long, action)]
     direct_file_write: bool,
 
-    /// Use direct file I/O instead of memory mapping files
+    /// Use direct file I/O instead of memory mapping files, in this clone and in later commands (`[file] direct_io` in the repository config)
     #[clap(long, action)]
     direct_file_io: bool,
 
@@ -1156,7 +1156,10 @@ pub fn handle_repository_unmount(_globals: LoreGlobalArgs, args: &RepositoryUnmo
             0
         }
         Ok(status) => {
-            eprintln!("fusermount3 failed to unmount {}: {status}", args.mountpoint);
+            eprintln!(
+                "fusermount3 failed to unmount {}: {status}",
+                args.mountpoint
+            );
             1
         }
         Err(err) => {
@@ -1731,11 +1734,9 @@ pub fn handle_repository_metadata_clear(
     globals: LoreGlobalArgs,
     args: &RepositoryMetadataClearArgs,
 ) -> u8 {
-    let keys: Vec<LoreString> = args
-        .keys
-        .as_ref()
-        .map(|k| k.iter().map(|s| LoreString::from(s.as_str())).collect())
-        .unwrap_or_default();
+    let keys: Vec<LoreString> = args.keys.as_ref().map_or_else(Default::default, |k| {
+        k.iter().map(|s| LoreString::from(s.as_str())).collect()
+    });
 
     let clear_args = LoreRepositoryMetadataClearArgs {
         keys: LoreArray::from_vec(keys),
