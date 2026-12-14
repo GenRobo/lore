@@ -304,8 +304,8 @@ pub struct LocalImmutableStore {
     #[cfg(feature = "failure_generator")]
     failure_generator: LocalImmutableStoreFailureGenerator,
 
-    /// Holds the next `get` between finding its entry and loading the payload: it reports
-    /// that it got there on the sender, then waits for the receiver.
+    /// Holds the next `get` or `verify_fragment` between finding its entry and loading the
+    /// payload: it reports that it got there on the sender, then waits for the receiver.
     #[cfg(test)]
     before_load: parking_lot::Mutex<
         Option<(
@@ -3410,13 +3410,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
             })?;
 
         #[cfg(test)]
-        {
-            let pause = self.before_load.lock().take();
-            if let Some((reached, resume)) = pause {
-                let _ = reached.send(());
-                let _ = resume.await;
-            }
-        }
+        self.pause_before_load().await;
 
         if find.matching == match_required {
             let mut local_flags = 0;
@@ -4134,6 +4128,16 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
 }
 
 impl LocalImmutableStore {
+    /// The pause of `before_load`, for the one caller that it was set for.
+    #[cfg(test)]
+    async fn pause_before_load(&self) {
+        let pause = self.before_load.lock().take();
+        if let Some((reached, resume)) = pause {
+            let _ = reached.send(());
+            let _ = resume.await;
+        }
+    }
+
     pub async fn verify_fragment(
         self: Arc<Self>,
         address: Address,
@@ -4304,6 +4308,9 @@ impl LocalImmutableStore {
             .map(|data| PackReadGuard::new(group.clone(), data.pack_file))
             .collect();
         drop(bucket);
+
+        #[cfg(test)]
+        self.pause_before_load().await;
 
         result.packfile_entry_count = entries.len();
 
@@ -5721,6 +5728,34 @@ mod tests {
             assert!(
                 reader.await.unwrap().as_ref() == Some(&payloads[0].1),
                 "R5: compaction retired a packfile while a read held a reference into it"
+            );
+        }
+
+        /// R5b. A verify has collected the packfiles of its entries and not yet loaded a payload.
+        #[tokio::test]
+        async fn compaction_keeps_pack_while_verify_holds_reference() {
+            let dir = crate::test_util::TempDir::new("is_retire_verify_");
+            let (store, payloads) = filled(dir.path(), 0).await;
+            let (reached, at_load) = tokio::sync::oneshot::channel();
+            let (resume, paused) = tokio::sync::oneshot::channel();
+            *store.before_load.lock() = Some((reached, paused));
+            let verify = {
+                let store = store.clone();
+                let address = payloads[0].0;
+                lore_base::lore_spawn!(async move {
+                    store
+                        .verify_fragment(address, partition(), StoreMatch::MatchFull, false)
+                        .await
+                })
+            };
+            at_load.await.unwrap();
+
+            compact(&store, payloads[0].0).await;
+            resume.send(()).unwrap();
+            let verified = verify.await.unwrap();
+            assert!(
+                matches!(&verified, Ok(result) if result.verification_result.is_ok()),
+                "R5b: compaction retired a packfile while a verify held a reference into it: {verified:?}"
             );
         }
 
