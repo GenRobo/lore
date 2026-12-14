@@ -14,6 +14,8 @@ LEPs use a three-state lifecycle:
 - **Accepted** — approved; implementation may proceed.
 - **Rejected** — evaluated and not pursued. Rejected LEPs stay in-tree as historical record.
 
+In the GenRobo/lore fork, an approved GRID design stands in for an accepted LEP for fork work. An LEP is required only before a change is proposed upstream to Epic. See the fork note in [`GOVERNANCE.md`](../../GOVERNANCE.md#lore-enhancement-proposals). That note is dated 2026-12-14 and recorded by Geordie Moffatt.
+
 Filenames follow the `YYYY-MM-DD-kebab-name.md` convention.
 
 ## How to write an LEP

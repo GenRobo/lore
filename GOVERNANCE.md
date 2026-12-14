@@ -42,6 +42,8 @@ An objection blocks a PR. If it cannot be resolved through discussion, it is esc
 
 Significant changes to the wire protocol, on-disk format, or public APIs require a [Lore Enhancement Proposal (LEP)](docs/proposals/README.md) before implementation begins. LEPs go through a minimum 2-week discussion period before a decision is made. An accepted LEP is binding; the implementation must match the proposal.
 
+**GenRobo fork note (2026-12-14, Geordie Moffatt).** This note applies only to the GenRobo/lore fork. It does not change or waive the upstream rule above. For fork work, an approved GRID design stands in for the LEP, and implementation may begin once that design is approved. A change still needs an accepted LEP, under the upstream process above, before it is proposed upstream to Epic.
+
 ## Decision-making
 
 For most decisions, consensus in the GitHub Issue or PR discussion is sufficient. When consensus fails, Core Maintainers decide technical matters: what gets merged, releases, architecture, and LEPs. The Steering Group decides strategic matters: roadmap, scope, and community direction. Changes to the project's fundamental scope are the exception — they follow the major-decision process below. All decisions are made in public — in issues, PRs, or LEP discussions.
