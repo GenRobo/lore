@@ -18,18 +18,26 @@ pub use lore_base::types::FRAGMENT_SIZE_EXPECTED;
 /// Default file count concurrency limit when not configured.
 pub const FILE_COUNT_LIMIT_DEFAULT: usize = 10000;
 
-// Fragment concurrency is budgeted in KiB units. The total budget allows ~4000
-// maximum-size (256 KiB) fragments in flight simultaneously (1 GiB total).
+// Fragment concurrency is budgeted in KiB units. The default budget allows ~4000
+// maximum-size (256 KiB) fragments in flight simultaneously (1 GiB total); a
+// process can choose another budget with [`set_fragment_budget_kib`].
 // Each fragment acquires max(ceil(content_size / 1024), FRAGMENT_MINIMUM_COST_KIB)
 // permits, so small fragments are capped at FRAGMENT_MINIMUM_COST_KIB to also
-// bound the fragment count (~265k for tiny fragments).
-pub const FRAGMENT_BUDGET_KIB: usize = 1024 * 1024; // 1 GiB
+// bound the fragment count (~265k for tiny fragments). No request asks for more
+// than the whole budget, so a request larger than the budget waits for the
+// budget to drain instead of waiting for ever.
+pub const FRAGMENT_BUDGET_KIB_DEFAULT: usize = 1024 * 1024; // 1 GiB
+/// Largest fragment budget in KiB: the most permits a semaphore can hold.
+pub const FRAGMENT_BUDGET_KIB_MAXIMUM: usize = Semaphore::MAX_PERMITS;
 pub const FRAGMENT_MINIMUM_COST_KIB: u32 = 4;
 const FRAGMENT_MAXIMUM_COST_KIB: u32 = FRAGMENT_SIZE_THRESHOLD as u32;
 
 static FILE_COUNT_LIMITER: OnceLock<Semaphore> = OnceLock::<Semaphore>::new();
 static FRAGMENT_LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static COMPRESS_LIMITER: OnceLock<Option<Arc<Semaphore>>> = OnceLock::new();
+
+/// Fragment budget in KiB, fixed by [`set_fragment_budget_kib`] or at first use.
+static FRAGMENT_BUDGET_KIB_SETTING: OnceLock<usize> = OnceLock::new();
 
 /// When true, load operations enforce repository isolation.
 pub static LOCAL_ISOLATION: atomic::AtomicBool = atomic::AtomicBool::new(false);
@@ -55,6 +63,25 @@ pub fn configure(file_count_limit: usize) {
 /// first call to [`compress_limit_acquire`]; later calls have no effect.
 pub fn configure_compress_limiter(limit: usize) {
     COMPRESS_LIMIT_CONFIG.store(limit, atomic::Ordering::Relaxed);
+}
+
+/// Set the fragment memory budget in KiB: the fragment payloads that reads and
+/// writes may hold in flight at once. The value is clamped to
+/// `1..=FRAGMENT_BUDGET_KIB_MAXIMUM`.
+///
+/// The budget is fixed for the process at the first call or at the first use
+/// of the budget, whichever comes first. Returns `true` if applied, `false` if
+/// the budget was already fixed.
+pub fn set_fragment_budget_kib(budget_kib: usize) -> bool {
+    FRAGMENT_BUDGET_KIB_SETTING
+        .set(budget_kib.clamp(1, FRAGMENT_BUDGET_KIB_MAXIMUM))
+        .is_ok()
+}
+
+/// The fragment memory budget in KiB of this process; fixes it at
+/// [`FRAGMENT_BUDGET_KIB_DEFAULT`] if it was not set.
+pub fn fragment_budget_kib() -> usize {
+    *FRAGMENT_BUDGET_KIB_SETTING.get_or_init(|| FRAGMENT_BUDGET_KIB_DEFAULT)
 }
 
 /// Return the global compress limiter, creating it on first access.
@@ -119,7 +146,11 @@ pub fn fragment_limiter_owned() -> Arc<Semaphore> {
 }
 
 fn fragment_limiter_arc() -> &'static Arc<Semaphore> {
-    FRAGMENT_LIMITER.get_or_init(|| Arc::new(Semaphore::new(FRAGMENT_BUDGET_KIB)))
+    FRAGMENT_LIMITER.get_or_init(|| {
+        let budget_kib = fragment_budget_kib();
+        lore_base::lore_debug!("Fragment memory budget set to {budget_kib} KiB");
+        Arc::new(Semaphore::new(budget_kib))
+    })
 }
 
 /// Acquire an owned memory permit sized for a fragment buffer of `buffer_len`
@@ -137,11 +168,20 @@ pub async fn acquire_fragment_memory_permit(
 /// Compute the number of semaphore permits a fragment of `content_size` bytes
 /// should acquire from the fragment limiter.
 pub fn fragment_permit_count(content_size: usize) -> u32 {
+    permit_count_within_budget(content_size, fragment_budget_kib())
+}
+
+/// Permits for a fragment of `content_size` bytes under a budget of
+/// `budget_kib` permits, never more than the budget.
+fn permit_count_within_budget(content_size: usize, budget_kib: usize) -> u32 {
     // Clamp before casting to u32 to avoid overflow for content sizes >= 4 TiB
-    (content_size
+    content_size
         .div_ceil(1024)
-        .min(FRAGMENT_MAXIMUM_COST_KIB as usize) as u32)
-        .max(FRAGMENT_MINIMUM_COST_KIB)
+        .clamp(
+            FRAGMENT_MINIMUM_COST_KIB as usize,
+            FRAGMENT_MAXIMUM_COST_KIB as usize,
+        )
+        .min(budget_kib) as u32
 }
 
 #[error_set]
@@ -171,6 +211,21 @@ mod tests {
         // 100 KiB content -> ceil(100*1024/1024) = 100 permits
         let size = 100 * 1024;
         assert_eq!(fragment_permit_count(size), 100);
+    }
+
+    #[test]
+    fn fragment_permit_count_never_exceeds_budget() {
+        // The largest request (a 256 MiB piece or more) against a 64 MiB budget
+        // takes the whole budget instead of more permits than exist.
+        let budget_kib = 64 * 1024;
+        assert_eq!(
+            permit_count_within_budget(usize::MAX, budget_kib),
+            budget_kib as u32
+        );
+        // A budget below the minimum cost caps even the smallest fragment.
+        assert_eq!(permit_count_within_budget(0, 1), 1);
+        // A request inside the budget keeps its own size.
+        assert_eq!(permit_count_within_budget(100 * 1024, budget_kib), 100);
     }
 
     #[tokio::test]
