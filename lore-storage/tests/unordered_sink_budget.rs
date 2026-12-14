@@ -38,8 +38,10 @@ use lore_storage::StoreError;
 use lore_storage::StoreMatch;
 use lore_storage::StoreObliterateStats;
 use lore_storage::StoreQueryResult;
+use lore_storage::defragment::WritableMapping;
 use lore_storage::defragment::defragment_pipeline;
 use lore_storage::defragment::open_file_write;
+use lore_storage::defragment::open_mmap_write;
 use lore_storage::fragment_limiter;
 use lore_storage::fragment_permit_count;
 use lore_storage::gc_event::GcEventSinkRef;
@@ -606,16 +608,21 @@ async fn both_sinks_write_the_whole_content_through_a_small_budget() {
         "file sink output differs"
     );
 
-    let mut mapped = vec![0u8; fixture.content.len()];
+    let dir = TempDir::new();
+    let path = dir.0.join("mapped.bin");
+    let (file, mmap) = open_mmap_write(&path, fixture.content.len())
+        .await
+        .expect("map output");
     fixture
         .start(DefragmentSink::Mmap {
-            ptr: mapped.as_mut_ptr(),
-            len: mapped.len(),
+            mapping: Arc::new(WritableMapping::new(mmap)),
         })
         .await
         .expect("join")
         .expect("mmap sink");
     expect_budget_returned(&fixture, &budget).await;
+    drop(file);
+    let mapped = std::fs::read(&path).expect("read mapped output");
     assert!(mapped == fixture.content, "mmap sink output differs");
     assert_eq!(fixture.leaf_loads(), 2 * leaves + 1);
 }
