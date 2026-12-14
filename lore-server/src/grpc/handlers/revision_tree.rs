@@ -71,8 +71,7 @@ pub async fn handler(
                             .map(|tree_path| Path {
                                 address: tree_path
                                     .address
-                                    .map(|address| address.into())
-                                    .unwrap_or_default(),
+                                    .map_or_else(Default::default, |address| address.into()),
                                 path: tree_path.path.to_string(),
                                 r#type: super::path_diff::node_flags_to_type(tree_path.flags),
                             })

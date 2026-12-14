@@ -201,8 +201,7 @@ pub async fn load_instance_metadata(
         .unwrap_or_default();
     let path = metadata
         .get_string(PATH)
-        .map(|s| s.to_string())
-        .unwrap_or_default();
+        .map_or_else(|_| Default::default(), |s| s.to_string());
     let created = metadata.get_u64(CREATED).unwrap_or_default();
 
     Ok(InstanceMetadata {
@@ -411,7 +410,9 @@ pub async fn load_current_anchor(
     // file-based `.urc/current` (32-byte revision + 16-byte branch). Migration
     // into the mutable store only runs in write-mode contexts, so a read-only
     // command on a repository with unmigrated anchors would otherwise fail.
-    let dot_path = repository.require_metadata_path()?.join(repository.format.dot_dir());
+    let dot_path = repository
+        .require_metadata_path()?
+        .join(repository.format.dot_dir());
     let current_anchor_path = dot_path.join(crate::anchor::CURRENT);
     if current_anchor_path.exists()
         && let Ok((file_revision, file_branch)) =
@@ -447,7 +448,9 @@ pub async fn load_staged_revision(
     // file (32-byte revision + 16-byte branch — branch is ignored here, the
     // staged anchor only carries a revision). Mirrors load_current_anchor's
     // file-based fallback for read-only commands on unmigrated repositories.
-    let dot_path = repository.require_metadata_path()?.join(repository.format.dot_dir());
+    let dot_path = repository
+        .require_metadata_path()?
+        .join(repository.format.dot_dir());
     let staged_anchor_path = dot_path.join(crate::anchor::STAGED);
     if staged_anchor_path.exists()
         && let Ok((file_revision, _branch)) =
@@ -590,8 +593,7 @@ pub async fn instance_list(repository: Arc<RepositoryContext>) -> Result<(), Ins
                 .await
                 .ok()
                 .filter(|h| !h.is_zero())
-                .map(|h| h.to_context())
-                .unwrap_or_default();
+                .map_or_else(Default::default, |h| h.to_context());
             let name = if !id.is_zero() {
                 crate::branch::metadata(repository.clone(), id)
                     .await
@@ -653,8 +655,7 @@ pub async fn instance_prune(repository: Arc<RepositoryContext>) -> Result<u32, I
                 .await
                 .ok()
                 .filter(|h| !h.is_zero())
-                .map(|h| h.to_context())
-                .unwrap_or_default()
+                .map_or_else(Default::default, |h| h.to_context())
         };
         let branch_name = if !branch_id.is_zero() {
             crate::branch::metadata(repository.clone(), branch_id)

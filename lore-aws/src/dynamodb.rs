@@ -235,7 +235,7 @@ impl DynamoDbImpl {
             Err(SdkError::ServiceError(err)) if err.err().is_resource_not_found_exception() => {
                 Ok(false)
             }
-            Err(e) => Err(AwsError::AwsSdkError(e)),
+            Err(e) => Err(AwsError::sdk_error(e)),
         }
     }
 
@@ -267,7 +267,7 @@ impl DynamoDbImpl {
             )
             .await
             .output
-            .map_err(AwsError::AwsSdkError)
+            .map_err(AwsError::sdk_error)
     }
 
     pub async fn batch_get_item(
@@ -382,7 +382,7 @@ impl DynamoDbImpl {
                         );
                     }
                 }
-                Err(e) => return Err(AwsError::AwsSdkError(e)),
+                Err(e) => return Err(AwsError::sdk_error(e)),
             }
         }
 
@@ -416,7 +416,7 @@ impl DynamoDbImpl {
         )
         .await
         .output
-        .map_err(AwsError::AwsSdkError)
+        .map_err(AwsError::sdk_error)
     }
 
     #[tracing::instrument(name = "DynamoDbImpl::put_item_conditional", skip_all)]
@@ -467,7 +467,7 @@ impl DynamoDbImpl {
             )
             .await
             .output
-            .map_err(AwsError::AwsSdkError)
+            .map_err(AwsError::sdk_error)
     }
 
     #[tracing::instrument(name = "DynamoDbImpl::delete_item", skip_all)]
@@ -497,7 +497,7 @@ impl DynamoDbImpl {
             )
             .await
             .output
-            .map_err(AwsError::AwsSdkError)
+            .map_err(AwsError::sdk_error)
     }
 
     #[allow(clippy::doc_markdown)]
@@ -559,7 +559,7 @@ impl DynamoDbImpl {
 
             match result.output {
                 Ok(r) => output.push(r),
-                Err(e) => return Err(AwsError::AwsSdkError(e)),
+                Err(e) => return Err(AwsError::sdk_error(e)),
             }
         }
 
@@ -668,7 +668,7 @@ impl DynamoDbImpl {
                         );
                     }
                 }
-                Err(e) => return Err(AwsError::AwsSdkError(e)),
+                Err(e) => return Err(AwsError::sdk_error(e)),
             }
         }
 
@@ -728,7 +728,7 @@ impl DynamoDbImpl {
 
                 Ok(r)
             }
-            Err(e) => return Err(AwsError::AwsSdkError(e)),
+            Err(e) => return Err(AwsError::sdk_error(e)),
         }
     }
 

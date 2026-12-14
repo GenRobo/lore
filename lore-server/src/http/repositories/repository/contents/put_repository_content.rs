@@ -64,8 +64,7 @@ pub async fn handler(
     let write_denied = matches!(user_info.as_ref(), Some(token)
         if repository_id
             .parse::<Context>()
-            .map(|repository| verify_write_authorization(token, repository.into()).is_err())
-            .unwrap_or(false));
+            .is_ok_and(|repository| verify_write_authorization(token, repository.into()).is_err()));
 
     let user_id = get_user_id_from_token(user_info);
     let execution = setup_execution(module_path!(), correlation_id, user_id);

@@ -2993,7 +2993,9 @@ impl State {
         let mut entries = Vec::with_capacity(header.count as usize);
         let entry_bytes = &raw[header_size..];
         for chunk in entry_bytes
-            .chunks_exact(size_of::<LinkMergeEntry>())
+            .as_chunks::<{ size_of::<LinkMergeEntry>() }>()
+            .0
+            .iter()
             .take(header.count as usize)
         {
             let Ok(entry) = LinkMergeEntry::read_from_bytes(chunk) else {
