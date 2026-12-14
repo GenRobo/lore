@@ -99,6 +99,29 @@ pub async fn write_fragmented(
     );
 
     let chunk_boundaries = chunk_boundaries(buffer.clone(), flags.fixed_size_chunk).await?;
+    let chunk_count = chunk_boundaries.len();
+
+    let mut list_buffer =
+        BytesMut::with_capacity(chunk_count * std::mem::size_of::<FragmentReference>());
+    let list = unsafe {
+        std::slice::from_raw_parts_mut(
+            list_buffer.as_mut_ptr().cast::<FragmentReference>(),
+            chunk_count,
+        )
+    };
+    let mut failure = None;
+    let mut record = |result: Result<Result<(usize, usize, Address), StorageError>, _>| match result
+        .map_err(|e| StorageError::internal_with_context(e, "task failure"))
+        .and_then(|r| r)
+    {
+        Ok((chunk_index, chunk_content_offset, chunk_address)) => {
+            list[chunk_index].hash = chunk_address.hash;
+            list[chunk_index].offset_content = chunk_content_offset as u64;
+        }
+        Err(err) => {
+            failure.get_or_insert(err);
+        }
+    };
 
     for (chunk_index, (chunk_offset, chunk_end)) in chunk_boundaries.into_iter().enumerate() {
         let chunk_size = chunk_end - chunk_offset;
@@ -111,15 +134,15 @@ pub async fn write_fragmented(
         };
 
         if chunk_offset == 0 && chunk_size == size {
-            // Everything was put in a single fragment
+            // Everything was put in a single fragment. Reserve its share of the
+            // memory budget before the copy, so the budget bounds the copy too.
+            let permit = crate::concurrency::acquire_fragment_memory_permit(chunk_size).await;
             let chunk_buffer = if flags.clone_buffer {
                 Bytes::copy_from_slice(chunk_buffer.as_ref())
             } else {
                 chunk_buffer
             };
             let hash = hash::hash_slice(chunk_buffer.as_ref());
-            let permit =
-                crate::concurrency::acquire_fragment_memory_permit(chunk_buffer.len()).await;
             let result = store_fragment(
                 store,
                 partition,
@@ -135,6 +158,11 @@ pub async fn write_fragmented(
             return Ok((result.address, result.fragment));
         }
 
+        // Reserve the chunk's share of the memory budget before its task exists.
+        // A chunk is then copied only once it is admitted, and this loop waits
+        // while the budget is in use, so the budget bounds both the copies and
+        // the number of live chunk tasks.
+        let permit = crate::concurrency::acquire_fragment_memory_permit(chunk_size).await;
         let store = store.clone();
         let session = remote_session.clone();
         let task_tracker = tracker.clone();
@@ -146,10 +174,9 @@ pub async fn write_fragmented(
             };
             let hash = hash::hash_slice(chunk_buffer.as_ref());
             let chunk_address = if hash_only {
+                drop(permit);
                 Address { context, hash }
             } else {
-                let permit =
-                    crate::concurrency::acquire_fragment_memory_permit(chunk_buffer.len()).await;
                 let result = store_fragment(
                     store,
                     partition,
@@ -166,31 +193,16 @@ pub async fn write_fragmented(
             };
             Ok((chunk_index, chunk_offset, chunk_address))
         });
+
+        // Join the chunks that are done, so that a finished task does not keep
+        // its memory until the whole buffer is written.
+        while let Some(result) = tasks.try_join_next() {
+            record(result);
+        }
     }
 
-    let mut list_buffer =
-        BytesMut::with_capacity(tasks.len() * std::mem::size_of::<FragmentReference>());
-    let list = unsafe {
-        std::slice::from_raw_parts_mut(
-            list_buffer.as_mut_ptr().cast::<FragmentReference>(),
-            tasks.len(),
-        )
-    };
-
-    let mut failure = None;
     while let Some(result) = tasks.join_next().await {
-        match result
-            .map_err(|e| StorageError::internal_with_context(e, "task failure"))
-            .and_then(|r| r)
-        {
-            Ok((chunk_index, chunk_content_offset, chunk_address)) => {
-                list[chunk_index].hash = chunk_address.hash;
-                list[chunk_index].offset_content = chunk_content_offset as u64;
-            }
-            Err(err) => {
-                failure = failure.or(Some(err));
-            }
-        }
+        record(result);
     }
 
     if let Some(err) = failure {
