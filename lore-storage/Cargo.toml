@@ -13,6 +13,10 @@ name = "lore_storage"
 name = "fragment_memory_budget"
 harness = false
 
+[[test]]
+name = "fragment_memory_budget_configured"
+harness = false
+
 [dependencies]
 async-trait = { workspace = true }
 bitflags = { workspace = true }

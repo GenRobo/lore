@@ -19,8 +19,8 @@ use tokio::sync::mpsc::channel;
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 
-use crate::concurrency::FRAGMENT_BUDGET_KIB;
 use crate::concurrency::FRAGMENT_MINIMUM_COST_KIB;
+use crate::concurrency::fragment_budget_kib;
 use crate::concurrency::fragment_limiter;
 use crate::concurrency::fragment_permit_count;
 use crate::error::StorageError;
@@ -513,7 +513,8 @@ async fn fetch_ordered_and_stream(
     let options = options.with_decompress();
     let semaphore = fragment_limiter();
 
-    let max_tasks = FRAGMENT_BUDGET_KIB / FRAGMENT_MINIMUM_COST_KIB as usize;
+    // At least one queued fetch: a budget below the minimum cost still serves reads.
+    let max_tasks = (fragment_budget_kib() / FRAGMENT_MINIMUM_COST_KIB as usize).max(1);
     let (fetch_queue_tx, mut fetch_queue_rx) =
         channel::<JoinHandle<Result<Bytes, StorageError>>>(max_tasks);
 
