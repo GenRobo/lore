@@ -37,8 +37,7 @@ mod tests {
         std::process::Command::new("git")
             .arg("--version")
             .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false)
+            .is_ok_and(|output| output.status.success())
     }
 
     fn git(root: &Path, args: &[&str]) {
@@ -98,6 +97,8 @@ mod tests {
                 async move {
                     std::fs::create_dir_all(&working_path).expect("create working dir");
                     if let Some(content) = loreignore.as_deref() {
+                        #[allow(clippy::disallowed_methods)]
+                        // Test fixture, outside any repository.
                         std::fs::write(working_path.join(".loreignore"), content)
                             .expect("write .loreignore");
                     }

@@ -201,8 +201,7 @@ pub async fn load_instance_metadata(
         .unwrap_or_default();
     let path = metadata
         .get_string(PATH)
-        .map(|s| s.to_string())
-        .unwrap_or_default();
+        .map_or_else(|_| Default::default(), |s| s.to_string());
     let created = metadata.get_u64(CREATED).unwrap_or_default();
 
     Ok(InstanceMetadata {
@@ -594,8 +593,7 @@ pub async fn instance_list(repository: Arc<RepositoryContext>) -> Result<(), Ins
                 .await
                 .ok()
                 .filter(|h| !h.is_zero())
-                .map(|h| h.to_context())
-                .unwrap_or_default();
+                .map_or_else(Default::default, |h| h.to_context());
             let name = if !id.is_zero() {
                 crate::branch::metadata(repository.clone(), id)
                     .await
@@ -657,8 +655,7 @@ pub async fn instance_prune(repository: Arc<RepositoryContext>) -> Result<u32, I
                 .await
                 .ok()
                 .filter(|h| !h.is_zero())
-                .map(|h| h.to_context())
-                .unwrap_or_default()
+                .map_or_else(Default::default, |h| h.to_context())
         };
         let branch_name = if !branch_id.is_zero() {
             crate::branch::metadata(repository.clone(), branch_id)

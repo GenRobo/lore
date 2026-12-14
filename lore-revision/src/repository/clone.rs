@@ -309,7 +309,7 @@ pub struct CloneOptions {
     /// a FUSE mount fully virtualizes its mountpoint, hiding the co-located `.lore` from the
     /// serving process, whose next path-based store access would re-enter its own mount and
     /// deadlock in the kernel — so the repository is created elsewhere (the caller relocates
-    /// it) and the mount serves this path. Unused on Windows, where ProjFS projects into the
+    /// it) and the mount serves this path. Unused on Windows, where `ProjFS` projects into the
     /// repository directory and passes real files through.
     pub virtual_mountpoint: Option<PathBuf>,
     /// Use direct file write

@@ -338,7 +338,7 @@ async fn concurrent_grpc_writes_across_a_token_expiry_all_succeed() {
             tokio::time::sleep(Duration::from_secs(SESSION_TTL + 1)).await;
             // A slow exchange keeps the renewal open while writes pile up behind it.
             set_exchange_policy(&origin.broker.url, |policy| {
-                policy.delay = Duration::from_millis(500)
+                policy.delay = Duration::from_millis(500);
             });
             let failures = concurrent_puts(&session, 16, 3).await;
             assert!(
@@ -470,7 +470,7 @@ async fn concurrent_quic_writes_across_a_token_expiry_all_succeed() {
 
             tokio::time::sleep(Duration::from_secs(SESSION_TTL + 1)).await;
             set_exchange_policy(&origin.broker.url, |policy| {
-                policy.delay = Duration::from_millis(500)
+                policy.delay = Duration::from_millis(500);
             });
             let failures = concurrent_puts(&session, 16, 3).await;
             assert!(

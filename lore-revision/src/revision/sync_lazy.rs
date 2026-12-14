@@ -1236,8 +1236,8 @@ pub(super) async fn plan<'a>(
         {
             (true, true)
         } else {
-            let old = lookup(&repository, &state_current, path).await?;
-            let new = lookup(&repository, &state_target, path).await?;
+            let old = lookup(repository, state_current, path).await?;
+            let new = lookup(repository, state_target, path).await?;
             let masks = new.as_ref().is_some_and(|new| new.kind() == Kind::File)
                 && !unchanged(old.as_ref(), new.as_ref());
             let deleted = new.is_none() && old.is_some_and(|old| old.kind() == Kind::Directory);
@@ -1255,8 +1255,8 @@ pub(super) async fn plan<'a>(
     let mut settled: HashSet<&str> = HashSet::new();
     for file in &overlay.files {
         let path = file.path.as_str();
-        let old = lookup(&repository, &state_current, path).await?;
-        let new = lookup(&repository, &state_target, path).await?;
+        let old = lookup(repository, state_current, path).await?;
+        let new = lookup(repository, state_target, path).await?;
         let masks = file
             .path
             .parent()
@@ -1275,9 +1275,9 @@ pub(super) async fn plan<'a>(
             .as_ref()
             .is_some_and(|old| old.kind() == Kind::Directory)
             && subtree_changed(
-                &repository,
-                &state_current,
-                &state_target,
+                repository,
+                state_current,
+                state_target,
                 &file.path,
                 options.filter_mode,
             )
@@ -1290,7 +1290,7 @@ pub(super) async fn plan<'a>(
             continue;
         };
 
-        let absolute = file.path.to_absolute_path(&root);
+        let absolute = file.path.to_absolute_path(root);
         let clean = match old.as_ref() {
             Some(old) => old.held_by(&absolute, &file.metadata).await?,
             None => false,
@@ -1350,14 +1350,14 @@ pub(super) async fn plan<'a>(
                 .await
                 .forward::<SyncError>("Failed to load a tracked node")?;
             let on_disk = overlay.holds(root, &path).await?;
-            let old = lookup(&repository, &state_current, path.as_str()).await?;
+            let old = lookup(repository, state_current, path.as_str()).await?;
 
             // A deletion stands unless a file was created again where a file (or nothing) was
             // deleted; that one is an edit of the path.
             let recreated = on_disk == Some(false)
                 && old.as_ref().is_none_or(|old| old.kind() != Kind::Directory);
             if node.is_dirty_delete() && !recreated {
-                let new = lookup(&repository, &state_target, path.as_str()).await?;
+                let new = lookup(repository, state_target, path.as_str()).await?;
                 let (Some(old), Some(new)) = (old, new) else {
                     // Nothing left to delete: the incoming revision deleted it as well.
                     lapsed = true;
@@ -1368,9 +1368,9 @@ pub(super) async fn plan<'a>(
                 // holds beneath it, so the whole subtree has to be unchanged.
                 let untouched = if old.kind() == Kind::Directory && new.kind() == Kind::Directory {
                     !subtree_changed(
-                        &repository,
-                        &state_current,
-                        &state_target,
+                        repository,
+                        state_current,
+                        state_target,
                         &path,
                         options.filter_mode,
                     )
@@ -1401,7 +1401,7 @@ pub(super) async fn plan<'a>(
                         && !path
                             .parent()
                             .is_some_and(|parent| under_incoming_file.contains(parent))
-                        && lookup(&repository, &state_target, path.as_str())
+                        && lookup(repository, state_target, path.as_str())
                             .await?
                             .is_none()
                 }

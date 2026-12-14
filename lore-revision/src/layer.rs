@@ -1100,8 +1100,7 @@ pub async fn find_revision_match(
             lore_debug!("Batch load additional revisions for source history");
             let last_revision = source_revisions
                 .last()
-                .map(|tuple| tuple.0)
-                .unwrap_or_default();
+                .map_or_else(Default::default, |tuple| tuple.0);
             let revisions = find::batch_load_history(repository.clone(), last_revision).await;
             let mut additional = revisions.into_iter().map(|hash| (hash, None)).collect();
             source_revisions.append(&mut additional);
@@ -1110,8 +1109,7 @@ pub async fn find_revision_match(
         lore_debug!("Batch load additional revisions for target history");
         let last_revision = target_revisions
             .last()
-            .map(|tuple| tuple.0)
-            .unwrap_or_default();
+            .map_or_else(Default::default, |tuple| tuple.0);
         let revisions = find::batch_load_history(layer.clone(), last_revision).await;
         let mut additional: Vec<_> = revisions.into_iter().map(|hash| (hash, None)).collect();
         target_search_count += additional.len();

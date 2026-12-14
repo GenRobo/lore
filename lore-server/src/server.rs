@@ -1652,10 +1652,9 @@ struct PluginResourceDetectorProvider<'a> {
 
 impl ResourceDetectorProvider for PluginResourceDetectorProvider<'_> {
     fn detectors(&self, runtime_handle: Handle) -> Vec<Box<dyn ResourceDetector>> {
-        let mut detectors = self
-            .inner
-            .map(|provider| provider.detectors(runtime_handle.clone()))
-            .unwrap_or_default();
+        let mut detectors = self.inner.map_or_else(Default::default, |provider| {
+            provider.detectors(runtime_handle.clone())
+        });
         detectors.extend(self.registry.resource_detectors(runtime_handle));
         detectors
     }
@@ -2228,8 +2227,7 @@ async fn flush_stores_for_shutdown(
 
 fn server_log_dispatch(level: lore_base::log::LoreLogLevel, location: &str, message: &str) {
     let correlation_id = lore_revision::lore::try_execution_context()
-        .map(|e| e.dispatcher.correlation_id.clone())
-        .unwrap_or_default();
+        .map_or_else(Default::default, |e| e.dispatcher.correlation_id.clone());
 
     match level {
         lore_base::log::LoreLogLevel::None | lore_base::log::LoreLogLevel::Trace => {
@@ -2413,7 +2411,7 @@ auth_url = "https://auth.test:9100"
             let settings = Settings::load(dir.to_str(), Some("startup")).expect("settings load");
             let outcome = tokio::time::timeout(
                 Duration::from_secs(30),
-                async_main(settings, ServerConfig::default()),
+                Box::pin(async_main(settings, ServerConfig::default())),
             )
             .await;
             let _ = std::fs::remove_dir_all(&dir);

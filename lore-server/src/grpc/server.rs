@@ -428,6 +428,9 @@ pub struct WantsHttp2Config {
 }
 
 impl GrpcServerBuilder<WantsHttp2Config> {
+    // Called positionally from lore-server, its tests and lore-integration-tests; grouping the
+    // settings into a struct would change that public signature.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_http2_config(
         self,
         http2_keep_alive_interval: Option<Duration>,
