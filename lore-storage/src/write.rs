@@ -774,6 +774,57 @@ pub async fn hash_file(
     previous_size: Option<usize>,
     remote_session: Option<Arc<StorageSession>>,
 ) -> Result<Hash, StorageError> {
+    hash_file_compared(
+        store,
+        partition,
+        path,
+        previous,
+        previous_size,
+        remote_session,
+    )
+    .await
+    .map(|file_hash| file_hash.hash)
+}
+
+/// The content hash of a file from [`hash_file_compared`], and what the
+/// comparison with the previous content proved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileHash {
+    /// The content hash of the file.
+    pub hash: Hash,
+    /// The previous address whose content the file differs from, if proven.
+    differs_from: Option<Address>,
+}
+
+impl FileHash {
+    /// Whether the file is proven to differ from the content at `address`.
+    ///
+    /// True only if `address` was the previous address given to
+    /// [`hash_file_compared`], the file had the size stored there, and the
+    /// bytes of the file at one chunk of that content are other bytes than the
+    /// chunk. The fragment lists that place the chunk and the chunk itself
+    /// were loaded and verified against their hashes, and the chunk has the
+    /// exact size of its place. A hash other than the previous one is no
+    /// proof: the same bytes cut another way have another hash.
+    pub fn differs_from(&self, address: Address) -> bool {
+        self.differs_from == Some(address)
+    }
+}
+
+/// [`hash_file`], which also tells if the file is proven to differ from the
+/// content at `previous`; see [`FileHash::differs_from`].
+pub async fn hash_file_compared(
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    path: impl AsRef<Path>,
+    previous: Option<Address>,
+    previous_size: Option<usize>,
+    remote_session: Option<Arc<StorageSession>>,
+) -> Result<FileHash, StorageError> {
+    let unproven = |hash| FileHash {
+        hash,
+        differs_from: None,
+    };
     let _count_permit = file_count_limit_acquire()
         .await
         .forward::<StorageError>("permit failed")?;
@@ -792,13 +843,13 @@ pub async fn hash_file(
 
     // Files that fit in a single fragment: just read and hash directly
     if file_size == 0 {
-        return Ok(Hash::new_zeroed());
+        return Ok(unproven(Hash::new_zeroed()));
     }
     if file_size <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
         let data = crate::defragment::read_file(path).await.map_err(|e| {
             StorageError::internal_with_context(e, &format!("read file: {}", path.display()))
         })?;
-        return Ok(Hash::hash_buffer(data.as_slice()));
+        return Ok(unproven(Hash::hash_buffer(data.as_slice())));
     }
 
     // Large files: try loading previous fragmentation to compare chunk hashes.
@@ -810,7 +861,8 @@ pub async fn hash_file(
     let mut fragment_list = None;
     let size_matches = previous_size.is_none() || previous_size == Some(file_size);
     if !previous.is_zero() && size_matches {
-        let options = ReadOptions::default().no_decompress().no_verify();
+        // Verified, so the list is the one the previous address names.
+        let options = ReadOptions::default();
         if let Ok((fragment, payload)) = load_fragment(
             store.clone(),
             partition,
@@ -861,9 +913,14 @@ pub async fn hash_file(
         |err| StorageError::internal_with_context(err, &format!("read file: {}", path.display()));
 
     // If we have a non-empty previous fragment list, check if chunks still match
+    let mut differs_from = None;
     if let Some(ref frag_bytes) = fragment_list {
         let previous_fragmentation = frag_bytes.as_type_slice::<FragmentReference>();
         if !previous_fragmentation.is_empty() {
+            // Whether each chunk below is where reading the previous content
+            // puts it: every list starts at the offset its reference gives
+            // and holds the content up to the next one.
+            let mut placed = previous_fragmentation[0].offset_content == 0;
             let mut previous_fragmentation = previous_fragmentation.to_vec();
             let mut hash_match = true;
             let mut index = 0;
@@ -888,7 +945,7 @@ pub async fn hash_file(
                 if chunk_size > crate::compress::FRAGMENT_SIZE_THRESHOLD {
                     // Hash checking if content is recursively fragmented
                     lore_base::lore_trace!("Hash checking recursively fragmented chunks");
-                    let sub_options = ReadOptions::default().no_decompress().no_verify();
+                    let sub_options = ReadOptions::default();
                     let Ok((sub_fragment, sub_payload)) = load_fragment(
                         store.clone(),
                         partition,
@@ -908,6 +965,10 @@ pub async fn hash_file(
                     if sub_fragment.flags & FragmentFlags::PayloadFragmented != 0 {
                         let sub_payload = sub_payload.to_aligned::<FragmentReference>();
                         let subfragment_list = sub_payload.as_type_slice::<FragmentReference>();
+                        placed &= sub_fragment.size_content == chunk_size as u64
+                            && subfragment_list.first().is_some_and(|first| {
+                                first.offset_content == current.offset_content
+                            });
                         let mut remain = if index < previous_fragmentation.len() - 1 {
                             previous_fragmentation.split_off(index + 1)
                         } else {
@@ -939,6 +1000,21 @@ pub async fn hash_file(
                                 "Checking previous chunk {index} [{current_offset}..{end_offset}] hash yielded different file hash, abandon {}",
                                 path.display()
                             );
+                            if placed
+                                && differs_from_stored_chunk(
+                                    store.clone(),
+                                    partition,
+                                    Address {
+                                        context: previous.context,
+                                        hash: current.hash,
+                                    },
+                                    chunk,
+                                    remote_session.clone(),
+                                )
+                                .await
+                            {
+                                differs_from = Some(previous);
+                            }
                             hash_match = false;
                             break;
                         } else {
@@ -961,7 +1037,7 @@ pub async fn hash_file(
             }
 
             if hash_match {
-                return Ok(previous.hash);
+                return Ok(unproven(previous.hash));
             }
         }
     }
@@ -1001,7 +1077,35 @@ pub async fn hash_file(
         }
     };
 
-    Ok(address.hash)
+    Ok(FileHash {
+        hash: address.hash,
+        differs_from,
+    })
+}
+
+/// Whether `chunk`, bytes of a file, are other bytes than the previous chunk
+/// at `address` that a verified fragment list places at the same offset.
+///
+/// The chunk must load, verify against its hash, be content and not a list,
+/// and have the size of `chunk`. Otherwise nothing is proven: the chunk may be
+/// missing, unreadable, or of a layout this check does not read.
+async fn differs_from_stored_chunk(
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+    chunk: &[u8],
+    remote_session: Option<Arc<StorageSession>>,
+) -> bool {
+    let options = ReadOptions::default().with_isolation();
+    let Ok((fragment, content)) =
+        load_fragment(store, partition, address, options, remote_session).await
+    else {
+        return false;
+    };
+    fragment.flags & FragmentFlags::PayloadFragmented == 0
+        && fragment.size_content == chunk.len() as u64
+        && content.len() == chunk.len()
+        && content.as_ref() != chunk
 }
 
 /// The content of a file being hashed: read whole, or read forward a window at
@@ -2408,5 +2512,101 @@ mod tests {
                 "{size} bytes, changed"
             );
         }
+    }
+
+    /// A file changed in place is proven to differ from its previous address,
+    /// and from no other, only when the previous chunk at the change loads.
+    #[tokio::test]
+    async fn hash_file_proves_a_change_from_a_stored_chunk_only() {
+        let dir = TempDir::new("lore-storage-hash-file-compared-");
+        let (_store_dir, store) = make_test_store().await;
+        let partition = Partition::from([0x45; 16]);
+        let context = Context::from([0x46; 16]);
+        let path = dir.as_ref().join("content");
+        let size = (9 << 20) + 5;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut content: Vec<u8> = (0..size)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        std::fs::write(&path, &content).expect("write the file");
+        let (previous, _) = write_from_file(
+            store.clone(),
+            partition,
+            &path,
+            context,
+            WriteOptions::default(),
+            None,
+            None,
+        )
+        .await
+        .expect("write the file");
+        let compared = |previous| {
+            hash_file_compared(store.clone(), partition, &path, previous, Some(size), None)
+        };
+
+        let unchanged = compared(Some(previous)).await.expect("hash the file");
+        assert_eq!(unchanged.hash, previous.hash);
+        assert!(!unchanged.differs_from(previous), "unchanged");
+
+        let at = size / 4 * 3;
+        for byte in &mut content[at..at + 4096] {
+            *byte = !*byte;
+        }
+        std::fs::write(&path, &content).expect("change the file");
+        let expected = compared(None).await.expect("hash the file");
+        assert_ne!(expected.hash, previous.hash);
+        assert!(!expected.differs_from(previous), "no previous address");
+
+        let changed = compared(Some(previous)).await.expect("hash the file");
+        assert_eq!(changed.hash, expected.hash);
+        assert!(changed.differs_from(previous), "changed");
+        let other_context = Address {
+            context: Context::from([0x47; 16]),
+            hash: previous.hash,
+        };
+        assert!(!changed.differs_from(other_context), "another context");
+        let other_hash = Address {
+            context,
+            hash: expected.hash,
+        };
+        assert!(!changed.differs_from(other_hash), "another hash");
+
+        // The previous chunk at the change is gone: nothing is proven.
+        let (_, list) = load_fragment(
+            store.clone(),
+            partition,
+            previous,
+            ReadOptions::default(),
+            None,
+        )
+        .await
+        .expect("load the fragment list");
+        let list = list.to_aligned::<FragmentReference>();
+        let chunk = list
+            .as_type_slice::<FragmentReference>()
+            .iter()
+            .rev()
+            .find(|chunk| chunk.offset_content <= at as u64)
+            .expect("the chunk at the change");
+        store
+            .clone()
+            .obliterate(
+                partition,
+                Address {
+                    context,
+                    hash: chunk.hash,
+                },
+                Arc::default(),
+            )
+            .await
+            .expect("remove the chunk");
+        let missing = compared(Some(previous)).await.expect("hash the file");
+        assert_eq!(missing.hash, expected.hash);
+        assert!(!missing.differs_from(previous), "missing chunk");
     }
 }

@@ -149,8 +149,10 @@ pub use types::deserialize_context;
 pub use types::deserialize_hash;
 /// Serde field-level helpers for hex encoding. Use with `#[serde(serialize_with = "...")]`.
 pub use types::serialize_hex;
+pub use write::FileHash;
 pub use write::StoreResult;
 pub use write::hash_file;
+pub use write::hash_file_compared;
 pub use write::store_fragment;
 pub use write::store_raw_local;
 pub use write::stored_in_flight;
