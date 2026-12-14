@@ -172,7 +172,7 @@ pub async fn handler(
             let previous = repository
                 .write_mutable_store(&write_token)
                 .compare_and_swap(
-                    repository_id.into(),
+                    repository_id,
                     metadata_key,
                     expected_hash,
                     new_hash,

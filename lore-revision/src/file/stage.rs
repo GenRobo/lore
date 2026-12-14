@@ -219,8 +219,9 @@ pub async fn stage(
     };
     let layer_target_refs: Vec<&str> = global_mask
         .as_deref()
-        .map(|paths| paths.iter().map(String::as_str).collect())
-        .unwrap_or_default();
+        .map_or_else(Default::default, |paths| {
+            paths.iter().map(String::as_str).collect()
+        });
 
     let mut main_targets: Vec<RelativePath> = Vec::new();
     let mut layer_jobs: Vec<(usize, String)> = Vec::new();

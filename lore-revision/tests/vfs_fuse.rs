@@ -64,89 +64,96 @@ mod tests {
             return;
         }
 
-        let (immutable_store, mutable_store, execution) =
-            runtime().block_on(test_store_create()).expect("Failed to create stores");
+        let (immutable_store, mutable_store, execution) = runtime()
+            .block_on(test_store_create())
+            .expect("Failed to create stores");
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
         // Build a committed repository (readme.md + src/test.txt) in the in-memory store.
         let immutable = immutable_store.clone();
         let mutable = mutable_store.clone();
-        let (repository, state) = runtime().block_on(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let default_branch_id = Context::from(uuid::Uuid::now_v7());
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let created_repo = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                default_branch_id,
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to initialize repository");
-
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    Some(path.clone()),
-                    immutable,
-                    mutable,
+        let (repository, state) =
+            runtime().block_on(LORE_CONTEXT.scope(execution.clone(), async move {
+                let tempdir = generate_tempdir();
+                let path = tempdir.to_path_buf();
+                std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+                let default_branch_id = Context::from(uuid::Uuid::now_v7());
+                let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+                let created_repo = repository::create_local(
+                    path.as_path(),
+                    &write_token,
                     repository_id,
-                    created_repo.instance_id,
-                    Err(ProtocolError::from(NoRemote)),
-                    Arc::default(),
-                    RepositoryFormat::Lore,
+                    default_branch_id,
+                    branch::DEFAULT_DEFAULT_NAME.to_string(),
+                    repository::RepositoryConfig::default(),
+                    false,
                 )
-                .with_write_token(write_token.share()),
-            );
+                .await
+                .expect("Failed to initialize repository");
 
-            lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
+                let repository = Arc::new(
+                    RepositoryContext::new(
+                        Some(path.clone()),
+                        immutable,
+                        mutable,
+                        repository_id,
+                        created_repo.instance_id,
+                        Err(ProtocolError::from(NoRemote)),
+                        Arc::default(),
+                        RepositoryFormat::Lore,
+                    )
+                    .with_write_token(write_token.share()),
+                );
+
+                lore_revision::instance::store_current_anchor_branch(
+                    &repository,
+                    default_branch_id,
+                )
                 .await
                 .expect("Failed to store anchor branch");
 
-            {
-                let mut f = std::fs::File::create(path.join("readme.md")).expect("create readme");
-                f.write_all(b"hello world").expect("write readme");
-            }
-            std::fs::create_dir_all(path.join("src")).expect("create src");
-            {
-                let mut f = std::fs::File::create(path.join("src/test.txt")).expect("create file");
-                f.write_all(b"hello").expect("write file");
-            }
+                {
+                    let mut f =
+                        std::fs::File::create(path.join("readme.md")).expect("create readme");
+                    f.write_all(b"hello world").expect("write readme");
+                }
+                std::fs::create_dir_all(path.join("src")).expect("create src");
+                {
+                    let mut f =
+                        std::fs::File::create(path.join("src/test.txt")).expect("create file");
+                    f.write_all(b"hello").expect("write file");
+                }
 
-            let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
-            file::stage::stage(
-                repository.clone(),
-                &write_token,
-                paths,
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            Box::pin(commit::commit(
-                repository.clone(),
-                &write_token,
-                CommitOptions::new("Initial commit".to_string()),
-            ))
-            .await
-            .expect("Commit failed");
-
-            let (state, _, _) = State::deserialize_current_and_staged(repository.clone())
+                let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
+                file::stage::stage(
+                    repository.clone(),
+                    &write_token,
+                    paths,
+                    StageOptions {
+                        case_change: stage::StageCaseChange::Error,
+                        node_flags: NodeFlags::NoFlags,
+                        file_id: None,
+                        no_children: false,
+                        scan: true,
+                    },
+                )
                 .await
-                .expect("Deserialize failed");
+                .expect("Stage failed");
 
-            (repository, state)
-        }));
+                Box::pin(commit::commit(
+                    repository.clone(),
+                    &write_token,
+                    CommitOptions::new("Initial commit".to_string()),
+                ))
+                .await
+                .expect("Commit failed");
+
+                let (state, _, _) = State::deserialize_current_and_staged(repository.clone())
+                    .await
+                    .expect("Deserialize failed");
+
+                (repository, state)
+            }));
 
         // A real backing directory holding a pass-through file (as a git working tree would).
         let backing = generate_tempdir();
@@ -173,9 +180,15 @@ mod tests {
             .into_iter()
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
-        assert!(names.contains("readme.md"), "projected file missing: {names:?}");
+        assert!(
+            names.contains("readme.md"),
+            "projected file missing: {names:?}"
+        );
         assert!(names.contains("src"), "projected dir missing: {names:?}");
-        assert!(names.contains("code.py"), "pass-through file missing: {names:?}");
+        assert!(
+            names.contains("code.py"),
+            "pass-through file missing: {names:?}"
+        );
 
         // Lazy hydration of projected content.
         assert_eq!(
@@ -228,7 +241,10 @@ mod tests {
                 node.is_dirty_modify()
             }
         }));
-        assert!(dirty, "readme.md should be dirty-modify after an in-place edit");
+        assert!(
+            dirty,
+            "readme.md should be dirty-modify after an in-place edit"
+        );
 
         // Create a new file through the mount.
         {
@@ -267,7 +283,10 @@ mod tests {
                         .is_dirty_add(),
                     _ => false,
                 };
-                let deleted = match state.find_node_link(repository.clone(), "src/test.txt").await {
+                let deleted = match state
+                    .find_node_link(repository.clone(), "src/test.txt")
+                    .await
+                {
                     Ok(link) if link.is_valid() => state
                         .node(repository.clone(), link.node)
                         .await
@@ -291,7 +310,9 @@ mod tests {
             Some(backing.path().to_path_buf()),
             execution.clone(),
         );
-        let session = fuse.spawn(remount_point.path()).expect("Failed to remount FUSE");
+        let session = fuse
+            .spawn(remount_point.path())
+            .expect("Failed to remount FUSE");
         let _ = read_dir_ready(remount_point.path()).expect("read_dir on remount");
 
         // The delete persists: its whiteout is re-seeded from the staged dirty-delete node.
@@ -301,11 +322,13 @@ mod tests {
         );
         // The create and the in-place edit persist via the overlay.
         assert_eq!(
-            std::fs::read(remount_point.path().join("notes.txt")).expect("read notes after remount"),
+            std::fs::read(remount_point.path().join("notes.txt"))
+                .expect("read notes after remount"),
             b"notes"
         );
         assert_eq!(
-            std::fs::read(remount_point.path().join("readme.md")).expect("read readme after remount"),
+            std::fs::read(remount_point.path().join("readme.md"))
+                .expect("read readme after remount"),
             b"goodbye"
         );
 
@@ -323,8 +346,9 @@ mod tests {
             return;
         }
 
-        let (immutable_store, mutable_store, execution) =
-            runtime().block_on(test_store_create()).expect("Failed to create stores");
+        let (immutable_store, mutable_store, execution) = runtime()
+            .block_on(test_store_create())
+            .expect("Failed to create stores");
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
         let immutable = immutable_store.clone();
@@ -362,9 +386,12 @@ mod tests {
                     .with_write_token(write_token.share()),
                 );
 
-                lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
-                    .await
-                    .expect("Failed to store anchor branch");
+                lore_revision::instance::store_current_anchor_branch(
+                    &repository,
+                    default_branch_id,
+                )
+                .await
+                .expect("Failed to store anchor branch");
 
                 {
                     let mut f =
@@ -515,90 +542,96 @@ mod tests {
             return;
         }
 
-        let (immutable_store, mutable_store, execution) =
-            runtime().block_on(test_store_create()).expect("Failed to create stores");
+        let (immutable_store, mutable_store, execution) = runtime()
+            .block_on(test_store_create())
+            .expect("Failed to create stores");
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
         let immutable = immutable_store.clone();
         let mutable = mutable_store.clone();
-        let (repository, state) = runtime().block_on(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let default_branch_id = Context::from(uuid::Uuid::now_v7());
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let created_repo = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                default_branch_id,
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to initialize repository");
-
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    Some(path.clone()),
-                    immutable,
-                    mutable,
+        let (repository, state) =
+            runtime().block_on(LORE_CONTEXT.scope(execution.clone(), async move {
+                let tempdir = generate_tempdir();
+                let path = tempdir.to_path_buf();
+                std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+                let default_branch_id = Context::from(uuid::Uuid::now_v7());
+                let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+                let created_repo = repository::create_local(
+                    path.as_path(),
+                    &write_token,
                     repository_id,
-                    created_repo.instance_id,
-                    Err(ProtocolError::from(NoRemote)),
-                    Arc::default(),
-                    RepositoryFormat::Lore,
+                    default_branch_id,
+                    branch::DEFAULT_DEFAULT_NAME.to_string(),
+                    repository::RepositoryConfig::default(),
+                    false,
                 )
-                .with_write_token(write_token.share()),
-            );
+                .await
+                .expect("Failed to initialize repository");
 
-            lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
+                let repository = Arc::new(
+                    RepositoryContext::new(
+                        Some(path.clone()),
+                        immutable,
+                        mutable,
+                        repository_id,
+                        created_repo.instance_id,
+                        Err(ProtocolError::from(NoRemote)),
+                        Arc::default(),
+                        RepositoryFormat::Lore,
+                    )
+                    .with_write_token(write_token.share()),
+                );
+
+                lore_revision::instance::store_current_anchor_branch(
+                    &repository,
+                    default_branch_id,
+                )
                 .await
                 .expect("Failed to store anchor branch");
 
-            {
-                let mut f = std::fs::File::create(path.join("readme.md")).expect("create readme");
-                f.write_all(b"hello").expect("write readme");
-            }
-            let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
-            file::stage::stage(
-                repository.clone(),
-                &write_token,
-                paths,
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-            Box::pin(commit::commit(
-                repository.clone(),
-                &write_token,
-                CommitOptions::new("rev1".to_string()),
-            ))
-            .await
-            .expect("Commit failed");
-
-            let (state, _, _) = State::deserialize_current_and_staged(repository.clone())
+                {
+                    let mut f =
+                        std::fs::File::create(path.join("readme.md")).expect("create readme");
+                    f.write_all(b"hello").expect("write readme");
+                }
+                let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
+                file::stage::stage(
+                    repository.clone(),
+                    &write_token,
+                    paths,
+                    StageOptions {
+                        case_change: stage::StageCaseChange::Error,
+                        node_flags: NodeFlags::NoFlags,
+                        file_id: None,
+                        no_children: false,
+                        scan: true,
+                    },
+                )
                 .await
-                .expect("Deserialize failed");
+                .expect("Stage failed");
+                Box::pin(commit::commit(
+                    repository.clone(),
+                    &write_token,
+                    CommitOptions::new("rev1".to_string()),
+                ))
+                .await
+                .expect("Commit failed");
 
-            // Simulate a workspace whose anchor was never persisted (clone --virtual before
-            // the anchor fix): zero out the current anchor after the commit stored it.
-            lore_revision::instance::store_current_anchor(
-                &repository,
-                lore_base::types::Hash::default(),
-            )
-            .await
-            .expect("zero the anchor");
+                let (state, _, _) = State::deserialize_current_and_staged(repository.clone())
+                    .await
+                    .expect("Deserialize failed");
 
-            (repository, state)
-        }));
+                // Simulate a workspace whose anchor was never persisted (clone --virtual before
+                // the anchor fix): zero out the current anchor after the commit stored it.
+                lore_revision::instance::store_current_anchor(
+                    &repository,
+                    lore_base::types::Hash::default(),
+                )
+                .await
+                .expect("zero the anchor");
+
+                (repository, state)
+            }));
 
         let backing = generate_tempdir();
         let mountpoint = generate_tempdir();
@@ -633,8 +666,9 @@ mod tests {
             return;
         }
 
-        let (immutable_store, mutable_store, execution) =
-            runtime().block_on(test_store_create()).expect("Failed to create stores");
+        let (immutable_store, mutable_store, execution) = runtime()
+            .block_on(test_store_create())
+            .expect("Failed to create stores");
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
         // Keep the working directory alive so a second revision can be staged later.
@@ -650,66 +684,67 @@ mod tests {
         };
 
         // Revision 1: a single readme.md.
-        let (repository, write_token) = runtime().block_on(LORE_CONTEXT.scope(execution.clone(), {
-            let immutable = immutable_store.clone();
-            let mutable = mutable_store.clone();
-            let working_path = working_path.clone();
-            async move {
-                std::fs::create_dir_all(&working_path).expect("create working dir");
-                let default_branch_id = Context::from(uuid::Uuid::now_v7());
-                let write_token =
-                    repository::RepositoryWriteToken::acquire(&working_path).await;
-                let created = repository::create_local(
-                    &working_path,
-                    &write_token,
-                    repository_id,
-                    default_branch_id,
-                    branch::DEFAULT_DEFAULT_NAME.to_string(),
-                    repository::RepositoryConfig::default(),
-                    false,
-                )
-                .await
-                .expect("init repo");
-                let repository = Arc::new(
-                    RepositoryContext::new(
-                        Some(working_path.clone()),
-                        immutable,
-                        mutable,
+        let (repository, write_token) =
+            runtime().block_on(LORE_CONTEXT.scope(execution.clone(), {
+                let immutable = immutable_store.clone();
+                let mutable = mutable_store.clone();
+                let working_path = working_path.clone();
+                async move {
+                    std::fs::create_dir_all(&working_path).expect("create working dir");
+                    let default_branch_id = Context::from(uuid::Uuid::now_v7());
+                    let write_token =
+                        repository::RepositoryWriteToken::acquire(&working_path).await;
+                    let created = repository::create_local(
+                        &working_path,
+                        &write_token,
                         repository_id,
-                        created.instance_id,
-                        Err(ProtocolError::from(NoRemote)),
-                        Arc::default(),
-                        RepositoryFormat::Lore,
+                        default_branch_id,
+                        branch::DEFAULT_DEFAULT_NAME.to_string(),
+                        repository::RepositoryConfig::default(),
+                        false,
                     )
-                    .with_write_token(write_token.share()),
-                );
-                lore_revision::instance::store_current_anchor_branch(
-                    &repository,
-                    default_branch_id,
-                )
-                .await
-                .expect("anchor branch");
-
-                {
-                    let mut f = std::fs::File::create(working_path.join("readme.md"))
-                        .expect("create readme");
-                    f.write_all(b"hello").expect("write readme");
-                }
-                let paths = LoreArray::from_vec(vec![LoreString::from(&working_path)]);
-                file::stage::stage(repository.clone(), &write_token, paths, stage_options())
                     .await
-                    .expect("stage rev1");
-                Box::pin(commit::commit(
-                    repository.clone(),
-                    &write_token,
-                    CommitOptions::new("rev1".to_string()),
-                ))
-                .await
-                .expect("commit rev1");
+                    .expect("init repo");
+                    let repository = Arc::new(
+                        RepositoryContext::new(
+                            Some(working_path.clone()),
+                            immutable,
+                            mutable,
+                            repository_id,
+                            created.instance_id,
+                            Err(ProtocolError::from(NoRemote)),
+                            Arc::default(),
+                            RepositoryFormat::Lore,
+                        )
+                        .with_write_token(write_token.share()),
+                    );
+                    lore_revision::instance::store_current_anchor_branch(
+                        &repository,
+                        default_branch_id,
+                    )
+                    .await
+                    .expect("anchor branch");
 
-                (repository, write_token)
-            }
-        }));
+                    {
+                        let mut f = std::fs::File::create(working_path.join("readme.md"))
+                            .expect("create readme");
+                        f.write_all(b"hello").expect("write readme");
+                    }
+                    let paths = LoreArray::from_vec(vec![LoreString::from(&working_path)]);
+                    file::stage::stage(repository.clone(), &write_token, paths, stage_options())
+                        .await
+                        .expect("stage rev1");
+                    Box::pin(commit::commit(
+                        repository.clone(),
+                        &write_token,
+                        CommitOptions::new("rev1".to_string()),
+                    ))
+                    .await
+                    .expect("commit rev1");
+
+                    (repository, write_token)
+                }
+            }));
 
         let state1 = runtime().block_on(LORE_CONTEXT.scope(execution.clone(), {
             let repository = repository.clone();

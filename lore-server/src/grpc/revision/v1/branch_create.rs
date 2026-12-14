@@ -132,8 +132,7 @@ pub async fn branch_create_implementation(
 
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default();
+        .map_or_else(|_| Default::default(), |d| d.as_secs());
 
     let execution = setup_execution(
         module_path!(),
