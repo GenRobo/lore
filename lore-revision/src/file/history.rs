@@ -236,8 +236,10 @@ async fn history_state(
         path,
         repository.clone(),
         state.clone(),
-        node.as_ref().map(|node| node.address).unwrap_or_default(),
-        node.as_ref().map(|node| node.size).unwrap_or_default(),
+        node.as_ref()
+            .map_or_else(Default::default, |node| node.address),
+        node.as_ref()
+            .map_or_else(Default::default, |node| node.size),
         action as u32,
     ))
     .send();

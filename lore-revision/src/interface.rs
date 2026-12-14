@@ -268,16 +268,15 @@ impl From<Option<String>> for LoreString {
     fn from(value: Option<String>) -> Self {
         value
             .as_deref()
-            .map(LoreString::from_str)
-            .unwrap_or_default()
+            .map_or_else(Default::default, LoreString::from_str)
     }
 }
 
 impl From<Option<&String>> for LoreString {
     fn from(value: Option<&String>) -> Self {
-        value
-            .map(|value| LoreString::from_str(value.as_str()))
-            .unwrap_or_default()
+        value.map_or_else(Default::default, |value| {
+            LoreString::from_str(value.as_str())
+        })
     }
 }
 
@@ -285,14 +284,13 @@ impl From<&Option<String>> for LoreString {
     fn from(value: &Option<String>) -> Self {
         value
             .as_deref()
-            .map(LoreString::from_str)
-            .unwrap_or_default()
+            .map_or_else(Default::default, LoreString::from_str)
     }
 }
 
 impl From<Option<&str>> for LoreString {
     fn from(value: Option<&str>) -> Self {
-        value.map(LoreString::from_str).unwrap_or_default()
+        value.map_or_else(Default::default, LoreString::from_str)
     }
 }
 
