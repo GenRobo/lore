@@ -50,8 +50,7 @@ impl Pager {
         *CURRENT_PAGER.write() = pager
             .process
             .as_ref()
-            .map(Arc::downgrade)
-            .unwrap_or_default();
+            .map_or_else(Default::default, Arc::downgrade);
         pager
     }
 

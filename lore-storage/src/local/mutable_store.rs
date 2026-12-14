@@ -2163,7 +2163,7 @@ mod tests {
             let mut flushes = JoinSet::new();
             for _ in 0..8 {
                 let store = store.clone();
-                flushes.spawn(async move {
+                lore_base::lore_spawn!(flushes, async move {
                     store.clone().flush(true).await.unwrap();
                     // Whichever flush ran the pass, none returns before it is through
                     assert!(!needs_flush(&store, true));
