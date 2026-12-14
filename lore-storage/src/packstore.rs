@@ -871,7 +871,7 @@ mod tests {
         let mut flushes = tokio::task::JoinSet::new();
         for _ in 0..8 {
             let store = store.clone();
-            flushes.spawn(async move {
+            lore_base::lore_spawn!(flushes, async move {
                 store.flush_all(true).await.unwrap();
                 // Whichever flush did the fsync, none returns before it is done
                 assert!(!store.needs_sync());
