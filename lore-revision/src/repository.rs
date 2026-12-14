@@ -225,14 +225,12 @@ impl StoreConfig {
             max_capacity: Some(self.max_capacity.unwrap_or_default()),
             eviction_delay: Some(
                 self.eviction_delay
-                    .map(|sec| Duration::from_secs(sec as u64))
-                    .unwrap_or_default(),
+                    .map_or_else(Default::default, |sec| Duration::from_secs(sec as u64)),
             ),
             max_size: Some(self.max_size.unwrap_or_default()),
             compaction_delay: Some(
                 self.compaction_delay
-                    .map(|sec| Duration::from_secs(sec as u64))
-                    .unwrap_or_default(),
+                    .map_or_else(Default::default, |sec| Duration::from_secs(sec as u64)),
             ),
         }
     }
@@ -2447,23 +2445,20 @@ pub async fn load_and_connect_with_token(
             } else {
                 None
             };
-            match working_root {
-                Some(root) => {
-                    lore_debug!(
-                        "Working tree bound to {} (mount {})",
-                        root.display(),
-                        if live { "live" } else { "not served" }
-                    );
-                    repository.with_working_root(root, live)
-                }
-                None => {
-                    lore_warn!(
-                        "This repository's working tree is bound to the mountpoint {}, which \
-                         no longer exists; operating on the repository directory instead",
-                        binding.mountpoint.display()
-                    );
-                    repository
-                }
+            if let Some(root) = working_root {
+                lore_debug!(
+                    "Working tree bound to {} (mount {})",
+                    root.display(),
+                    if live { "live" } else { "not served" }
+                );
+                repository.with_working_root(root, live)
+            } else {
+                lore_warn!(
+                    "This repository's working tree is bound to the mountpoint {}, which \
+                     no longer exists; operating on the repository directory instead",
+                    binding.mountpoint.display()
+                );
+                repository
             }
         }
         // A repository that was mounted in place is its own mountpoint. Once `ProjFS` has
@@ -2771,6 +2766,7 @@ pub fn read_mount_binding(dot_path: &Path) -> Option<MountBinding> {
 }
 
 /// Record the mount binding for a repository.
+#[allow(clippy::disallowed_methods)] // Authorized writer of the `.lore` mount-binding file.
 pub fn write_mount_binding(
     dot_path: &Path,
     mountpoint: &Path,
@@ -2977,8 +2973,7 @@ async fn branch_switch_create(
     let stack = branch::stack(&metadata);
     let parent = stack
         .first()
-        .map(|parent| parent.branch)
-        .unwrap_or_default();
+        .map_or_else(Default::default, |parent| parent.branch);
 
     if !parent.is_zero() && !branch::exist_local(repository.clone(), parent).await {
         let remote = repository
@@ -3922,7 +3917,9 @@ pub fn repository_remote(repository_path: impl AsRef<str>) -> Result<String, Rep
 }
 
 pub async fn gc(repository: Arc<RepositoryContext>) -> Result<(), RepositoryError> {
-    let dot_path = repository.require_metadata_path()?.join(repository.format.dot_dir());
+    let dot_path = repository
+        .require_metadata_path()?
+        .join(repository.format.dot_dir());
     let config_path = dot_path.join(CONFIG);
 
     let config = load_config(config_path.as_path())?;
@@ -3932,12 +3929,12 @@ pub async fn gc(repository: Arc<RepositoryContext>) -> Result<(), RepositoryErro
         .is_some_and(|context| context.globals().sync_data());
     crate::store::gc(
         repository.immutable_store(),
-        config_store
-            .map(|config| config.max_capacity.unwrap_or_default())
-            .unwrap_or_default(),
-        config_store
-            .map(|config| config.max_size.unwrap_or_default())
-            .unwrap_or_default(),
+        config_store.map_or_else(Default::default, |config| {
+            config.max_capacity.unwrap_or_default()
+        }),
+        config_store.map_or_else(Default::default, |config| {
+            config.max_size.unwrap_or_default()
+        }),
         sync_data,
         gc_event_sink(),
     )
