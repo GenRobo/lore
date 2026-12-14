@@ -1060,7 +1060,7 @@ pub struct MountArgs {
 }
 
 /// Mounts the repository's current revision as a virtual workspace, blocking until it is
-/// unmounted. Requires the `vfs` feature (FUSE on Linux, ProjFS on Windows). Holds the
+/// unmounted. Requires the `vfs` feature (FUSE on Linux, `ProjFS` on Windows). Holds the
 /// repository write token for the lifetime of the mount so edits made through it can be
 /// tracked.
 pub async fn mount(globals: LoreGlobalArgs, args: MountArgs, callback: LoreEventCallback) -> i32 {
@@ -1196,6 +1196,8 @@ async fn mount_impl(
     all(target_os = "linux", feature = "vfs"),
     all(target_family = "windows", feature = "vfs")
 )))]
+// Async to match the `vfs` builds' `mount_impl`, which the `mount` handler awaits.
+#[allow(clippy::unused_async)]
 async fn mount_impl(
     _repository: Arc<RepositoryContext>,
     _args: MountArgs,

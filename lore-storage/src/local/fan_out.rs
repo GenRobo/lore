@@ -819,7 +819,7 @@ mod tests {
 
         // A replacement that got as far as part of its temporary file and no further
         let temporary = crate::fs_util::temporary_path(&dir.path().join(MARKER_FILENAME));
-        std::fs::write(&temporary, [b'L', b'V', b'N']).unwrap();
+        std::fs::write(&temporary, *b"LVN").unwrap();
         assert_eq!(read_level_marker(dir.path()).unwrap(), Some(32));
 
         // The next writer is not in the way of the leftover and leaves none itself

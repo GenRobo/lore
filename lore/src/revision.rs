@@ -1018,8 +1018,7 @@ async fn diff_impl(
     let target_hash = if args.revision_target.is_empty() {
         lore_revision::instance::load_current_anchor(&repository)
             .await
-            .map(|(revision, _branch)| revision)
-            .unwrap_or_default()
+            .map_or_else(|_| Default::default(), |(revision, _branch)| revision)
     } else {
         revision::resolve(
             repository.clone(),

@@ -55,8 +55,7 @@ pub mod authentication {
             let result = map.as_ref().and_then(|m| m.get(scheme).cloned());
             let available: Vec<String> = map
                 .as_ref()
-                .map(|m| m.keys().cloned().collect())
-                .unwrap_or_default();
+                .map_or_else(Default::default, |m| m.keys().cloned().collect());
             (result, available)
         };
         match result {

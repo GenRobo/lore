@@ -791,6 +791,9 @@ pub async fn merge_start(
 }
 
 /// Merge a specific linked repository only (`MergeScope::Link`).
+// The awaited `merge_repository` future is about 7.3 KB, over lore-revision's
+// 7,000-byte `future-size-threshold`; allowed as on `merge_start`, without boxing.
+#[allow(clippy::large_futures)]
 async fn merge_start_link(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1124,6 +1127,10 @@ async fn seed_resumed_merged_links(
 /// already-merged entries, merge each remaining eligible link in turn,
 /// and finalize either as a merge-in-conflict (if any link conflicted)
 /// or by merging the main repository.
+// The awaited `merge_repository` and `finalize_main_merge` futures are 7.3-7.6 KB,
+// over lore-revision's 7,000-byte `future-size-threshold`; allowed as on
+// `merge_start`, without boxing.
+#[allow(clippy::large_futures)]
 async fn merge_start_all(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1474,7 +1481,9 @@ async fn finalize_link_conflict_state(
 
 /// Finalize the parent merge: run main repo merge, apply collected link pin
 /// updates to its staged state, persist, and auto-commit if no conflicts.
-#[allow(clippy::too_many_arguments)]
+// `large_futures`: the awaited `merge_repository` future is about 7.3 KB, over
+// lore-revision's 7,000-byte `future-size-threshold`; allowed as on `merge_start`.
+#[allow(clippy::too_many_arguments, clippy::large_futures)]
 async fn finalize_main_merge(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -4155,8 +4164,7 @@ pub async fn merge_into(
     let stack = branch::stack(&branch_metadata);
     let branch_point = stack
         .first()
-        .map(|parent| parent.revision)
-        .unwrap_or_default();
+        .map_or_else(Default::default, |parent| parent.revision);
     if branch_point.is_zero() {
         return Err(MergeError::internal("Invalid branch"));
     }

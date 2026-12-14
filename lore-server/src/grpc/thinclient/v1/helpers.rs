@@ -255,8 +255,7 @@ pub(super) fn node_change_to_diff_change(
     let path_from = change
         .from_path
         .as_ref()
-        .map(|p| p.to_string())
-        .unwrap_or_default();
+        .map_or_else(Default::default, |p| p.to_string());
     let content_from = if action == thin_client_v1::Action::Add {
         Bytes::new()
     } else {
