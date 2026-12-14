@@ -5,10 +5,10 @@ struct LoreVergen {
 }
 
 /// The source commit, stamped into the binary so a deployed artifact can be
-/// identified. The version name cannot do this: it is CARGO_PKG_VERSION plus a
+/// identified. The version name cannot do this: it is `CARGO_PKG_VERSION` plus a
 /// Lore revision number that falls back to "0" whenever the CLI probe below
 /// fails, so every build in a lineage reports the same string.
-/// LORE_BUILD_SHA is checked first because container/CI builds copy a source
+/// `LORE_BUILD_SHA` is checked first because container/CI builds copy a source
 /// tree without .git, leaving git no way to answer.
 fn get_build_sha() -> String {
     // Without this, a build in a tree that was built before keeps the stamp of that earlier

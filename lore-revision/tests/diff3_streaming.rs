@@ -623,6 +623,9 @@ mod tests {
     ///    resolves the conflict — file appears in `changes`, not
     ///    `conflicts`.
     #[tokio::test]
+    // The awaited `merge_start` future is about 8.4 KB, over lore-revision's
+    // 7,000-byte `future-size-threshold`; test code, as on the other merge tests.
+    #[allow(clippy::large_futures)]
     async fn history_walk_resolves_conflict() {
         // `branch::merge::merge_start` consults the remote unless
         // globals.offline is set. The default test execution context
