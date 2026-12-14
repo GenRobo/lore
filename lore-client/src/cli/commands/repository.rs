@@ -1156,7 +1156,10 @@ pub fn handle_repository_unmount(_globals: LoreGlobalArgs, args: &RepositoryUnmo
             0
         }
         Ok(status) => {
-            eprintln!("fusermount3 failed to unmount {}: {status}", args.mountpoint);
+            eprintln!(
+                "fusermount3 failed to unmount {}: {status}",
+                args.mountpoint
+            );
             1
         }
         Err(err) => {

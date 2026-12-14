@@ -235,7 +235,8 @@ pub fn verify_write<T>(request: &tonic::Request<T>) -> Result<(), Status> {
             };
         }
     };
-    crate::auth::jwt::verify_write_authorization(authorization, repository).map_err(|_| write_denied())
+    crate::auth::jwt::verify_write_authorization(authorization, repository)
+        .map_err(|_| write_denied())
 }
 
 /// Gate for the raw `MutableStore` / `MutableCompareAndSwap` RPCs, after [`verify_write`]:
@@ -609,15 +610,15 @@ mod tests {
         use tonic::metadata::MetadataValue;
 
         let repository_hex = "0194b726b34e72b0b45550b88a967076";
-        let repository: RepositoryId =
-            Context::from_str(repository_hex).unwrap().into();
+        let repository: RepositoryId = Context::from_str(repository_hex).unwrap().into();
         let resource_id = format!("urc-{repository}");
 
         let request_with = |permission: Vec<String>| {
             let mut request = tonic::Request::new(());
-            request
-                .metadata_mut()
-                .insert_bin(PARTITION_ID_KEY, MetadataValue::from_bytes(repository.data()));
+            request.metadata_mut().insert_bin(
+                PARTITION_ID_KEY,
+                MetadataValue::from_bytes(repository.data()),
+            );
             request.extensions_mut().insert(AuthorizationToken {
                 resources: Some(vec![ResourcePermission {
                     resource_id: resource_id.clone(),

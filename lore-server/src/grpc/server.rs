@@ -66,21 +66,24 @@ type GrpcRouter = tonic::transport::server::Router<
     Stack<
         BuildGuardLayer,
         Stack<
-        GrpcResponseTraceLayer,
-        Stack<
-            ServiceBuilder<Stack<GrpcMetricsLayer, tower::layer::util::Identity>>,
+            GrpcResponseTraceLayer,
             Stack<
-                LoreTracingLayer,
+                ServiceBuilder<Stack<GrpcMetricsLayer, tower::layer::util::Identity>>,
                 Stack<
+                    LoreTracingLayer,
                     Stack<
-                        TraceLayer<SharedClassifier<GrpcErrorsAsFailures>, MakeCorrelationIdSpan>,
-                        CorrelationIdLayer,
+                        Stack<
+                            TraceLayer<
+                                SharedClassifier<GrpcErrorsAsFailures>,
+                                MakeCorrelationIdSpan,
+                            >,
+                            CorrelationIdLayer,
+                        >,
+                        tower::layer::util::Identity,
                     >,
-                    tower::layer::util::Identity,
                 >,
             >,
         >,
-    >,
     >,
 >;
 

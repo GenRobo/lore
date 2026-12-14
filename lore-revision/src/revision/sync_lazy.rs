@@ -1438,12 +1438,16 @@ mod tests {
             "Commit the local changes or discard them, then merge again",
         )
         .to_string();
-        assert!(message.contains("conflict with the merge: a.bin"), "{message}");
+        assert!(
+            message.contains("conflict with the merge: a.bin"),
+            "{message}"
+        );
         assert!(message.contains("Nothing was changed"), "{message}");
         assert!(message.contains("merge again"), "{message}");
 
-        let open = super::open_files_refusal(vec!["b.bin".into(), "a.bin".into()], "with the merge")
-            .to_string();
+        let open =
+            super::open_files_refusal(vec!["b.bin".into(), "a.bin".into()], "with the merge")
+                .to_string();
         assert!(
             open.contains("would change with the merge: a.bin, b.bin"),
             "{open}"
