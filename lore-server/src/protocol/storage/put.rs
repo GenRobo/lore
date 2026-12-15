@@ -233,8 +233,7 @@ pub async fn handle_put(
         put.address,
         put.payload
             .as_ref()
-            .map(|payload| payload.len())
-            .unwrap_or_default(),
+            .map_or_else(Default::default, |payload| payload.len()),
         repository
     );
 

@@ -157,8 +157,7 @@ impl EventDispatcher {
         if self
             .weak_sender
             .as_ref()
-            .map(|sender| sender.strong_count())
-            .unwrap_or_default()
+            .map_or_else(Default::default, |sender| sender.strong_count())
             == 0
         {
             self.completed.cancelled().await;

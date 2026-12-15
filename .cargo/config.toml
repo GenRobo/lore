@@ -17,7 +17,13 @@ rustflags = [
     "-Wclippy::dbg_macro",
     "-Wclippy::debug_assert_with_mut_call",
     "-Wclippy::doc_markdown",
-    "-Wclippy::empty_enums",
+    # "-Wclippy::empty_enums", # Off, as on Epic's main
+    # (https://github.com/EpicGames/lore/commit/cd28d446a6e32367de2753bba95504e19c1a0126):
+    # from clippy 1.100 it flags the variantless marker enums that zerocopy-derive's
+    # FromBytes and FromZeros derives emit beside each deriving type, where an `allow`
+    # on the type does not reach them. No clippy issue tracks this yet. Turn it back on
+    # once clippy stops linting that derive output, or zerocopy-derive stops emitting
+    # those enums.
     "-Wclippy::enum_glob_use",
     "-Wclippy::exit",
     "-Wclippy::expl_impl_clone_on_copy",
